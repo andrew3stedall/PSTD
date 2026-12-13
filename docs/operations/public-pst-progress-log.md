@@ -207,3 +207,30 @@ that message's Property Context is read through the legacy flat path. The sample
 fixture keeps its four recipients unchanged. The synthetic manifest comparison now
 asserts recipient counts and large-folder ownership without exclusions. The
 deterministic progress workflow was not re-run locally.
+
+## ROBUST-03, ROBUST-04, ROBUST-05, ROBUST-07, and ROBUST-08 (#634–#643)
+
+Across the subsequent robustness PRs merged through `9aa2b4e`:
+
+- **ROBUST-05 (#634 / #626):** Folder paths rebuild from NBT `nidParent`, nesting
+  `Éléments supprimés` under `/Début du fichier de données Outlook` in the Tika fixture
+  and removing the `#626` synthetic-test exclusion.
+- **ROBUST-04 (#635 / #625):** Uncovered attachment-table rows emit metadata-only
+  records with `attachment_table_row_without_readable_attachment`, removing the `#625`
+  synthetic-test exclusion.
+- **ROBUST-03 (#636 / #624):** Unicode 16-byte payload block trailers verify size and
+  CRC before use and withhold failing blocks (`block_checksum_mismatch` /
+  `block_trailer_size_mismatch`), removing the `#624` synthetic-test exclusion.
+- **ROBUST-07 (#637 / #633):** XBLOCK/XXBLOCK data-tree Property Contexts are read by
+  structure (`src/pst/pc_tree.rs`) and legacy evidence-selected recipient fallback is
+  removed. In `tika-testPST.pst`, two data-tree messages gain subject and sender and
+  Hong-Thai Nguyen resolves as `Hong-Thai.Nguyen@polyspot.com`, bringing Tika to 9/9
+  SMTP recipients, 11 body records, 4 valid body payloads / 816 bytes, 3 attachment
+  payloads / 40,756 bytes, `messages.jsonl` 30,302 B, `bodies.jsonl` 3,348 B,
+  `recipients.jsonl` 2,601 B, `attachments.jsonl` 2,073 B, `headers.jsonl` 4,638 B,
+  and a 796,160-byte canonical TAR. In `tika-various-body-types.pst`, three messages
+  gain text bodies and one gains an RTF body.
+- **ROBUST-08 (#643 / #638):** `tools/ansi_fixture.rs` emits leaf BIDs, MS-PST heap
+  Property Contexts, and subnode `0x692` recipient tables with MSB-first bitmaps;
+  Stage B uses an ANSI-width SLBLOCK and again reads its `to` recipient from the table,
+  while Stage C keeps a Unicode-width SLBLOCK until #642 lands.

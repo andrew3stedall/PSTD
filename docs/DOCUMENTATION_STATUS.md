@@ -1,6 +1,6 @@
 # PSTD Documentation Status
 
-_Last reviewed: 8 September 2026._
+_Last reviewed: 14 December 2026._
 
 ## Purpose
 
@@ -27,7 +27,8 @@ These files are durable sources of current truth and should be updated when thei
 | File | Authority |
 |---|---|
 | `README.md` | Project intent, headline progress, commands, limitations, and start-here links. |
-| `AGENTS.md` | Current repository operating model, continuation fast path, and delivery rules. |
+| `AGENTS.md` (and `CLAUDE.md`) | Current repository operating model, continuation fast path, skill precedence, and delivery rules. |
+| `docs/agents/*.md` | Issue tracker, triage-label vocabulary, and domain-doc conventions for agents. |
 | `docs/README.md` | Documentation navigation and current/historical classification. |
 | `docs/product/project-status.md` | Detailed merged capability, active work, fixture baseline, and blockers. |
 | `docs/product/pstd-v1-roadmap.md` | Active extraction roadmap and deferred systems. |
@@ -41,7 +42,9 @@ These files are durable sources of current truth and should be updated when thei
 | `docs/engineering/developer-guide.md` | Current fresh-start and continuation developer workflow. |
 | `docs/data/pstd-v1-output-contract-summary.md` | Current structured output contract and maturity distinctions. |
 | `docs/readpst-gaps/README.md` | Durable readpst capability comparison and parity/gap index; not default continuation startup context. |
-| `docs/changelog/unreleased.md` | Consolidated unreleased change history and known gaps. |
+| `docs/fixtures/synthetic-pst-generation.md` | Synthetic Unicode robustness fixture generator and manifest validation scope. |
+| `docs/fixtures/ansi-pst-generation.md` | Controlled ANSI Stage-A/B/C fixture generation and validation scope. |
+| `docs/changelog/unreleased.md` | Consolidated unreleased change history, impact summary, and known gaps. |
 | `docs/wiki/Home.md` | Compact navigation. |
 | `docs/wiki/developer-onboarding.md` | Current onboarding and continuation entry point. |
 | `.agents/skills/README.md` | Skill navigation and current-mode precedence. |

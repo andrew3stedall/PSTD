@@ -1,6 +1,6 @@
 # PSTD Unsupported and Deferred Areas
 
-_Last reviewed: 17 July 2026._
+_Last reviewed: 14 December 2026._
 
 ## Purpose
 
@@ -10,19 +10,19 @@ Record current extraction limitations and intentionally deferred systems. These 
 
 | Area | Current handling |
 |---|---|
-| General PST compatibility | Not established. Current claims are based on bounded unit tests and a small approved public fixture. |
-| ANSI PST variants | Incomplete and not a supported coverage claim. |
-| Uncommon or corrupt layouts | Bounded handling and explicit failures exist, but coverage is not exhaustive. |
-| Complete message metadata | Partial. Core metadata must be evaluated field by field from fixture output. |
-| Recipient publication | Complete row-aligned records are fixture validated for the original PST and for nine directly owned Tika rows; broad layout coverage remains incomplete. |
-| SMTP resolution | Native email-address values remain classified as native unless authoritative SMTP properties are present. No heuristic conversion is allowed. |
-| Body formats and encodings | Text, RTF-derived HTML, and raw HTML-property evidence are recovered on approved fixtures; broad HTML/RTF/encoding fidelity is not established. |
-| Attachments | One Tika DOCX payload is exact and fixture validated. Other methods, formats, and layouts remain incomplete. |
-| Embedded-message attachments | One method-`5` child is emitted separately and linked from its parent. Child EML payload materialisation, nested attachments, ambiguity beyond the fixture, and recursion remain deferred. |
+| General PST compatibility | Not established. Current claims are based on unit tests, deterministic synthetic fixtures, and a small set of approved public fixtures; no Microsoft Purview export is yet admitted. |
+| ANSI PST & OST variants | Partial structural and controlled-fixture support (Stage A/B/C). Stage-C attachment discovery still requires a Unicode-width SLBLOCK (#642), and broad external ANSI/OST producer coverage is unproven. |
+| Uncommon or corrupt layouts | Unicode block trailer CRC checks (#624), attachment-table reconciliation (#625), and synthetic fault scenarios are verified, but ANSI/4K-page block checksums, raw reads bypassing the payload loader, and exhaustive corruption coverage remain open. |
+| Complete message metadata | Partial. Single-block and XBLOCK/XXBLOCK data-tree Property Contexts are supported, but coverage must be evaluated field by field from fixture output. |
+| Recipient publication | Recipients are read strictly from recipient tables by column tag (`tc_reader`). Validated on the original fixture (4 rows), Tika (9/9 SMTP), ANSI Stage B, and 300-recipient synthetic tables; broad producer layout coverage remains incomplete. |
+| SMTP resolution | Native email-address values remain classified as native unless authoritative SMTP properties are present (e.g., Tika's parent sender remains a raw Exchange DN). No heuristic conversion is allowed. |
+| Body formats and encodings | Plain text, RTF-derived HTML, direct HTML, String8 code pages (ISO-8859-1, Windows-1252, UTF-8, Shift-JIS, GBK, EUC-KR, Big5), and opaque encrypted body bytes are supported; some large Tika bodies remain present-but-unresolved (#639) and broad producer fidelity is not established. |
+| Attachments | Generic direct and bounded `0x0101`/`0x0201` data-tree extraction, method-2/3/4/6 reference layouts, unnamed attachments, and top-level attachment-table reconciliation are implemented; nested attachment-table reconciliation inside embedded messages and broad producer/OLE coverage remain open. |
+| Embedded-message attachments | Bounded method-`5` child recovery and `message/rfc822` payload materialization (17,032-byte Tika child with attachment) are validated; broader producer layouts and nested attachment reconciliation remain incomplete. |
 | Full MAPI property dump | Not implemented as a general feature. The parser supports an evidence-backed selected subset. |
-| Exact-preservation archive | Not implemented. Structured extraction is not equivalent to byte-for-byte or MIME-preserving archival. |
-| EML generation | Fixture-limited plain/HTML and plain/DOCX assembly is validated. Attachmentless plain-text child EML and broad RFC fidelity remain incomplete. |
-| Broad fixture corpus | Needed before release-quality compatibility claims. |
+| Exact-preservation archive | Not implemented. Structured extraction and `email_content.jsonl` are not equivalent to byte-for-byte or lossless MIME-preserving archival across arbitrary PSTs. |
+| Scale and memory | Candidate and B-tree page ceilings are lifted to 100,000 / 262,144 and key joins/lookups are O(1), but remaining super-linear paths (#618) and whole-PST memory bounds remain open. |
+| Broad fixture corpus | Needed before release-quality compatibility claims; `readpst` parity release gate (`RP-M7-03`) remains NOT PARITY-COMPLETE (11 Implemented, 54 Partial, 10 Gap). |
 
 ## Deferred systems
 
@@ -39,12 +39,12 @@ Record current extraction limitations and intentionally deferred systems. These 
 
 ## Active priority
 
-The current priority is conversion coverage only:
+The current priority is conversion coverage, robustness, and Purview corpus readiness:
 
-1. emit the recovered Tika child as a deterministic plain-text-only EML;
-2. keep its four raw HTML-property bytes out of MIME output;
-3. decide method-`5` payload materialisation only under a separate exact contract;
-4. expand the approved fixture sequence while preserving fail-closed ownership.
+1. admit the first controlled, redistributable Microsoft Purview Unicode PST export and lock its baseline;
+2. resolve large Tika body values that remain present-but-unresolved (#639);
+3. support ANSI-width SLBLOCKs in attachment discovery (#642);
+4. close remaining super-linear extraction paths (#618) and record large-mailbox scale evidence (#627).
 
 ## Non-negotiable boundaries
 

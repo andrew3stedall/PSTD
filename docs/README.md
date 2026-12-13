@@ -1,6 +1,6 @@
 # PSTD Documentation
 
-_Last reviewed: 8 September 2026._
+_Last reviewed: 14 December 2026._
 
 This documentation tree contains current operating guidance, temporary branch-local execution state, and historical delivery evidence. Do not load all three classes for routine continuation work.
 
@@ -16,6 +16,7 @@ This documentation tree contains current operating guidance, temporary branch-lo
 | Real-fixture evidence over time | [Public PST Progress Log](operations/public-pst-progress-log.md) |
 | Approved upstream fixtures, provenance, hashes, and development order | [Upstream PST Fixture Corpus](operations/upstream-pst-fixture-corpus.md) |
 | Controlled ANSI fixture generation and admission | [ANSI PST Fixture Generation](fixtures/ansi-pst-generation.md) |
+| Synthetic Unicode robustness fixture generator | [Synthetic Unicode PST Generation](fixtures/synthetic-pst-generation.md) |
 | Current extraction roadmap | [PSTD Roadmap](product/pstd-v1-roadmap.md) |
 | Documentation freshness, history, and context-loading policy | [Documentation Status](DOCUMENTATION_STATUS.md) |
 | readpst compatibility gaps and durable parity evidence | [readpst parity gap register](readpst-gaps/README.md) |
@@ -76,6 +77,7 @@ Milestone, PQ, vertical, issue-plan, parity-plan, and implementation-plan docume
 - [Public PST Progress Log](operations/public-pst-progress-log.md)
 - [Upstream PST Fixture Corpus](operations/upstream-pst-fixture-corpus.md)
 - [ANSI PST Fixture Generation](fixtures/ansi-pst-generation.md)
+- [Synthetic Unicode PST Generation](fixtures/synthetic-pst-generation.md)
 - [Local Validation](operations/local-validation.md)
 - [Local and Docker Operator Handoff](operations/local-docker-operator-handoff.md)
 - [Unsupported and Deferred Areas](operations/v1-unsupported-deferred-areas.md)
@@ -94,6 +96,6 @@ Milestone, PQ, vertical, issue-plan, parity-plan, and implementation-plan docume
 
 - [Unreleased Changelog](changelog/unreleased.md)
 
-## Repository skills
+## Repository skills and agent conventions
 
-Repo-scoped instructions live under `.agents/skills/`. Start with [the skills index](../.agents/skills/README.md). Root `AGENTS.md`, the active checkpoint, and the active issue define continuation behavior. Current-state documents override older skill wording for durable capability truth.
+Repo-scoped instructions live under `.agents/skills/` (with `.claude/skills/` symlinks for Claude Code). Start with [the skills index](../.agents/skills/README.md). Repository conventions for [issue tracking](agents/issue-tracker.md), [triage labels](agents/triage-labels.md), and [domain docs](agents/domain.md) live under `docs/agents/`. Root `AGENTS.md` (referenced by `CLAUDE.md`), the active checkpoint, and the active issue define continuation behavior. Current-state documents override older skill wording for durable capability truth.

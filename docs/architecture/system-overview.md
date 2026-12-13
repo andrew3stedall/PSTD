@@ -1,6 +1,6 @@
 # PSTD System Overview
 
-_Last reviewed: 17 July 2026._
+_Last reviewed: 14 December 2026._
 
 ## Purpose
 
@@ -29,32 +29,29 @@ CLI / Python wrapper
 
 | Layer | Responsibility | Current maturity |
 |---|---|---|
-| Bounded I/O | Range-checked file reads and checked arithmetic. | Implemented |
-| Header/root | PST variant metadata and safe root candidate selection. | Implemented and fixture validated |
-| NDB traversal | BBT/NBT pages, block lookup, logical nodes, subnodes, trailers, and payload loading. | Implemented with guards; coverage remains layout-dependent |
-| Heap-on-Node and BTH | Heap allocation lookup, B-tree-on-heap maps, and exact PtypObject HNID preservation. | Implemented and reused by property, table, and embedded-object paths |
-| Property Context | Selected MAPI property lookup and decoding. | Implemented for the validated subset |
-| Table Context | TCINFO, descriptors, row-index BTH, row payload resolution, row addressing, bitmap evidence, and value projection. | Implemented through bounded fixed-width and recipient string paths |
-| Semantic extraction | Folder/message classification, bodies, recipient roles/names/addresses, threading, attachment evidence. | Partial but materially functional |
-| Reporting | Bounded diagnostics, progress artifacts, structured output records. | Implemented for the validated recipient, body, and attachment paths |
+| Bounded I/O | Positional single-syscall range-checked file reads and checked arithmetic. | Implemented |
+| Header/root | Unicode, ANSI v14/v15, and OST 2013 layout dispatch, capability envelopes, and safe root selection. | Implemented and fixture validated |
+| NDB traversal | O(1)-indexed BBT/NBT pages (up to 262,144 pages), block lookup, NDB crypto transforms (methods 0/1/2), Unicode 16-byte block trailer CRC/size verification, logical nodes, subnodes, and bounded XBLOCK/XXBLOCK data trees. | Implemented with guards; Unicode CRC verified; ANSI/4K trailer checks remain open |
+| Heap-on-Node and BTH | Single-block and multi-block heap allocation lookup, multi-level B-tree-on-heap maps, and exact PtypObject HNID preservation. | Implemented and reused by property, table, and embedded-object paths |
+| Property Context | Selected MAPI property lookup, subnode/data-tree value resolution (`property_source`), XBLOCK/XXBLOCK data-tree Property Contexts (`pc_tree`), and String8 code-page decoding. | Implemented for the validated subset |
+| Table Context | General structured reader (`tc_reader`): multi-block heaps, multi-level row-index BTHs, heap- or subnode-backed row matrices, column-tag lookup, and MSB-first existence bitmaps. | Implemented for folder contents, recipients, and attachment-table reconciliation |
+| Semantic extraction | NBT-parent nested folder hierarchies, message discovery (up to 100k candidates), class-aware item routing, bodies, table-only recipients, threading, attachment extraction and reconciliation, bounded method-5 embedded children, and inline-CID correlation. | Materially functional on approved and synthetic fixtures; broad producer coverage remains Partial |
+| Reporting & output | Buffered TAR shards, canonical JSONL (`email_content.jsonl`, `attachment_text.jsonl`, `cid_references.jsonl`, `headers.jsonl`, `items.jsonl`, `evidence.jsonl`), stable attachment storage/retrieval, and non-canonical EML/mailbox/MSG/Thunderbird/typed adapters. | Implemented with deterministic output and fail-closed statuses |
 
 ## Current Table Context recipient flow
 
 ```text
-validated TC heap
-  -> TCINFO descriptors
-  -> row-index BTH
-  -> subnode-backed or heap-backed row payload
-  -> validated row widths, offsets, and bitmaps
-  -> property descriptor selection
-  -> fixed-width recipient role values
-  -> variable-width recipient name/address HNIDs
-  -> Heap-on-Node string resolution
-  -> authoritative property diagnostics
+validated TC heap (single-block or multi-block via tc_reader)
+  -> TCINFO column descriptors
+  -> single- or multi-level row-index BTH
+  -> subnode-backed or heap-backed row matrix
+  -> MSB-first cell existence bitmap check
+  -> column-tag cell addressing (role, display name, email address, SMTP address)
+  -> Heap-on-Node / subnode string resolution with code-page decoding
   -> row-aligned recipient record assembly
 ```
 
-The original fixture publishes four complete recipient records from subnode-backed rows. Vertical 32 applies the same validated pipeline to heap-backed row allocations and publishes eight directly attributed Tika top-level recipients. Production ownership is restricted to direct recipient-table NIDs in each message root; Vertical 34 invokes that same selection on an isolated child subtree and publishes its ninth recipient under the child key.
+Recipients come strictly from each message's recipient table (`tc_reader` read by column tag); the legacy evidence-selected recipient fallback was removed in ROBUST-07. The original fixture publishes four complete recipient records, Tika publishes nine directly owned SMTP recipient records (including two recovered via XBLOCK data-tree Property Contexts and one isolated embedded child), ANSI Stage B publishes its recipient from subnode `0x692`, and synthetic tests verify 300-recipient tables.
 
 ## Embedded-message flow
 
@@ -106,12 +103,20 @@ _pstfast/
   run_config.json
 
 data/
+  input_capability.json
   folders.jsonl
+  items.jsonl
+  item_routing_counts.jsonl
   messages.jsonl
+  headers.jsonl
   recipients.jsonl
   message_references.jsonl
   bodies.jsonl
+  email_content.jsonl
   attachments.jsonl
+  attachment_text.jsonl (opt-in)
+  cid_references.jsonl
+  evidence.jsonl
   selected_mapi_properties.jsonl
 bodies/
 attachments/
@@ -132,11 +137,11 @@ The presence of a file family in the contract does not imply complete extraction
 
 ## Current limitations
 
-- Fixture evidence is narrow and does not establish general PST compatibility.
-- ANSI PST support and uncommon layouts remain incomplete.
-- Only one method-`5` embedded layout is validated; nested child attachments and recursive materialisation remain incomplete.
-- The Tika child is structured but not yet emitted through the attachmentless plain-text EML path.
-- Structured output is not yet sufficient to claim lossless or RFC-complete EML reconstruction across arbitrary PSTs.
+- Fixture evidence is narrow and no controlled Microsoft Purview export is yet admitted; this does not establish general PST compatibility.
+- ANSI/OST support is Partial: controlled Stage-A/B/C fixtures pass, but Stage-C attachment discovery still requires Unicode-width SLBLOCKs (#642) and broad ANSI/OST producer coverage remains open.
+- Block trailer CRC verification covers Unicode payload blocks only; ANSI/4K-page files and raw reads bypassing the payload loader are not covered.
+- Large Tika bodies that remain present-but-unresolved (#639), nested attachment-table reconciliation inside embedded messages, and remaining super-linear paths (#618) remain open.
+- Structured output and `email_content.jsonl` are not yet sufficient to claim lossless or RFC-complete EML reconstruction across arbitrary PSTs.
 
 ## Evolution path
 
