@@ -1,6 +1,6 @@
 # PSTD Developer Guide
 
-_Last reviewed: 8 September 2026._
+_Last reviewed: 14 December 2026._
 
 ## Purpose
 
@@ -192,11 +192,11 @@ Snowflake, search, UI, tagging, graph, and LLM/RAG systems consume PSTD output. 
 
 ## Current extraction baseline
 
-The original public fixture validates 50 BBT entries, 63 NBT entries, 11 folders, one extracted message, two body payloads, four complete recipient records and one deterministic 956-byte plain/HTML EML.
+The original public fixture validates 50 BBT entries, 63 NBT entries, 11 folders, one extracted message, 19 selected / 16 unknown properties, two body payloads, four complete recipient records, and one deterministic 956-byte historical plain/HTML EML baseline.
 
-The Tika attachment fixture validates eight messages: seven top-level messages with exact folder ownership plus one linked embedded child. It emits nine directly owned recipient records, ten body records, six valid body payloads totalling 271 bytes, two explicit unresolved HTML forms, one exact 11,862-byte method-`1` DOCX payload, one exact 453-byte method-`5` `message/rfc822` payload, an inline parent EML carrying both payloads, and a separately emitted byte-identical 453-byte child EML.
+The Tika attachment fixture validates eight folders (with `Éléments supprimés` nested under `/Début du fichier de données Outlook` via NBT parents) and eight messages: seven top-level messages with exact folder ownership (including two recovered data-tree Property Context messages) plus one linked embedded child. It emits nine directly owned SMTP recipient records read by column tag, 11 body records, four valid body payloads totalling 816 bytes, three attachment records and payloads totalling 40,756 bytes (including the 11,862-byte DOCX and the 17,032-byte method-`5` `message/rfc822` payload byte-identical to the standalone child EML), and a 796,160-byte canonical TAR.
 
-Current approved fixture evidence does not demonstrate a second by-value attachment layout, multiple by-value attachments on one message, or an inline attachment with matching HTML `cid:` evidence. Do not implement those paths speculatively.
+The deterministic synthetic Unicode PST suite (`tests/synthetic_pst.rs`) validates 72-message and 1,200-message mailboxes including nested/non-ASCII folders, 60 KB bodies, 300-recipient tables, 25-attachment messages, zero-byte attachments, and deliberate block-checksum and attachment faults with all original manifest exclusions resolved. Controlled ANSI Stage-A/B/C fixtures (`tools/ansi_fixture.rs`) and the inline-CID fixture (`fixtures/inline-cid/`) provide additional bounded evidence. No approved Microsoft Purview export fixture is yet admitted.
 
 ## Failure rules
 

@@ -1,6 +1,6 @@
 # PSTD Wiki Home
 
-_Last reviewed: 8 September 2026._
+_Last reviewed: 14 December 2026._
 
 This folder provides a compact repo-hosted navigation layer. Current product truth lives in the maintained current-state pages; in-progress implementation state lives in the branch-local active checkpoint.
 

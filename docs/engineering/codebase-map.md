@@ -1,6 +1,6 @@
 # PSTD Codebase Map
 
-_Last reviewed: 17 July 2026._
+_Last reviewed: 14 December 2026._
 
 ## Purpose
 
@@ -15,10 +15,12 @@ Map the current repository to its runtime, parser, extraction, output, test, and
 | `src/lib.rs` | Library exports. |
 | `python/` | Thin Python operator wrapper. |
 | `docker/` | Local container packaging. |
-| `tests/` | Integration, regression, CLI, output-contract, and fixture-oriented tests. |
-| `scripts/` | Public fixture progress and bounded diagnostic helpers. |
-| `docs/` | Current guidance plus historical milestone/PQ/vertical evidence. |
-| `.agents/skills/` | Repository-scoped planning and execution instructions. |
+| `tests/` | Integration, regression, CLI, output-contract, synthetic PST, and fixture-oriented tests. |
+| `tools/` | Standalone fixture-only emitters (`ansi_fixture.rs`, `synthetic_pst.rs`). |
+| `examples/` | Reproducible benchmarks (`content_output_benchmark.rs`, `index_lookup_benchmark.rs`). |
+| `scripts/` | Public fixture progress, ANSI validators, and benchmark helpers. |
+| `docs/` | Current guidance, agent conventions (`docs/agents/`), plus historical milestone/PQ/vertical evidence. |
+| `.agents/skills/` | Repository-scoped planning, execution, and vendored engineering skills (symlinked to `.claude/skills/`). |
 | `.github/workflows/` | CI, fixture validation, and artifact generation. |
 
 ## Command, configuration, and engine
@@ -30,24 +32,27 @@ Map the current repository to its runtime, parser, extraction, output, test, and
 | `src/engine/` | Extraction orchestration, including separate embedded-child message/body/recipient publication. |
 | `src/progress.rs` | Structured progress events. |
 | `src/error.rs` | Shared error and status types. |
+| `src/hexenc.rs` | Dependency-free lookup-table hexadecimal encoding. |
+| `src/eml.rs`, `src/bin/pstd-eml.rs`, `src/bin/pstd-rtf.rs` | Non-canonical EML assembly and standalone RTF inspection binaries. |
 
 ## Core PST storage and traversal
 
 | Path | Responsibility |
 |---|---|
-| `src/pst/reader.rs` | Bounded random-access reads. |
-| `src/pst/header.rs` | PST header and root metadata. |
+| `src/pst/reader.rs` | Bounded positional random-access reads. |
+| `src/pst/header.rs`, `layout.rs`, `capability.rs` | PST/OST header metadata, Unicode/ANSI/OST layout dispatch, and input capability envelopes. |
+| `src/pst/crypto.rs` | Table-driven NDB crypto transforms (methods 0, 1, and 2). |
 | `src/pst/primitives.rs` | Typed PST identifiers and references. |
 | `src/pst/binary.rs` | Checked little-endian decoding helpers. |
-| `src/pst/trailer.rs` | Page and block trailers. |
-| `src/pst/bbt.rs` | Block B-tree decoding and traversal. |
-| `src/pst/nbt.rs` | Node B-tree decoding and traversal. |
-| `src/pst/block.rs` | Bounded block loading and decoding boundaries. |
+| `src/pst/trailer.rs` | Page and block trailers, including Unicode 16-byte block CRC/size verification. |
+| `src/pst/bbt.rs`, `nbt.rs`, `lookup_index.rs` | Block and Node B-tree traversal with `nidParent` parsing and lazily built O(1) lookup indexes. |
+| `src/pst/block.rs`, `data_tree.rs` | Bounded block loading, CRC verification, and `0x0101`/`0x0201` XBLOCK/XXBLOCK data-tree assembly. |
 | `src/pst/logical.rs` | Logical node access. |
 | `src/pst/node_payload.rs` | Node payload resolution. |
-| `src/pst/subnodes.rs` | Subnode traversal, guards, Unicode SLENTRY projection, and isolated loaded-subtree selection. |
+| `src/pst/subnodes.rs` | Subnode traversal, guards, Unicode/ANSI SLENTRY projection, and isolated loaded-subtree selection. |
 | `src/pst/payload.rs` | Payload decoding and structural admission. |
-| `src/pst/limits.rs` | Parser limits, depth limits, and safety bounds. |
+| `src/pst/status_marker.rs` | Single-pass status-string counter summation. |
+| `src/pst/limits.rs` | Parser limits (100k candidates, 262,144 B-tree pages), depth limits, and safety bounds. |
 | `src/pst/inspect.rs` | Inspect summary and diagnostics. |
 
 ## Heap, property, and table parsing
@@ -56,7 +61,8 @@ Map the current repository to its runtime, parser, extraction, output, test, and
 |---|---|
 | `src/pst/heap.rs` | Heap-on-Node allocation parsing and lookup. |
 | `src/pst/bth.rs` | Generic B-tree-on-heap parsing with PtypObject HNID preservation before dereference. |
-| `src/pst/property_context.rs` | Property Context parsing and selected property extraction. |
+| `src/pst/property_context.rs`, `pc_tree.rs`, `property_source.rs` | Single-block and XBLOCK/XXBLOCK data-tree Property Context parsing, subnode-backed value resolution, and selected property extraction. |
+| `src/pst/tc_reader.rs` | General structured Table Context reader (multi-block heaps, multi-level BTHs, subnode/heap row matrices, column-tag addressing, MSB-first bitmaps). |
 | `src/pst/table_context.rs` | General Table Context boundaries. |
 | `src/pst/tcinfo.rs` | TCINFO root and column descriptors. |
 | `src/pst/tc_bth.rs` | Table Context row-index BTH handling. |
@@ -94,23 +100,29 @@ Map the current repository to its runtime, parser, extraction, output, test, and
 
 | Path | Responsibility |
 |---|---|
-| `src/pst/folder_tree.rs`, `folders.rs` | Folder classification and records. |
-| `src/pst/message_table.rs`, `message_metadata.rs`, `messages.rs` | Message discovery, metadata, and records. |
-| `src/pst/mapi.rs` | Selected MAPI property registry and decoding. |
-| `src/pst/attachments.rs`, `attachment_table.rs` | Attachment metadata/table foundations and by-value payload evidence. |
-| `src/pst/attachment_property_context.rs` | Filename/by-value Property Context attachments plus strict method-`5` object-wrapper parsing, unique child-NID resolution, and link records. |
+| `src/pst/folder_tree.rs`, `folders.rs` | Folder classification, NBT-parent nested path reconstruction, and folder records. |
+| `src/pst/message_table.rs`, `message_table_membership.rs`, `message_ownership.rs`, `message_metadata.rs`, `messages.rs` | Physical contents-table membership, message discovery, metadata, and records. |
+| `src/pst/item_envelope.rs`, `item_routing.rs`, `evidence.rs`, `header_projection.rs`, `embedded_graph.rs` | Typed folder/item envelopes, class-aware routing, provenance evidence, stored-header projection, and bounded embedded-message graphs. |
+| `src/pst/mapi.rs` | O(1)-indexed MAPI property registry and String8/Unicode code-page decoding. |
+| `src/pst/rtf.rs` | Direct/MELA/LZFu RTF decoding and validated `\fromhtml1` HTML recovery. |
+| `src/pst/attachments.rs`, `attachment_table.rs` | Attachment metadata/table foundations, attachment-table reconciliation, and by-value/reference payload evidence. |
+| `src/pst/attachment_property_context.rs` | Filename/unnamed Property Context attachments, direct/data-tree/OLE payloads, and strict method-`5` object-wrapper resolution. |
 | `src/pst/threading.rs` | Threading and reference helpers. |
-| `src/pst/compatibility_m21.rs` | Fixture-backed compatibility classification retained under the `compatibility` module. |
+| `src/pst/compatibility.rs`, `compatibility_m21.rs` | Fixture-backed compatibility classification. |
 
 ## Output
 
 | Path | Responsibility |
 |---|---|
-| `src/output/tar_writer.rs` | TAR shard creation. |
+| `src/output/tar_writer.rs` | 256 KiB buffered TAR shard creation with close-then-rename publication. |
 | `src/output/jsonl_writer.rs` | JSONL serialisation. |
-| `src/output/metadata.rs` | Output record types, including optional attachment-to-embedded-message links. |
+| `src/output/metadata.rs` | Canonical output record types, including optional attachment-to-embedded-message links. |
+| `src/output/reconstruction.rs` | Streaming `email_content.jsonl` generation and `reconstruct_email` EML helper. |
+| `src/output/attachment_store.rs`, `attachment_index.rs`, `attachment_text.rs` | Stable attachment storage (`archive\|disk\|both\|none`), borrowed lookup indexes, ID-based retrieval, and opt-in Office Open XML/PDF plain-text extraction. |
+| `src/output/cid.rs`, `headers.rs`, `mime.rs`, `special.rs` | Inline-CID correlation, header/MIME projections, RFC 2047/2231 encoding, and special-item records. |
+| `src/output/mailbox.rs`, `msg.rs`, `thunderbird.rs`, `contact.rs`, `calendar.rs`, `non_mail.rs` | Non-canonical mbox/MH/KMail/MSG/Thunderbird/vCard/iCalendar/vJournal output adapters. |
 | `src/output/ids.rs` | Stable identifier generation, including child keys derived from parent attachment identity and object NID. |
-| `src/output/paths.rs` | Safe deterministic archive paths. |
+| `src/output/paths.rs` | Safe deterministic archive paths and path-confinement checks. |
 | `src/output/summary.rs` | Extraction and run summaries. |
 
 ## Where to start

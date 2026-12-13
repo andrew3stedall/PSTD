@@ -1,13 +1,41 @@
 # Unreleased
 
-_Last reviewed: 1 September 2026._
+_Last reviewed: 14 December 2026._
 
-## CI maintenance
+## Recent changes and impact summary (September–November 2026)
+
+| Slice / PRs | Summary | Impact |
+|---|---|---|
+| Agent skills & instructions (#640, #641, #644) | Vendored 27 `mattpocock/skills` skills under `.agents/skills/` (symlinked to `.claude/skills/`), added `docs/agents/` conventions, and added `CLAUDE.md` pointing to `AGENTS.md`. | **Developer/agent workflow:** Standardises issue tracking, triage labels, domain docs, and skill precedence; no parser or extraction output change. |
+| ROBUST-08 (#643 / #638) | Updated `tools/ansi_fixture.rs` and validators to emit leaf BIDs, MS-PST heap-on-node Property Contexts, and recipient table at subnode `0x692` with MSB-first bitmap; Stage B uses ANSI-width SLBLOCK. | **ANSI test validity & coverage:** Stage B again reads its `to` recipient from the recipient table under spec-valid layout; Stage C intentionally keeps Unicode-width SLBLOCK until #642 adds ANSI-width SLBLOCK attachment discovery. |
+| ROBUST-07 (#637 / #633) | Added `src/pst/pc_tree.rs` to read XBLOCK/XXBLOCK data-tree Property Contexts by structure and removed legacy evidence-selected recipient fallback. | **Extraction fidelity & fail-closed accuracy:** Recovers subjects/senders for two Tika data-tree messages, resolves Hong-Thai Nguyen as SMTP (all 9 Tika recipients are now SMTP), and recovers 3 text + 1 RTF bodies in `tika-various-body-types.pst`. Messages without a heap Property Context emit no guessed recipients; unreadable data-tree PCs report `data_tree_property_context_unreadable`. |
+| ROBUST-03 (#636 / #624) | Verified 16-byte block trailer data size and CRC on every Unicode payload block before use. | **Data integrity & corruption containment:** Withholds corrupted blocks (`block_checksum_mismatch` / `block_trailer_size_mismatch`) while preserving intact sibling items and continuing extraction; closes #624 synthetic-test exclusion. |
+| ROBUST-04 (#635 / #625) | Reconciled each message's attachment table against emitted attachment records. | **Completeness & non-silent failure:** Uncovered attachment-table rows emit metadata-only records with `attachment_table_row_without_readable_attachment` instead of silently disappearing; closes #625 synthetic-test exclusion. |
+| ROBUST-05 (#634 / #626) | Parsed `nidParent` into `NbtEntry` and rebuilt nested `folder_path` and `parent_folder_key` from NBT parents. | **Folder hierarchy fidelity (path change):** Eliminates same-name folder collisions (e.g., `/Début du fichier de données Outlook/Éléments supprimés`, `/…/Archive/2023`); unknown/cyclic parents stay flat. Closes #626 synthetic-test exclusion. |
+| ROBUST-02 (#632 / #623) | Added general Table Context reader (`src/pst/tc_reader.rs`) for multi-block heaps, multi-level row-index BTHs, subnode/heap row matrices, column-tag lookup, and MSB-first existence bitmaps. | **Scale & recipient fidelity:** Enables 300-recipient messages and 1,200-message folder membership; promotes two Tika `lfcnassif@gmail.com` recipients to authoritative SMTP. Closes #623 and #629 synthetic-test exclusions. |
+| ROBUST-01 (#630, #631 / #622) | Resolved variable-size Property Context values through owning subnodes and direct/XBLOCK loader (`src/pst/property_source.rs`); handled HNID zero as empty and isolated unrelated empty siblings. | **Body/attachment fidelity:** Recovers large subnode-backed text bodies and zero-byte attachments without leaking locator bytes; Tika body payloads change from 6 files / 271 bytes to 4 valid files / 816 bytes with unchanged DOCX/EML hashes. |
+| FIXTURE-01 (#628) | Added dependency-free deterministic Unicode PST generator (`tools/synthetic_pst.rs`) and manifest verification test suite (`tests/synthetic_pst.rs`). | **Test coverage:** Exercises 72- and 1,200-message mailboxes, nested folders, edge-case mail, and deliberate corruption; uncovered #622–#627 and #629. No extraction behaviour change itself. |
+| PERF-03 (#620) | Single-pass status-marker summation, O(1) MAPI property lookup, 256 KiB buffered TAR writes, table-based hex encoder (dropping `hex` crate), and `sha2` 0.11 hardware SHA-256. | **CPU performance & dependencies:** Cuts fixture extraction user CPU time nearly in half (18.2 ms → 10.0 ms on Tika, 14.2 ms → 8.4 ms on java-libpst); archives byte-identical apart from timing/IDs. |
+| SCALE-01 (#617 / #616) | Lifted 1,000-item candidate caps to 100,000 and B-tree page limit from 1,024 to 262,144; prioritised truncation warnings; fixed embedded-child budget; indexed per-message scans. | **Large-mailbox completeness (status metadata change):** Stops silent truncation at ~20k blocks / 1,000 items and prevents valid embedded messages failing above 4,096 mailbox messages. Index status strings now report `max_pages=262144`. |
+| PERF-02 (#615 / #614) | Lazily built O(1) NBT/BBT lookup indexes, positional single-syscall reads, single crypt-method header read, and LTO/stripped release profile. | **Lookup speed & binary footprint:** ~440× faster 100k-entry index resolution and release binary shrunk from 4.03 MB to 2.69 MB (aarch64 Linux); extraction output byte-identical apart from timing. |
+| Agent workflow (#612, #613) | Added checkpoint-first continuation fast path and Luna subagent model-routing guidance. | **Developer/agent workflow:** Reduces context reloading across multi-turn work and routes bounded leaf delegations to cheaper models; no parser or extraction change. |
+| CI-01 (#598 / #597) | Removed obsolete malformed Vertical-37 temporary patch workflow. | **CI reliability:** Eliminated spurious YAML validation failures on every `main` push; no parser or extraction change. |
+| PERF-01 (#596 / #595) | Borrowed ownership/ID indexes, one-record-at-a-time content serialization, streaming manifest lookup, and fail-closed duplicate-ID / body-key collision checks. | **Output scaling & correctness:** 47.09× faster 16k-message content output and 32.95× faster attachment text joins with byte-identical valid hashes; rejects ambiguous attachment IDs before disk writes. |
+
+## Agent workflow and engineering skills (#612, #613, #640, #641, #644)
+
+- Added the branch-local active implementation checkpoint (`docs/operations/active-implementation-checkpoint.md`) and continuation fast path across `AGENTS.md`, skills, PR templates, and developer/onboarding docs (#612).
+- Added subagent model-routing policy preferring Luna for bounded low-complexity leaf tasks (#613).
+- Vendored 27 engineering and productivity skills from `mattpocock/skills` into `.agents/skills/` (pinned in `skills-lock.json`, symlinked into `.claude/skills/` for Claude Code), configured repository issue-tracker, triage-label, and domain-doc conventions under `docs/agents/`, and added root `CLAUDE.md` deferring to `AGENTS.md` (#640, #641, #644).
+- **Impact:** Improves multi-turn resumption, delegation cost efficiency, and skill discovery for coding agents; no runtime, CLI, parser, or extraction contract changes.
+
+## CI maintenance (#598)
 
 - Remove the obsolete Vertical-37 temporary patch workflow. Its unindented embedded
   Rust made the YAML invalid and caused every main push to report a spurious failure
   before the retired branch filter could apply. The production membership parser
   and normal validation workflows remain intact.
+- **Impact:** Restores clean workflow YAML validation on `main` pushes with no parser or extraction change.
 
 ## Extraction coverage at scale — SCALE-01
 
@@ -30,6 +58,7 @@ _Last reviewed: 1 September 2026._
   output, body/attachment payload evidence, subnode reference lookup, folder path
   collision detection and message-table entry lookup. Remaining super-linear paths
   are tracked in issue #618.
+- **Impact:** Removes silent 1,000-item and 1,024-page (~20,000-block) truncation ceilings on larger PSTs, prevents valid embedded messages from being rejected in mailboxes with >4,096 messages, and guarantees truncation warnings are not dropped by the diagnostic budget. Index status strings change to `max_pages=262144`.
 
 ## Synthetic PST generator — FIXTURE-01
 
@@ -44,6 +73,7 @@ _Last reviewed: 1 September 2026._
   intact attachments; this was checked by hand and is not yet a CI job.
 - First use exposed reader gaps recorded as issues #622 to #627 and #629. No
   extraction behaviour changes in this entry.
+- **Impact:** Establishes an independent, deterministic large-mailbox and fault-injection regression harness that drove ROBUST-01 through ROBUST-05; all manifest exclusions (#622–#626, #629) are now resolved and active in `tests/synthetic_pst.rs`.
 
 ## CPU hot spots — PERF-03
 
@@ -63,6 +93,7 @@ _Last reviewed: 1 September 2026._
   (`tika-testPST.pst`) and 14.2 ms to 8.4 ms (`java-libpst-dist-list.pst`) on the
   development sandbox, process start-up included. Archives are byte-identical apart
   from run ids, timestamps and duration.
+- **Impact:** Cuts extraction CPU time nearly in half, removes the external `hex` dependency, and enables hardware SHA-256 on aarch64 and x86-64 without altering extracted records.
 
 ## Performance and footprint — PERF-02
 
@@ -77,6 +108,7 @@ _Last reviewed: 1 September 2026._
   dependency features (`chrono` clock/time-zone lookup, `tar` xattr). The stripped
   release binary shrinks from 4.03 MB to 2.69 MB on aarch64 Linux.
 - Extraction output is byte-identical apart from run timing on all committed fixtures.
+- **Impact:** Eliminates O(n²) index scans (~440× speedup at 100,000 entries), reduces per-read syscall overhead, and shrinks the stripped release binary by ~33% (4.03 MB → 2.69 MB on aarch64 Linux) with no output changes.
 
 ## Performance and correctness — PERF-01
 
@@ -94,6 +126,7 @@ _Last reviewed: 1 September 2026._
 - Refresh stale current-state fixture metrics from inspected artifacts; preserve
   Vertical-38 measurements as historical evidence.
 - Measurements and limits: [PERF-01 report](../operations/perf-01-content-output.md).
+- **Impact:** Delivers 47.09× faster 16k-message content output and 32.95× faster attachment text joins with byte-identical valid hashes, while hardening disk export and content assembly against duplicate attachment IDs and cross-message body-key collisions.
 
 ## Added
 
@@ -417,12 +450,12 @@ Folders: 11
 True/extracted messages: 1/1
 Body payloads: 2
 Attachments: 0
-Selected/unknown properties: 16/19
+Selected/unknown properties: 19/16
 Validated Table Context rows: 4 x 52 bytes
 Structured recipient records: 4
 EML files: 1
 EML MIME alternatives: text/plain, text/html
-EML bytes: 956
+EML bytes: 956 (historical body-only baseline; current pstd-eml adds validated synthetic body attachment parts when present)
 Standalone RTF bytes: 320
 Standalone HTML bytes: 95
 ```
@@ -432,42 +465,42 @@ The original public fixture produces one readable email containing sender, To/Cc
 ## Current Tika attachment result
 
 ```text
-Messages: 8
-Body records: 10
-Body payload files/bytes: 6/271
-Recipients: 9
-SMTP/raw-native recipients: 6/3
-Attachment records: 2
-Attachment payload files/bytes: 2/12315
+Folders: 8 (with nested path /Début du fichier de données Outlook/Éléments supprimés)
+Messages: 8 (7 top-level + 1 embedded child)
+Body records: 11
+Body payload files/bytes: 4/816
+Recipients: 9 (9/9 SMTP via recipient-table column tags)
+Attachment records: 3
+Attachment payload files/bytes: 3/40756
 DOCX SHA-256: 0c87a742c970907d3b08c73e7834768abadd00fe4f4995a7dd98a206d4c494c0
 DOCX attachment ordinal/key: 0/att_0695091e19397627
 Embedded attachment ordinal/key: 1/att_a9c94a13d70f1cb3
 Embedded message key/NID: msg_0ff529af59d373d5/0x00200104
-Embedded child sent FILETIME: filetime:132509026807730000
-Embedded child text/unresolved-HTML payload bytes: 23/0
-EML files/bytes: 2/17488
-Messages JSONL bytes: 28727
-Bodies JSONL bytes: 2922
-Recipient JSONL bytes: 2708
-Attachment JSONL bytes: 1240
-Extraction TAR bytes: 525824
-Total output bytes: 570872
+Embedded child EML / method-5 payload bytes: 17032
+Embedded child SHA-256: 44f7e7bd7d8fbb8a8b7c506ffd6283024a86721f27870dd7dfb9da62065588db
+EML files: 2
+Messages JSONL bytes: 30302
+Bodies JSONL bytes: 3348
+Recipients JSONL bytes: 2601
+Attachments JSONL bytes: 2073
+Headers JSONL bytes: 4638
+Extraction TAR bytes: 796160
 ```
 
-All seven top-level messages belong to `/Début du fichier de données Outlook` through exact physical contents-table rows. The method-`5` attachment belongs to `msg_c6163b9157944cc9`, links to the separately emitted child, and publishes the exact child EML bytes at its existing archive path. The child owns its recipient and body records; both child and parent retain their valid plain-text bodies and explicit unavailable HTML forms. The parent retains only its direct recipient, DOCX, and unchanged EML.
+All seven top-level messages belong to `/Début du fichier de données Outlook` through exact physical contents-table rows, and `Éléments supprimés` nests under it via its NBT parent. Two data-tree Property Context messages now recover subject, sender, and SMTP recipient records, and all nine recipients resolve as authoritative SMTP via the structured Table Context reader. The method-`5` attachment belongs to `msg_c6163b9157944cc9`, links to the separately emitted child, and publishes the exact 17,032-byte child EML (including the child's validated attachment) at its archive path.
 
 ## In progress
 
-- Establish an approved OLE-bearing or Purview Unicode PST baseline without weakening the Unicode fixture contracts.
+- Admit the first controlled, redistributable Microsoft Purview Unicode PST export and establish its exact baseline.
+- Track remaining parser/fixture follow-ups: large Tika body resolution (#639), ANSI-width SLBLOCK attachment discovery (#642), and remaining super-linear paths (#618).
 
 ## Known limitations
 
-- PSTD is not yet a generally compatible PST converter or PST-to-EML tool.
-- The Tika fixture has exact parent and child EMLs plus one exact method-`5` payload, but broader producer/layout coverage remains unproven.
-- Method-6 indirect OLE resolution is now proven for property-context wide and compact SLBLOCK references; broader OLE producers, ID2 layouts, and output-profile round trips remain incomplete.
-- One method-`5` child layout is validated; nested child attachments, recursion, and broad layout coverage remain deferred.
-- ANSI, uncommon, corrupt, nested embedded-message, and broad MAPI-layout coverage remain incomplete.
-- Non-ASCII RFC 2047 header encoding remains incomplete.
+- PSTD is not yet a generally compatible PST converter or PST-to-EML tool; no controlled Microsoft Purview export fixture is yet admitted.
+- The release gate (`RP-M7-03`) remains **NOT PARITY-COMPLETE** (11 Implemented, 54 Partial, 10 Gap in the maintained readpst matrix).
+- Block trailer checksum verification (#624) currently covers Unicode payload blocks only; ANSI and 4K-page files and raw reads bypassing the payload loader are not covered.
+- Attachment-table reconciliation (#625) does not yet cover attachments nested inside embedded messages.
+- ANSI Stage-C attachment discovery still requires a Unicode-width SLBLOCK (#642); broader ANSI, OST, OLE, non-mail, and producer-specific layouts remain Partial or unproven.
 - Downstream Snowflake, UI, search, semantic search, graph, and LLM/RAG work remains parked.
 
 ## Removed or superseded
@@ -559,7 +592,6 @@ All seven top-level messages belong to `/Début du fichier de données Outlook` 
 - The unresolved Gap set is now the fixed input to the RP-M7-02 differential report and RP-M7-03 final decision.
 - Added the RP-M7-02 E4 report and release workflow: the pinned oracle run is green for the approved Unicode fixture, while missing admissible corpus coverage remains explicitly not-proven rather than inferred.
 - RP-M7-03 final decision: PSTD is not parity-complete at the reviewed baseline; 2 rows are Implemented, 54 Partial, and 19 Gap, with every remaining row and admissibility blocker named in the release decision.
-- RP-M7-03 final decision: PSTD is not parity-complete at the reviewed baseline; 2 rows are Implemented, 54 Partial, and 19 Gap, with every remaining row and admissibility blocker named in the release decision.
 
 ### ATT-04 external ID2 attachment fixture
 
@@ -581,39 +613,44 @@ All seven top-level messages belong to `/Début du fichier de données Outlook` 
   and special-item regression coverage.
 
 
-### ROBUST-01: Property Context value sources (#622)
+### ROBUST-01: Property Context value sources (#622, #630, #631)
 
 Variable-size Property Context values now resolve through the owning node's
 subnode tree and the existing bounded direct/XBLOCK data loader. Large text bodies
 are recovered exactly, HNID zero represents an empty value, and unresolved references
 retain raw evidence with an unavailable status rather than becoming payload bytes.
-Synthetic regression coverage checks large bodies, zero-byte attachments, and missing
-attachment blocks. This does not close the separate table-row, checksum, or corrupt
-attachment robustness issues, nor establish broad producer compatibility.
+Unrelated empty sibling subnode entries no longer disrupt lookup, and wide sibling
+keys are compared without truncation. Synthetic regression coverage checks large
+bodies, zero-byte attachments, and missing attachment blocks.
 
-### ROBUST-02: Table Context rows read by structure (#623)
+- **Impact:** Recovers subnode-backed large text bodies and zero-byte attachments while excluding unresolved locator bytes from payloads. In the Tika fixture, body payloads change from 6 files / 271 bytes to 4 valid files / 816 bytes with unchanged DOCX and embedded EML hashes.
+
+### ROBUST-02: Table Context rows read by structure (#623, #632)
 
 A general Table Context reader follows the heap-on-node across data blocks,
 multi-level row-index BTHs, and a row matrix stored either in the heap or in a
 subnode whose blocks each hold whole rows. Cells are read by column tag and only
-when the row's existence bitmap sets them. Folder membership and message recipients
-use it: a 300-recipient message yields 300 recipients, and a 1,200-message mailbox
-keeps every message's folder. A table whose index, matrix or layout disagree yields
-no rows. Recipients are not read for a message whose own Property Context is not a
-resolved heap; since ROBUST-07 (#633) such messages get no recipients. This does not
-close checksum (#624), damaged-attachment (#625) or folder-nesting (#626) gaps, nor
-establish broad producer compatibility.
+when the row's existence bitmap sets them (MSB-first per MS-PST). Folder membership
+and message recipients use it: a 300-recipient message yields 300 recipients, and a
+1,200-message mailbox keeps every message's folder. A table whose index, matrix or
+layout disagree yields no rows. Recipients are not read for a message whose own
+Property Context is not a resolved heap; since ROBUST-07 (#633) such messages get no
+recipients.
 
-### ROBUST-05: Folder nesting from NBT parents (#626)
+- **Impact:** Enables large recipient lists (300+) and multi-block folder contents tables (1,200+ messages), promotes two Tika `lfcnassif@gmail.com` recipients to authoritative SMTP, and closes the #623 and #629 synthetic-test exclusions.
+
+### ROBUST-05: Folder nesting from NBT parents (#626, #634)
 
 Folder paths are rebuilt from each folder node's NBT parent: `Archive/2023` is
 reported as `/…/Archive/2023` with `parent_folder_key` naming the containing
 folder, so same-named folders no longer collide. The self-parented mailbox root
 adds no path segment. A folder whose parent is not a discovered folder, or whose
 parent chain loops, keeps its previous flat path. Message `folder_path` follows the
-nested folder path. Fixture expectations that hard-code flat paths change with this.
+nested folder path.
 
-### ROBUST-04: Attachment-table rows without a readable attachment (#625)
+- **Impact:** Preserves real nested folder hierarchies (e.g., `/Début du fichier de données Outlook/Éléments supprimés` in Tika) and prevents path collisions for same-named subfolders. Downstream consumers or tests expecting flat folder paths see nested paths. Closes the #626 synthetic-test exclusion.
+
+### ROBUST-04: Attachment-table rows without a readable attachment (#625, #635)
 
 A message's attachment table is read by column tag and compared with the attachment
 records already emitted. When the table lists more attachments than were emitted,
@@ -623,10 +660,11 @@ attachment whose property context is unreadable or whose node is absent is no lo
 silently dropped. If rows cannot be paired with emitted records unambiguously, the
 missing attachments are reported without row metadata rather than attributed by
 guesswork. Nothing changes for a message whose table and records agree in count.
-Attachments nested inside embedded messages are not reconciled yet, and checksum
-or truncated-tree damage (#624) is separate.
+Attachments nested inside embedded messages are not reconciled yet.
 
-### ROBUST-03: Block trailer checksums are verified (#624)
+- **Impact:** Eliminates silent loss of damaged or missing attachment nodes while preserving intact sibling attachments on the same message. Closes the #625 synthetic-test exclusion.
+
+### ROBUST-03: Block trailer checksums are verified (#624, #636)
 
 Every payload block of a Unicode PST is checked against its 16-byte trailer before
 its bytes are used: the trailer's data size must equal the block-index size and its
@@ -638,7 +676,9 @@ ANSI and 4K-page files are not checked, nor is a block whose aligned extent runs
 past the end of the file. The trailer's block id and signature are not compared.
 Raw block reads that bypass the payload loader are not covered.
 
-### ROBUST-07: Property Contexts stored in a data tree (#633)
+- **Impact:** Prevents corrupted Unicode payload bytes from entering extracted bodies or attachments while containing failures to the affected item. Closes the #624 synthetic-test exclusion.
+
+### ROBUST-07: Property Contexts stored in a data tree (#633, #637)
 
 A message whose Property Context heap does not fit one block stores it in an XBLOCK
 data tree. A node whose BID is internal and whose block is an XBLOCK or XXBLOCK is
@@ -651,11 +691,12 @@ becomes `Hong-Thai.Nguyen@polyspot.com` instead of a truncated Exchange address)
 in `tika-various-body-types.pst` three messages gain text bodies and one an RTF
 body. Recipients now come only from a recipient table read by column tag: the
 evidence-selected projection is removed, so a message whose Property Context is not
-a heap, such as the flat ANSI stage-B synthetic message, has no recipient records
-(#638 makes those fixtures spec-valid). The two recovered Tika messages' bodies stay
+a heap has no recipient records. The two recovered Tika messages' bodies stay
 present but unresolved, like other large Tika bodies (#639).
 
-### ROBUST-08: ANSI stage-B and stage-C fixtures with leaf BIDs and heap Property Contexts (#638)
+- **Impact:** Recovers messages with multi-block Property Context heaps across real fixtures (bringing Tika to 9/9 SMTP recipients and 796,160-byte TAR, and recovering 4 bodies in `tika-various-body-types.pst`) while making recipient extraction strictly table-driven and fail-closed.
+
+### ROBUST-08: ANSI stage-B and stage-C fixtures with leaf BIDs and heap Property Contexts (#638, #643)
 
 `tools/ansi_fixture.rs` now gives every data block a leaf BID; only the SLBLOCK keeps
 an internal BID. Folder and message nodes are heap-on-node Property Contexts, with
@@ -670,11 +711,4 @@ Unicode-width SLBLOCKs only, and with the ANSI layout the stage-C attachment is 
 found (#642). Stage C also still stores the attachment Property Context at subnode
 `0x31`, with no attachment table.
 
-## ROBUST-01 validation follow-up
-
-- Resolve property values despite unrelated empty sibling entries; compare wide
-  sibling keys without truncation. Missing and duplicate requested references
-  remain unavailable.
-- Correct ANSI fixture method/size scalar encoding to inline PT_LONG values.
-- Refresh exact Tika evidence: four body payloads / 816 bytes, with unchanged
-  DOCX and embedded EML payload hashes.
+- **Impact:** Brings controlled ANSI Stage-B and Stage-C fixtures in line with MS-PST leaf-BID, heap Property Context, and recipient-table rules, restoring Stage-B table-read recipient coverage and isolating the remaining ANSI SLBLOCK attachment-discovery gap (#642).

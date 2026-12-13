@@ -1,6 +1,6 @@
 # PSTD Structured Output Contract
 
-_Last reviewed: 6 September 2026._
+_Last reviewed: 14 December 2026._
 
 ## Purpose
 
@@ -15,13 +15,13 @@ The existence of a record type or archive path means the output layer supports t
 | Record family | Contract state | Current extraction maturity |
 |---|---|---|
 | Run, progress, manifest, error, and summary records | Implemented | Operational |
-| Folder records and inventory | Implemented | Public fixture produces 11 folders |
-| Message records | Implemented | Original fixture emits one message; Tika emits seven top-level messages plus one separately linked embedded message |
-| Selected MAPI property records | Implemented | Public fixture produces 16 selected and 19 unknown properties |
-| Body records and raw body artefacts | Implemented | Original fixture recovers two payloads; Tika currently emits ten records and eight payload files, including raw non-markup HTML evidence |
-| Recipient records | Implemented | Row-aligned role/name/address records are fixture validated, including direct ownership for one embedded child |
+| Folder records and inventory | Implemented | Original fixture produces 11 folders; Tika produces 8 folders with NBT-parent nesting (`/Début du fichier de données Outlook/Éléments supprimés`) |
+| Message records | Implemented | Original fixture emits one message; Tika emits seven top-level messages (including two recovered data-tree PC messages) plus one separately linked embedded message |
+| Selected MAPI property records | Implemented | Original fixture produces 19 selected and 16 unknown properties |
+| Body records and raw body artefacts | Implemented | Original fixture recovers two payloads; Tika emits 11 records and four valid payload files totalling 816 bytes (unresolved locators are excluded from payload files) |
+| Recipient records | Implemented | Column-tag Table Context records are fixture validated (4 on original fixture, 9/9 SMTP on Tika including direct ownership for the embedded child, 300-recipient synthetic table) |
 | Message-reference records | Implemented as a contract | Coverage is not yet sufficient to claim complete threading fidelity |
-| Attachment records and raw attachment artefacts | Implemented | Tika emits one by-value DOCX payload plus one metadata-only method-`5` record linked to its child message |
+| Attachment records and raw attachment artefacts | Implemented | Tika emits three records and three payloads totalling 40,756 bytes (DOCX, 17,032-byte method-`5` child EML, and child attachment); uncovered attachment-table rows emit `attachment_table_row_without_readable_attachment` |
 | Reconstructible email-content JSONL | Implemented | `data/email_content.jsonl` embeds exact non-attachment body bytes and links every attachment by stable ID |
 | Office/PDF attachment text JSONL | Opt-in projection | `data/attachment_text.jsonl` provides bounded plain text for Office Open XML and well-formed PDF payloads |
 | EML | Non-canonical assembly output | Deterministic inline and external assembly are validated over plain/HTML, DOCX, and recovered `message/rfc822` evidence |
@@ -166,9 +166,14 @@ status such as `matched_unique_attachment`, `duplicate_attachment_content_id`,
 may carry one `attachment_key`; ambiguous or unresolved relationships retain the
 full candidate set without guessing from filenames or ordinals.
 
-### Errors and completeness
+### Errors, integrity, and completeness
 
-Errors and warnings should carry scope, severity, code, source identity, recoverability, and bounded location evidence where safe.
+Errors and warnings should carry scope, severity, code, source identity, recoverability, and bounded location evidence where safe. Scale and integrity statuses surfaced by the parser include:
+
+- `message_candidate_limit_reached`, `folder_candidate_limit_reached`, `btree_page_limit_reached`, and `item_inventory_limit_reached` (prioritised ahead of the diagnostic budget);
+- `block_checksum_mismatch` and `block_trailer_size_mismatch` (Unicode payload blocks withheld before use);
+- `attachment_table_row_without_readable_attachment` (uncovered attachment-table rows preserved as metadata-only records);
+- `data_tree_property_context_unreadable` (malformed XBLOCK/XXBLOCK Property Contexts rejected fail-closed).
 
 Recommended statuses include:
 

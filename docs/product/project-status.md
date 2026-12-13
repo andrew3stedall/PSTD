@@ -1,6 +1,6 @@
 # PSTD Project Status
 
-_Last reviewed: 6 September 2026._
+_Last reviewed: 14 December 2026._
 
 ## Purpose
 
@@ -11,12 +11,13 @@ Provide the authoritative view of the merged extraction baseline and the next ev
 | Area | Current state | Evidence and limitations |
 |---|---|---|
 | Product foundation | Complete through M25 | Rust CLI, Python wrapper, Docker packaging, structured TAR/JSONL output, batch/resume, diagnostics, and operator guidance. |
-| Bounded PST parser | Validated foundation through PQ74 | Header, BBT/NBT, blocks, subnodes, Heap-on-Node, BTH, Property Context, Table Context, row transport, and supported MAPI values with explicit limits. |
-| Original public fixture | Material readable-email path | One message, four structured recipients, text and recovered HTML; the historical plain/HTML projection is 956 bytes, while current `pstd-eml` adds validated synthetic body attachment parts when present. |
+| Bounded PST parser | Validated foundation through PQ74 + ROBUST-01..08 | O(1)-indexed BBT/NBT, positional reads, Unicode block trailer CRC checks, subnode and XBLOCK/XXBLOCK data-tree Property Contexts, general column-tag Table Contexts, NBT-parent folder nesting, attachment-table reconciliation, and lifted scale limits (100,000 items / 262,144 pages). |
+| Original public fixture | Material readable-email path | One message, four structured recipients, text and recovered HTML, 19 selected / 16 unknown properties; the historical plain/HTML projection is 956 bytes, while current `pstd-eml` adds validated synthetic body attachment parts when present. |
 | Tika DOCX attachment | Exact | One 11,862-byte DOCX payload with validated ownership, length, hash, ZIP/CRC evidence, and deterministic parent EML placement. |
-| Tika recipients | Exact or explicit native preservation | Nine directly owned recipients across the fixture, including SMTP rows and preserved legacy Exchange evidence. |
-| Embedded message | Partial bounded recovery | One separately linked child remains exact for the approved layout; child attachment subnodes and nested method-5 children are now walked under the depth budget, while additional producer layouts remain unproven. |
-| Folder/message ownership | Exact on the Tika fixture | Eight folders and seven top-level physical message owners resolved from authoritative contents-table rows; the embedded child remains isolated. |
+| Tika recipients | Exact (9/9 SMTP via recipient tables) | All nine directly owned recipients across the fixture resolve as authoritative SMTP from recipient tables read by column tag (including `lfcnassif@gmail.com` via MSB-first bitmap in ROBUST-02 and `Hong-Thai.Nguyen@polyspot.com` via data-tree Property Context in ROBUST-07). |
+| Embedded message | Partial bounded recovery | One separately linked child remains exact for the approved layout (17,032-byte EML including its validated attachment); child attachment subnodes and nested method-5 children are walked under the depth budget, while additional producer layouts and nested attachment-table reconciliation remain unproven. |
+| Folder/message ownership | Exact on the Tika fixture (nested) | Eight folders (with `Éléments supprimés` nested under `/Début du fichier de données Outlook` via NBT parent IDs) and seven top-level physical message owners resolved from authoritative contents-table rows; the embedded child remains isolated. |
+| Scale & performance | SCALE-01 + PERF-01..03 | 100k candidate / 262,144 B-tree page ceilings, O(1) NBT/BBT lookups, positional reads, 47× faster 16k-message content output, ~2× lower fixture extraction CPU time, and 2.69 MB stripped release binary; remaining super-linear paths tracked in #618. |
 | Independent body forms | Exact on approved fixtures | Four-byte Property Context body locators remain explicit unavailable forms; valid plain-text siblings are retained independently. Encrypted text/HTML source bytes are now retained as opaque hashed body artefacts with base64 MIME projection and fail-closed reference handling. |
 | ANSI input baseline | Stage B message plus Stage C direct/indirect method-1, method-2, method-3, method-4, and external-ID2 attachment exact for seven controlled shapes | Deterministic Linux Rust v14 fixtures cover one `Synthetic Mail` folder/message with a plain-text body and structured To row, plus direct and HNID/SLBLOCK-resolved ANSI/String8 property-context method-1 variants and method-2/method-3/method-4 reference variants with exact method metadata, filename, MIME, payload hash, canonical bytes, inline MIME/base64, external raw-file/manifest, and independent validation. Stage-C attachments are found only through a Unicode-width SLBLOCK, which is not the ANSI layout (#642). Broad ANSI producers, external ID2/path references, embedded/OLE attachments, HTML/RTF, and typed items remain unproven. |
 | Microsoft Purview Unicode exports | Active corpus target | No approved Purview export fixture is yet committed. Compatibility must be established capability-by-capability on controlled synthetic Purview exports rather than inferred from the existing fixtures. |
@@ -29,34 +30,35 @@ Provide the authoritative view of the merged extraction baseline and the next ev
 
 | Metric | Current result |
 |---|---:|
-| Folders | 8 exact |
-| Messages | 8, including one embedded child |
-| Body records | 10 |
+| Folders | 8 exact (with nested `/Début du fichier de données Outlook/Éléments supprimés`) |
+| Messages | 8, including one embedded child and two recovered data-tree PC messages |
+| Body records | 11 |
 | Valid body payload files / bytes | 4 / 816 |
-| Explicit unresolved HTML forms | 2 |
-| Recipient records | 9 |
+| Recipient records | 9 (9/9 SMTP via column-tag recipient tables) |
 | Attachment records | 3 |
 | Attachment payload files / bytes | 3 / 40,756 |
 | EML files / bytes | 2 / deterministic; inline parent carries both recovered payloads |
-| Messages JSONL bytes | 28,778 |
-| Bodies JSONL bytes | 2,922 |
-| Recipients JSONL bytes | 2,708 |
-| Attachments JSONL bytes | 2,409 |
-| Extraction TAR bytes | 687,104 |
+| Messages JSONL bytes | 30,302 |
+| Bodies JSONL bytes | 3,348 |
+| Recipients JSONL bytes | 2,601 |
+| Attachments JSONL bytes | 2,073 |
+| Headers JSONL bytes | 4,638 |
+| Extraction TAR bytes | 796,160 |
 
 The method-5 record `att_a9c94a13d70f1cb3` publishes a 17,032-byte `message/rfc822` payload with SHA-256 `44f7e7bd7d8fbb8a8b7c506ffd6283024a86721f27870dd7dfb9da62065588db`. The recovered child now includes its validated attachment; the older 453-byte child baseline is historical. Those bytes are identical to standalone child `msg_0ff529af59d373d5.eml`. Inline parent EML now carries both the validated DOCX and recovered embedded-message payload; external mode publishes the same bytes at manifest-linked paths.
 
-## Synthetic robustness evidence — FIXTURE-01
+## Synthetic robustness evidence — FIXTURE-01 & ROBUST-01..08
 
 The [Unicode fixture generator](../fixtures/synthetic-pst-generation.md) adds
-configurable deterministic mailboxes including drafts, deleted mail and corrupt
-attachments on otherwise valid messages. The manifest tests preserve explicit
-exclusions for checksums (#624), damaged-attachment records (#625) and folder
-nesting (#626); the table-row (#623) and recipient-column (#629) exclusions were
-removed by ROBUST-02. Scale measurements are recorded under #627.
-This fixture-only change does not fix those extraction gaps or establish general
-producer compatibility. Independent libpff/readpst probes are documented separately
-from PSTD acceptance.
+configurable deterministic mailboxes including drafts, deleted mail, nested/non-ASCII
+folders, 300-recipient messages, and deliberately damaged messages and attachments.
+All original manifest-test exclusions in `tests/synthetic_pst.rs` — subnode Property
+Context values (#622), table rows and recipient columns (#623, #629), Unicode block
+checksums (#624), damaged-attachment records (#625), and folder nesting (#626) — have
+been resolved by ROBUST-01 through ROBUST-05 and are actively asserted on 72-message
+and 1,200-message mailboxes. Scale measurements are tracked under #627.
+Independent libpff/readpst probes are documented separately from PSTD acceptance and
+do not establish general producer compatibility.
 
 ## Latest completed work
 
@@ -72,18 +74,12 @@ The ANSI Stage-A structural fixture remains admitted from `tools/ansi_fixture.rs
 
 The java-libpst comparison fixture has a deterministic fail-closed baseline: 25 folders, 9 message metadata records, 12 body records, 0 recipients, 22 attachment metadata records, 0 materialised attachment payloads, 0 validated `IPM.Note*` classes, and 0 EML files. It is comparison evidence, not an email capability milestone.
 
-## Content output scaling (PERF-01)
+## Performance and scale (PERF-01..03, SCALE-01)
 
-Email-content joins and attachment text/disk lookup now use borrowed indexes instead
-of repeatedly scanning whole collections. The runner serializes one expanded content
-record at a time; collecting library APIs remain available. Disk attachment lookup
-streams manifest rows and hashes the returned bytes directly. Duplicate attachment
-payload IDs receive an explicit text status and fail disk export before writes;
-body-key collisions cannot inject another message's payload into a content row.
-
-This is an output performance and correctness slice, not new PST parser coverage.
-See [PERF-01](../operations/perf-01-content-output.md) for measured evidence and
-remaining memory/adapter limitations.
+- **PERF-01:** Email-content joins and attachment text/disk lookup use borrowed indexes and stream one expanded record at a time (47.09× faster 16k-message content output, 32.95× faster attachment text joins). Duplicate attachment payload IDs fail disk export before writes; body-key collisions cannot inject another message's payload. See [PERF-01](../operations/perf-01-content-output.md).
+- **PERF-02:** NBT/BBT lookups use lazily built O(1) first-occurrence indexes (~440× faster at 100k entries), PST reads use single-syscall positional reads, and LTO/stripped release builds shrink the binary from 4.03 MB to 2.69 MB on aarch64 Linux.
+- **SCALE-01:** Candidate caps lifted from 1,000 to 100,000 and B-tree page limit from 1,024 to 262,144 (`max_pages=262144`); truncation warnings are placed ahead of the diagnostic budget, embedded-child node budgets count only embedded children, and remaining super-linear paths are tracked in #618.
+- **PERF-03:** Single-pass status-marker counting, O(1) MAPI property lookup, 256 KiB buffered TAR writes, table-based hex encoding (dropping `hex`), and `sha2` 0.11 hardware acceleration roughly halve fixture extraction CPU time (18.2 ms → 10.0 ms on `tika-testPST.pst`).
 
 ## Next evidence-based milestone
 

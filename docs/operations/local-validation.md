@@ -1,6 +1,6 @@
 # Local Validation
 
-_Last reviewed: 14 July 2026._
+_Last reviewed: 14 December 2026._
 
 ## Purpose
 
@@ -48,8 +48,8 @@ The checked-in public fixture should retain at least the current stable evidence
 | Extracted messages | 1 |
 | Body payloads | 2 |
 | Attachments | 0 |
-| Selected properties | 16 |
-| Unknown properties | 19 |
+| Selected properties | 19 |
+| Unknown properties | 16 |
 | Table Context rows | 4 × 52 bytes |
 
 Current recipient evidence includes two To and two Cc rows, display names `Recipient 1` through `Recipient 4`, and four native email-address values. A branch changing this path must show the exact previous and new bounded output.

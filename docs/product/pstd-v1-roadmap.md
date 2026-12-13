@@ -1,6 +1,6 @@
 # PSTD Roadmap
 
-_Last reviewed: 22 August 2026._
+_Last reviewed: 14 December 2026._
 
 ## Objective
 
@@ -31,22 +31,25 @@ The approved original fixture emits four exact To/Cc recipients and validated pl
 
 ### Tika attachment and embedded-message path
 
-Complete through Vertical 38:
+Current merged baseline (through ATT-11 and ROBUST-07):
 
-- eight messages including one separately linked method-5 child;
-- nine directly owned recipient records;
-- eight exact folders and seven exact top-level physical message owners;
-- six valid body payloads totalling 271 bytes and two explicit unavailable HTML forms;
-- one exact 11,862-byte DOCX by-value attachment;
-- one deterministic parent `multipart/mixed` EML carrying the DOCX and recovered
-  `message/rfc822` payloads in inline mode;
-- one deterministic 453-byte child `text/plain` EML;
-- one byte-identical 453-byte method-5 `message/rfc822` payload;
+- eight folders (with `Éléments supprimés` nested under `/Début du fichier de données Outlook` via NBT parent IDs) and seven exact top-level physical message owners;
+- eight messages including two data-tree Property Context messages with recovered subject/sender and one separately linked method-5 child;
+- nine directly owned SMTP recipient records read from recipient tables by column tag;
+- 11 body records with four valid body payloads totalling 816 bytes (large Tika bodies that remain present-but-unresolved are tracked in #639);
+- three attachment records and three exact attachment payloads totalling 40,756 bytes (including the 11,862-byte DOCX and 17,032-byte embedded child);
+- deterministic inline and external EML assembly, with the method-5 `message/rfc822` payload byte-identical to the 17,032-byte standalone child EML;
 - fail-closed rejection of missing, mismatched, duplicate, nested, ambiguous, and unsafe child candidates.
 
-### ANSI diagnostics
+### ANSI structural and controlled fixture baselines
 
-Vertical 39 decodes version-14/15 header roots and crypt-method fields for diagnostics only. ANSI page traversal and email extraction remain unsupported. This diagnostic lane does not establish user-visible email compatibility.
+ANSI v14/v15 and OST 2013 structural page/index dispatch and NDB crypto transforms are integrated, and `tools/ansi_fixture.rs` validates controlled Stage-A container, Stage-B message, and Stage-C attachment shapes (updated to MS-PST leaf BIDs, heap Property Contexts, and subnode `0x692` recipient tables in ROBUST-08). Stage-C attachment discovery still requires a Unicode-width SLBLOCK (#642), and broader ANSI producer/item compatibility remains Partial.
+
+### Scale, performance, and parser robustness (ATT-11, PERF-01..03, SCALE-01, FIXTURE-01, ROBUST-01..08)
+
+- Canonical `email_content.jsonl`, stable attachment storage/retrieval (`archive|disk|both|none`), and opt-in Office Open XML/PDF plain-text extraction (`--attachment-text office-pdf`).
+- O(1) NBT/BBT lookup indexes, positional reads, 47× faster 16k-message content output, ~2× lower fixture extraction CPU time, 2.69 MB stripped release binary, and lifted 100,000-item / 262,144-page ceilings.
+- Deterministic synthetic Unicode PST generator (`tools/synthetic_pst.rs`) and manifest test suite (`tests/synthetic_pst.rs`), with all original reader-gap exclusions (#622–#626, #629) now closed by subnode and data-tree Property Contexts, general column-tag Table Contexts, NBT-parent folder nesting, Unicode block trailer CRC checks, and attachment-table reconciliation.
 
 ### Comparison corpus baseline
 
@@ -54,15 +57,14 @@ PR #491 records the java-libpst fixture's deterministic fail-closed result: 25 f
 
 ## Current milestone
 
-### Attachment payload extraction wave
+### Tracked parser/scale follow-ups and first controlled Microsoft Purview Unicode export
 
-The attachment path now resolves arbitrary direct bytes and bounded 0x0101/0x0201
-data trees without assuming DOCX, retains attachment method/hidden/position/sequence
-metadata, recursively recovers attachments owned by embedded child messages under
-the existing depth budget, and exposes validated RTF/opaque encrypted body bytes through
-standalone `pstd-eml` inline and external attachment projections. This is a material
-extraction improvement, but the release gate remains NOT PARITY-COMPLETE until broad
-method-2/3/4/6, ANSI/OST, CID, and differential fixture coverage is admitted.
+With the initial synthetic robustness wave (ROBUST-01 through ROBUST-08), output/index performance work (PERF-01 through PERF-03), and scale ceilings (SCALE-01) merged, remaining tracked engineering follow-ups are:
+
+- resolving large Tika body values that remain present-but-unresolved (#639);
+- supporting ANSI-width SLBLOCKs in attachment discovery so Stage-C ANSI fixtures become fully spec-valid (#642);
+- closing remaining super-linear paths in large-mailbox extraction (#618) and recording scale measurements (#627);
+- admitting the first controlled, redistributable Microsoft Purview Unicode PST export (below).
 
 ### Readpst parity release gate
 
