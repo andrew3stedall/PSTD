@@ -359,3 +359,27 @@ fn embedded_node_budget_counts_embedded_children_not_mailbox_messages() {
     assert_eq!(graph[0].budget_status, "within_limits");
     assert_eq!(graph[0].resolution_status, "child_message_resolved");
 }
+
+#[test]
+fn materialization_keeps_parent_order_and_isolates_ambiguous_children() {
+    let mut attachments = vec![
+        method5_attachment("z", "parent", Some("third")),
+        method5_attachment("x", "parent", Some("second")),
+        method5_attachment("a", "parent", Some("first")),
+    ];
+    let messages = ["first", "second", "third", "second"].map(message);
+    let recipients = ["first", "second", "third"].map(recipient);
+    let bodies = ["first", "second", "third"].map(|key| text_body_payload(key, key));
+    let payloads = materialize(&mut attachments, &messages, &recipients, &bodies);
+    assert_eq!(
+        payloads
+            .iter()
+            .map(|p| p.record.attachment_key.as_str())
+            .collect::<Vec<_>>(),
+        ["z", "a"]
+    );
+    assert_eq!(
+        payloads[0].bytes,
+        build_plain_text_eml(&messages[2], &recipients[2..], b"third").unwrap()
+    );
+}

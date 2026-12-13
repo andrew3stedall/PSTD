@@ -1173,6 +1173,36 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_body_payloads_keep_first_eml_and_last_msg_selection() {
+        let message = crate::output::mailbox::tests::message("m", "/Inbox", Some("IPM.Note"));
+        let first = crate::pst::messages::text_body_payload("m", "first body");
+        let last = crate::pst::messages::text_body_payload("m", "last body");
+        let hash = last.record.sha256.clone();
+        let result = render_profile(
+            OutputProfile::Msg,
+            &[],
+            &[message],
+            &[],
+            &[],
+            &[first.record.clone()],
+            &[first, last],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.status.decisions[0].body_sha256.as_ref(), Some(&hash));
+        let eml = result
+            .artifacts
+            .iter()
+            .find(|a| a.summary.output_kind == "msg_eml")
+            .unwrap();
+        let text = std::str::from_utf8(&eml.bytes).unwrap();
+        assert!(text.contains("first body"));
+        assert!(!text.contains("last body"));
+    }
+
+    #[test]
     fn compatibility_eml_and_msg_projection_apply_rfc_encoding_and_filters() {
         let mut message = crate::output::mailbox::tests::message(
             "msg-parity-encoding",
