@@ -67,6 +67,54 @@ fn main() {
     let started = Instant::now();
     let mut output = JsonlBuffer::new();
     let bytes = match mode.as_str() {
+        "msg" => {
+            for message in &mut messages {
+                message.message_class = Some("IPM.Note".into());
+            }
+            let render = pstd::output::msg::render_profile(
+                pstd::config::OutputProfile::Msg,
+                &[],
+                &messages,
+                &[],
+                &recipients,
+                &body_records,
+                &bodies,
+                &attachment_records,
+                &attachments,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(render.artifacts.len(), 2 * count);
+            let mut bytes = serde_json::to_vec(&render.status).unwrap();
+            for artifact in render.artifacts {
+                bytes.extend_from_slice(&artifact.bytes);
+            }
+            bytes
+        }
+        "eml" => {
+            for message in &mut messages {
+                message.message_class = Some("IPM.Note".into());
+            }
+            let render = pstd::output::mailbox::render_profile(
+                pstd::config::OutputProfile::Eml,
+                &[],
+                &messages,
+                &[],
+                &recipients,
+                &body_records,
+                &bodies,
+                &attachment_records,
+                &attachments,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(render.artifacts.len(), count);
+            let mut bytes = serde_json::to_vec(&render.status).unwrap();
+            for artifact in render.artifacts {
+                bytes.extend_from_slice(&artifact.bytes);
+            }
+            bytes
+        }
         "email" => {
             for record in iter_email_content_records(
                 &messages,
@@ -97,7 +145,7 @@ fn main() {
             assert_eq!(emitted, count);
             bytes
         }
-        _ => panic!("expected email, text or disk"),
+        _ => panic!("expected msg, eml, email, text or disk"),
     };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     println!(

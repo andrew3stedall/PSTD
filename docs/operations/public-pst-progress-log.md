@@ -234,3 +234,15 @@ Across the subsequent robustness PRs merged through `9aa2b4e`:
   Property Contexts, and subnode `0x692` recipient tables with MSB-first bitmaps;
   Stage B uses an ANSI-width SLBLOCK and again reads its `to` recipient from the table,
   while Stage C keeps a Unicode-width SLBLOCK until #642 lands.
+
+## Mailbox output scaling (#646)
+
+Compared with `451fbe6`, all four public PSTs retained identical ordered
+profile files, attachment bytes and bodies for canonical, EML, MSG, MH,
+mbox, recursive, Thunderbird, KMail and separate output. Batch again
+completed three inputs with one partial result and zero failures.
+`sample.pst` retained 11 folders, one message, two body payloads,
+four recipients and zero attachments. PQ32–36 summaries were byte-identical.
+The progress summary differed only in bytes written (116,915 to 116,914).
+The serialized duration in `_pstfast/summary.json` was one character shorter.
+This is a performance change with no new fidelity claim.

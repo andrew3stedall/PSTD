@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 use crate::config::OutputProfile;
 use crate::error::PstdResult;
 use crate::output::mailbox::{
-    attachment_extension_allowed, folder_path_map, ordered_mail_messages, safe_folder_path,
-    serialize_message_eml, MailboxArtifact, MailboxArtifactSummary,
+    attachment_extension_allowed, folder_path_map, ordered_mail_messages, render_eml,
+    safe_folder_path, MailIndex, MailboxArtifact, MailboxArtifactSummary, MessageParts,
 };
 use crate::output::metadata::{
     AttachmentRecord, BodyRecord, FolderRecord, HeaderProjectionRecord, MessageRecord,
@@ -138,26 +138,50 @@ pub fn render_profile(
     let mut filtered_attachment_count = 0usize;
     let mut unsupported_attachment_count = 0usize;
 
+    let index = MailIndex::new(
+        headers,
+        recipients,
+        bodies,
+        body_payloads,
+        attachments,
+        attachment_payloads,
+    );
+    // MSG historically selects the last payload per key, EML the first.
+    let body_map = body_payloads
+        .iter()
+        .map(|p| (p.record.body_key.as_str(), p))
+        .collect::<BTreeMap<_, _>>();
+    let attachment_map = attachment_payloads
+        .iter()
+        .map(|p| (p.record.attachment_key.as_str(), p))
+        .collect::<BTreeMap<_, _>>();
+    let mut by_message = BTreeMap::<&str, Vec<&BodyRecord>>::new();
+    for body in bodies {
+        by_message.entry(&body.message_key).or_default().push(body);
+    }
+    for records in by_message.values_mut() {
+        records.sort_by(|a, b| a.body_key.cmp(&b.body_key));
+    }
     for (folder, group) in groups {
         for (ordinal, message) in group.iter().enumerate() {
             let base = format!("outputs/msg/{folder}/{}", ordinal + 1);
             let msg_path = format!("{base}.msg");
             let eml_path = format!("{base}.eml");
-            filtered_attachment_count += attachments
+            let parts = index.parts(message);
+            filtered_attachment_count += parts
+                .attachments
                 .iter()
-                .filter(|attachment| {
-                    attachment.message_key == message.message_key
-                        && !attachment_extension_allowed(attachment, attachment_extensions)
-                })
+                .filter(|a| !attachment_extension_allowed(a, attachment_extensions))
                 .count();
             let built = build_msg(
                 message,
-                headers,
-                recipients,
-                bodies,
-                body_payloads,
-                attachments,
-                attachment_payloads,
+                parts,
+                by_message
+                    .get(message.message_key.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                &body_map,
+                &attachment_map,
                 attachment_extensions,
             );
             let (msg_bytes, evidence) = match built {
@@ -192,17 +216,7 @@ pub fn render_profile(
             ));
             emitted_message_count += 1;
 
-            let eml_result = serialize_message_eml(
-                message,
-                headers,
-                recipients,
-                bodies,
-                body_payloads,
-                attachments,
-                attachment_payloads,
-                attachment_extensions,
-                false,
-            );
+            let eml_result = render_eml(message, &index, attachment_extensions, false);
             let mut status = if evidence.unsupported.is_empty() {
                 "msg_projection_available".to_string()
             } else {
@@ -313,12 +327,10 @@ struct MsgEvidence {
 
 fn build_msg(
     message: &MessageRecord,
-    _headers: &[HeaderProjectionRecord],
-    recipients: &[RecipientRecord],
-    bodies: &[BodyRecord],
-    body_payloads: &[BodyPayload],
-    attachments: &[AttachmentRecord],
-    attachment_payloads: &[AttachmentPayload],
+    parts: &MessageParts,
+    body_records: &[&BodyRecord],
+    body_map: &BTreeMap<&str, &BodyPayload>,
+    attachment_map: &BTreeMap<&str, &AttachmentPayload>,
     attachment_extensions: &[String],
 ) -> PstdResult<(Vec<u8>, MsgEvidence)> {
     let mut document = OleDocument::new();
@@ -429,15 +441,6 @@ fn build_msg(
         }
     }
 
-    let body_map = body_payloads
-        .iter()
-        .map(|payload| (payload.record.body_key.as_str(), payload))
-        .collect::<BTreeMap<_, _>>();
-    let mut body_records = bodies
-        .iter()
-        .filter(|body| body.message_key == message.message_key)
-        .collect::<Vec<_>>();
-    body_records.sort_by_key(|body| body.body_key.clone());
     for body in body_records {
         let Some(payload) = body_map.get(body.body_key.as_str()) else {
             unsupported.insert(format!("body_payload_unavailable:{}", body.body_key));
@@ -469,10 +472,7 @@ fn build_msg(
         }
     }
 
-    let message_recipients = recipients
-        .iter()
-        .filter(|recipient| recipient.message_key == message.message_key)
-        .collect::<Vec<_>>();
+    let message_recipients = &parts.recipients;
     evidence.recipient_count = message_recipients.len();
     for (ordinal, recipient) in message_recipients.iter().enumerate() {
         let storage = document.add_storage(root, format!("__recip_version1.0_#{ordinal:08X}"));
@@ -509,16 +509,11 @@ fn build_msg(
         );
     }
 
-    let attachment_map = attachment_payloads
+    let message_attachments = parts
+        .attachments
         .iter()
-        .map(|payload| (payload.record.attachment_key.as_str(), payload))
-        .collect::<BTreeMap<_, _>>();
-    let message_attachments = attachments
-        .iter()
-        .filter(|attachment| {
-            attachment.message_key == message.message_key
-                && attachment_extension_allowed(attachment, attachment_extensions)
-        })
+        .copied()
+        .filter(|a| attachment_extension_allowed(a, attachment_extensions))
         .collect::<Vec<_>>();
     evidence.attachment_count = message_attachments.len();
     for (ordinal, attachment) in message_attachments.iter().enumerate() {
@@ -1175,6 +1170,37 @@ mod tests {
     fn invalid_dates_are_explicit_and_valid_dates_use_filetime_epoch() {
         assert_eq!(windows_filetime("not-a-date"), None);
         assert_eq!(windows_filetime("1601-01-01T00:00:00Z"), Some(0));
+    }
+
+    #[test]
+    fn duplicate_body_payloads_keep_first_eml_and_last_msg_selection() {
+        let message = crate::output::mailbox::tests::message("m", "/Inbox", Some("IPM.Note"));
+        let first = crate::pst::messages::text_body_payload("m", "first body");
+        let last = crate::pst::messages::text_body_payload("m", "last body");
+        let hash = last.record.sha256.clone();
+        let payloads = [first, last];
+        let result = render_profile(
+            OutputProfile::Msg,
+            &[],
+            &[message],
+            &[],
+            &[],
+            std::slice::from_ref(&payloads[0].record),
+            &payloads,
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.status.decisions[0].body_sha256.as_ref(), Some(&hash));
+        let eml = result
+            .artifacts
+            .iter()
+            .find(|a| a.summary.output_kind == "msg_eml")
+            .unwrap();
+        let text = std::str::from_utf8(&eml.bytes).unwrap();
+        assert!(text.contains("first body"));
+        assert!(!text.contains("last body"));
     }
 
     #[test]

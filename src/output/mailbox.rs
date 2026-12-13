@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 
@@ -138,6 +138,84 @@ pub(crate) struct RenderError {
     pub(crate) status: &'static str,
 }
 
+// Preserve source order within each message. Never iterate the hash maps for output.
+#[derive(Default)]
+pub(super) struct MessageParts<'a> {
+    header: Option<&'a HeaderProjectionRecord>,
+    pub recipients: Vec<&'a RecipientRecord>,
+    payloads: Vec<&'a BodyPayload>,
+    pub attachments: Vec<&'a AttachmentRecord>,
+}
+
+#[derive(Default)]
+pub(super) struct MailIndex<'a> {
+    messages: HashMap<&'a str, MessageParts<'a>>,
+    empty: MessageParts<'a>,
+    payloads: HashMap<&'a str, &'a AttachmentPayload>,
+}
+
+impl<'a> MailIndex<'a> {
+    pub fn new(
+        headers: &'a [HeaderProjectionRecord],
+        recipients: &'a [RecipientRecord],
+        bodies: &[BodyRecord],
+        body_payloads: &'a [BodyPayload],
+        attachments: &'a [AttachmentRecord],
+        attachment_payloads: &'a [AttachmentPayload],
+    ) -> Self {
+        let mut index = Self::default();
+        for header in headers {
+            index
+                .messages
+                .entry(&header.message_key)
+                .or_default()
+                .header
+                .get_or_insert(header);
+        }
+        for recipient in recipients {
+            index
+                .messages
+                .entry(&recipient.message_key)
+                .or_default()
+                .recipients
+                .push(recipient);
+        }
+        // EML admits a payload only if its body key occurs in the record set.
+        let keys: HashSet<_> = bodies.iter().map(|b| b.body_key.as_str()).collect();
+        for payload in body_payloads {
+            if keys.contains(payload.record.body_key.as_str()) {
+                index
+                    .messages
+                    .entry(&payload.record.message_key)
+                    .or_default()
+                    .payloads
+                    .push(payload);
+            }
+        }
+        for attachment in attachments {
+            index
+                .messages
+                .entry(&attachment.message_key)
+                .or_default()
+                .attachments
+                .push(attachment);
+        }
+        for payload in attachment_payloads {
+            index
+                .payloads
+                .entry(&payload.record.attachment_key)
+                .or_insert(payload);
+        }
+        index
+    }
+
+    pub fn parts(&self, message: &MessageRecord) -> &MessageParts<'a> {
+        self.messages
+            .get(message.message_key.as_str())
+            .unwrap_or(&self.empty)
+    }
+}
+
 pub fn render_profile(
     profile: OutputProfile,
     folders: &[FolderRecord],
@@ -190,6 +268,14 @@ pub fn render_profile(
         eligible.push(message);
     }
 
+    let index = MailIndex::new(
+        headers,
+        recipients,
+        bodies,
+        body_payloads,
+        attachments,
+        attachment_payloads,
+    );
     let folder_paths = folder_path_map(folders, &eligible);
     let mut artifacts = Vec::new();
     let mut emitted_message_count = 0usize;
@@ -201,9 +287,11 @@ pub fn render_profile(
     let mut attachment_paths = UniquePathTracker::default();
 
     if mode != MailMode::Separate {
-        for attachment in attachments.iter().filter(|attachment| {
-            eligible_messages_contain(attachment.message_key.as_str(), &eligible)
-        }) {
+        let keys: HashSet<_> = eligible.iter().map(|m| m.message_key.as_str()).collect();
+        for attachment in attachments
+            .iter()
+            .filter(|attachment| keys.contains(attachment.message_key.as_str()))
+        {
             attachment_count += 1;
             if !attachment_extension_allowed(attachment, attachment_extensions) {
                 filtered_attachment_count += 1;
@@ -215,8 +303,7 @@ pub fn render_profile(
                     status: "filtered_attachment_extension".to_string(),
                     extension: attachment.extension.clone(),
                 });
-            } else if let Some(status) = attachment_payload_status(attachment, attachment_payloads)
-            {
+            } else if let Some(status) = attachment_payload_status(attachment, &index.payloads) {
                 attachment_unavailable_count += 1;
                 attachment_decisions.push(MailboxAttachmentDecision {
                     attachment_key: attachment.attachment_key.clone(),
@@ -248,17 +335,7 @@ pub fn render_profile(
             MailMode::Mbox | MailMode::RecursiveMbox | MailMode::Kmail | MailMode::Thunderbird => {
                 let mut output = Vec::new();
                 for message in group {
-                    match serialize_message_eml(
-                        message,
-                        headers,
-                        recipients,
-                        bodies,
-                        body_payloads,
-                        attachments,
-                        attachment_payloads,
-                        attachment_extensions,
-                        false,
-                    ) {
+                    match render_eml(message, &index, attachment_extensions, false) {
                         Ok(eml) => {
                             output.extend_from_slice(&mbox_separator(message).into_bytes());
                             output.extend_from_slice(&mboxrd_escape(&eml));
@@ -308,14 +385,9 @@ pub fn render_profile(
             }
             MailMode::Mh | MailMode::Eml | MailMode::Separate => {
                 for (ordinal, message) in group.iter().enumerate() {
-                    match serialize_message_eml(
+                    match render_eml(
                         message,
-                        headers,
-                        recipients,
-                        bodies,
-                        body_payloads,
-                        attachments,
-                        attachment_payloads,
+                        &index,
                         attachment_extensions,
                         mode == MailMode::Separate,
                     ) {
@@ -344,8 +416,7 @@ pub fn render_profile(
                                     &format!("{}/{folder}", mode.output_root()),
                                     &filename,
                                     attachment_extensions,
-                                    attachments,
-                                    attachment_payloads,
+                                    &index,
                                     &mut artifacts,
                                     &mut attachment_decisions,
                                     &mut attachment_paths,
@@ -573,8 +644,7 @@ fn append_separate_attachments(
     folder_root: &str,
     message_filename: &str,
     attachment_extensions: &[String],
-    attachments: &[AttachmentRecord],
-    attachment_payloads: &[AttachmentPayload],
+    index: &MailIndex,
     artifacts: &mut Vec<MailboxArtifact>,
     decisions: &mut Vec<MailboxAttachmentDecision>,
     paths: &mut UniquePathTracker,
@@ -583,10 +653,7 @@ fn append_separate_attachments(
     filtered_attachment_count: &mut usize,
     attachment_unavailable_count: &mut usize,
 ) {
-    let mut selected = attachments
-        .iter()
-        .filter(|attachment| attachment.message_key == message.message_key)
-        .collect::<Vec<_>>();
+    let mut selected = index.parts(message).attachments.clone();
     selected.sort_by_key(|attachment| attachment_order_key(attachment));
 
     for attachment in selected {
@@ -604,10 +671,7 @@ fn append_separate_attachments(
             });
             continue;
         }
-        let Some(payload) = attachment_payloads
-            .iter()
-            .find(|payload| payload.record.attachment_key == attachment.attachment_key)
-        else {
+        let Some(payload) = index.payloads.get(attachment.attachment_key.as_str()) else {
             *attachment_unavailable_count += 1;
             decisions.push(MailboxAttachmentDecision {
                 attachment_key: attachment.attachment_key.clone(),
@@ -666,15 +730,26 @@ pub(crate) fn serialize_message_eml(
     attachment_extensions: &[String],
     separate_attachments: bool,
 ) -> Result<Vec<u8>, RenderError> {
-    let payloads = body_payloads
-        .iter()
-        .filter(|payload| {
-            payload.record.message_key == message.message_key
-                && bodies
-                    .iter()
-                    .any(|body| body.body_key == payload.record.body_key)
-        })
-        .collect::<Vec<_>>();
+    let index = MailIndex::new(
+        headers,
+        recipients,
+        bodies,
+        body_payloads,
+        attachments,
+        attachment_payloads,
+    );
+    render_eml(message, &index, attachment_extensions, separate_attachments)
+}
+
+pub(super) fn render_eml(
+    message: &MessageRecord,
+    index: &MailIndex,
+    attachment_extensions: &[String],
+    separate_attachments: bool,
+) -> Result<Vec<u8>, RenderError> {
+    let parts = index.parts(message);
+    let recipients = &parts.recipients;
+    let payloads = &parts.payloads;
     let text = payloads
         .iter()
         .find(|payload| payload.record.body_type == "text");
@@ -694,9 +769,7 @@ pub(crate) fn serialize_message_eml(
     }
 
     let mut output = Vec::new();
-    let header_record = headers
-        .iter()
-        .find(|header| header.message_key == message.message_key);
+    let header_record = parts.header;
     let mut present = BTreeSet::new();
     if let Some(header_record) = header_record.filter(|header| header.authoritative) {
         if let Some(normalized) = header_record.normalized_headers.as_deref() {
@@ -812,22 +885,17 @@ pub(crate) fn serialize_message_eml(
         );
     }
 
-    let mut selected_attachments = attachments
+    let mut selected_attachments = parts
+        .attachments
         .iter()
+        .copied()
         .filter(|attachment| {
-            attachment.message_key == message.message_key
-                && attachment_extension_allowed(attachment, attachment_extensions)
+            !separate_attachments && attachment_extension_allowed(attachment, attachment_extensions)
         })
         .collect::<Vec<_>>();
     selected_attachments.sort_by_key(|attachment| attachment_order_key(attachment));
     for attachment in selected_attachments {
-        if separate_attachments {
-            continue;
-        }
-        let Some(payload) = attachment_payloads
-            .iter()
-            .find(|payload| payload.record.attachment_key == attachment.attachment_key)
-        else {
+        let Some(payload) = index.payloads.get(attachment.attachment_key.as_str()) else {
             continue;
         };
         if !attachment_payload_matches_record(attachment, payload) {
@@ -945,12 +1013,6 @@ fn append_binary_part(
     output.extend_from_slice(b"\r\n");
 }
 
-fn eligible_messages_contain(message_key: &str, eligible: &[&MessageRecord]) -> bool {
-    eligible
-        .iter()
-        .any(|message| message.message_key == message_key)
-}
-
 pub(crate) fn attachment_extension_allowed(
     attachment: &AttachmentRecord,
     attachment_extensions: &[String],
@@ -972,7 +1034,7 @@ fn append_boundary(output: &mut Vec<u8>, boundary: &str, closing: bool) {
 }
 
 fn recipient_header(
-    recipients: &[RecipientRecord],
+    recipients: &[&RecipientRecord],
     message_key: &str,
     role: &str,
 ) -> Option<String> {
@@ -1150,19 +1212,16 @@ fn attachment_payload_matches_record(
         && record.attachment_key == payload.record.attachment_key
         && record.archive_path == payload.record.archive_path
         && record.size_bytes == payload.bytes.len() as u64
-        && record.sha256 == artifact_sha256(&payload.bytes)
+        && record.sha256 == payload.record.sha256
         && payload.record.size_bytes == payload.bytes.len() as u64
         && payload.record.sha256 == artifact_sha256(&payload.bytes)
 }
 
 fn attachment_payload_status(
     record: &AttachmentRecord,
-    payloads: &[AttachmentPayload],
+    payloads: &HashMap<&str, &AttachmentPayload>,
 ) -> Option<&'static str> {
-    match payloads
-        .iter()
-        .find(|payload| payload.record.attachment_key == record.attachment_key)
-    {
+    match payloads.get(record.attachment_key.as_str()) {
         None => Some("unavailable_attachment_payload"),
         Some(payload) if !attachment_payload_matches_record(record, payload) => {
             Some("attachment_payload_integrity_failed")
