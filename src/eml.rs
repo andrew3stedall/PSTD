@@ -20,6 +20,20 @@ pub fn build_inline_eml_with_attachments(
     text_bytes: &[u8],
     attachments: &[AttachmentPayload],
 ) -> Option<Vec<u8>> {
+    render_inline(
+        message,
+        recipients,
+        text_bytes,
+        &attachments.iter().collect::<Vec<_>>(),
+    )
+}
+
+fn render_inline(
+    message: &MessageRecord,
+    recipients: &[RecipientRecord],
+    text_bytes: &[u8],
+    attachments: &[&AttachmentPayload],
+) -> Option<Vec<u8>> {
     let subject = clean_header(message.subject.as_deref()?)?;
     let sender_address = message
         .sender_email
@@ -107,27 +121,69 @@ pub fn materialize_embedded_message_payloads(
     recipients: &[RecipientRecord],
     bodies: &[BodyPayload],
 ) -> usize {
-    let mut message_counts = BTreeMap::<&str, usize>::new();
+    if !attachments.iter().any(|a| {
+        a.attachment_method == Some(ATTACH_METHOD_EMBEDDED_MESSAGE)
+            && a.embedded_message_key.is_some()
+    }) {
+        return 0;
+    }
+
+    // Only unique child references can be materialized. Limit the joins to those children.
+    let mut children = BTreeMap::new();
+    for a in attachments
+        .iter()
+        .filter(|a| a.attachment_method == Some(ATTACH_METHOD_EMBEDDED_MESSAGE))
+    {
+        if let Some(key) = a.embedded_message_key.as_deref() {
+            children
+                .entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(Child::default()));
+        }
+    }
     for message in messages {
-        *message_counts.entry(&message.message_key).or_default() += 1;
+        if let Some(Some(child)) = children.get_mut(message.message_key.as_str()) {
+            child.ambiguous |= child.message.replace(message).is_some();
+        }
     }
-    let mut body_counts = BTreeMap::<&str, usize>::new();
-    for body in bodies.iter().filter(|body| body.record.body_type == "text") {
-        *body_counts.entry(&body.record.message_key).or_default() += 1;
+    for body in bodies.iter().filter(|b| b.record.body_type == "text") {
+        if let Some(Some(child)) = children.get_mut(body.record.message_key.as_str()) {
+            child.ambiguous |= child.body.replace(body).is_some();
+        }
     }
-    let duplicate_attachment_keys = duplicate_values(
-        attachments
-            .iter()
-            .map(|attachment| attachment.attachment_key.clone()),
-    );
-    let duplicate_embedded_keys = duplicate_values(attachments.iter().filter_map(|attachment| {
-        (attachment.attachment_method == Some(ATTACH_METHOD_EMBEDDED_MESSAGE))
-            .then_some(attachment.embedded_message_key.clone())
-            .flatten()
-    }));
-    let attachment_records = attachments.to_vec();
-    let mut materialized = 0usize;
-    for attachment in attachments.iter_mut() {
+    for recipient in recipients {
+        if let Some(Some(child)) = children.get_mut(recipient.message_key.as_str()) {
+            child.recipients.push(recipient.clone());
+        }
+    }
+    let mut by_key = BTreeMap::new();
+    for payload in payloads.iter() {
+        by_key
+            .entry(payload.record.attachment_key.as_str())
+            .or_insert(payload);
+    }
+    let mut seen = BTreeSet::new();
+    let mut duplicate_attachment_keys = BTreeSet::new();
+    for record in attachments.iter() {
+        let key = record.attachment_key.as_str();
+        if !seen.insert(key) {
+            duplicate_attachment_keys.insert(key);
+        }
+        if let Some(Some(child)) = children.get_mut(record.message_key.as_str()) {
+            match by_key.get(key) {
+                Some(payload)
+                    if record.attachment_method != Some(ATTACH_METHOD_EMBEDDED_MESSAGE) =>
+                {
+                    child.payloads.push(*payload)
+                }
+                _ => child.ambiguous = true,
+            }
+        }
+    }
+
+    // Nested children are rejected, so no new payload can feed a later child.
+    let mut pending = Vec::new();
+    for (position, attachment) in attachments.iter().enumerate() {
         if attachment.attachment_method != Some(ATTACH_METHOD_EMBEDDED_MESSAGE)
             || duplicate_attachment_keys.contains(attachment.attachment_key.as_str())
         {
@@ -136,60 +192,26 @@ pub fn materialize_embedded_message_payloads(
         let Some(child_key) = attachment.embedded_message_key.as_deref() else {
             continue;
         };
-        if duplicate_embedded_keys.contains(child_key)
-            || message_counts.get(child_key) != Some(&1)
-            || body_counts.get(child_key) != Some(&1)
+        let Some(Some(child)) = children.get_mut(child_key) else {
+            continue;
+        };
+        if child.ambiguous {
+            continue;
+        }
+        let (Some(message), Some(body)) = (child.message, child.body) else {
+            continue;
+        };
+        child
+            .payloads
+            .sort_by_key(|p| attachment_order_key(&p.record));
+        if let Some(bytes) = render_inline(message, &child.recipients, &body.bytes, &child.payloads)
         {
-            continue;
+            pending.push((position, bytes));
         }
-        let Some(message) = messages
-            .iter()
-            .find(|message| message.message_key == child_key)
-        else {
-            continue;
-        };
-        let child_recipients = recipients
-            .iter()
-            .filter(|recipient| recipient.message_key == child_key)
-            .cloned()
-            .collect::<Vec<_>>();
-        let Some(body) = bodies
-            .iter()
-            .find(|body| body.record.message_key == child_key && body.record.body_type == "text")
-        else {
-            continue;
-        };
-        let child_attachment_records = attachment_records
-            .iter()
-            .filter(|candidate| candidate.message_key == child_key)
-            .collect::<Vec<_>>();
-        if child_attachment_records
-            .iter()
-            .any(|candidate| candidate.attachment_method == Some(ATTACH_METHOD_EMBEDDED_MESSAGE))
-        {
-            continue;
-        }
-        let mut child_payloads = child_attachment_records
-            .iter()
-            .filter_map(|candidate| {
-                payloads
-                    .iter()
-                    .find(|payload| payload.record.attachment_key == candidate.attachment_key)
-                    .cloned()
-            })
-            .collect::<Vec<_>>();
-        if child_payloads.len() != child_attachment_records.len() {
-            continue;
-        }
-        child_payloads.sort_by_key(|payload| attachment_order_key(&payload.record));
-        let Some(bytes) = build_inline_eml_with_attachments(
-            message,
-            &child_recipients,
-            &body.bytes,
-            &child_payloads,
-        ) else {
-            continue;
-        };
+    }
+    let materialized = pending.len();
+    for (position, bytes) in pending {
+        let attachment = &mut attachments[position];
         attachment.content_type = Some("message/rfc822".to_string());
         attachment.size_bytes = bytes.len() as u64;
         attachment.sha256 = sha256_hex(&bytes);
@@ -203,20 +225,17 @@ pub fn materialize_embedded_message_payloads(
             record: attachment.clone(),
             bytes,
         });
-        materialized += 1;
     }
     materialized
 }
 
-fn duplicate_values(values: impl Iterator<Item = String>) -> BTreeSet<String> {
-    let mut seen = BTreeSet::new();
-    let mut duplicates = BTreeSet::new();
-    for value in values {
-        if !seen.insert(value.clone()) {
-            duplicates.insert(value);
-        }
-    }
-    duplicates
+#[derive(Default)]
+struct Child<'a> {
+    message: Option<&'a MessageRecord>,
+    body: Option<&'a BodyPayload>,
+    recipients: Vec<RecipientRecord>,
+    payloads: Vec<&'a AttachmentPayload>,
+    ambiguous: bool,
 }
 
 fn attachment_order_key(record: &AttachmentRecord) -> (bool, u64, u64, u64, String) {
@@ -229,7 +248,7 @@ fn attachment_order_key(record: &AttachmentRecord) -> (bool, u64, u64, u64, Stri
     )
 }
 
-fn attachment_payloads_are_valid(attachments: &[AttachmentPayload]) -> bool {
+fn attachment_payloads_are_valid(attachments: &[&AttachmentPayload]) -> bool {
     let mut attachment_keys = BTreeSet::new();
     let mut ordinals = BTreeSet::new();
     attachments.iter().all(|attachment| {
