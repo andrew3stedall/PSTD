@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::borrow::Cow;
 use std::fs;
 use std::time::Instant;
 
@@ -82,40 +82,23 @@ pub fn run_extract(config: ExtractConfig) -> PstdResult<ExtractionSummary> {
         ItemTypeFilter::All => None,
         _ => Some(routed_message_keys(&metadata.items)),
     };
-    let output_messages = select_output_messages(&metadata.messages, output_message_keys.as_ref());
-    let output_contacts = output_message_keys.as_ref().map_or_else(
-        || metadata.contacts.clone(),
-        |keys| {
-            metadata
-                .contacts
-                .iter()
-                .filter(|record| keys.contains(&record.message_key))
-                .cloned()
-                .collect()
-        },
+    let output_messages =
+        select_output(&metadata.messages, output_message_keys.as_ref(), |record| {
+            &record.message_key
+        });
+    let output_contacts =
+        select_output(&metadata.contacts, output_message_keys.as_ref(), |record| {
+            &record.message_key
+        });
+    let output_calendars = select_output(
+        &metadata.calendars,
+        output_message_keys.as_ref(),
+        |record| &record.message_key,
     );
-    let output_calendars = output_message_keys.as_ref().map_or_else(
-        || metadata.calendars.clone(),
-        |keys| {
-            metadata
-                .calendars
-                .iter()
-                .filter(|record| keys.contains(&record.message_key))
-                .cloned()
-                .collect()
-        },
-    );
-    let output_non_mail = output_message_keys.as_ref().map_or_else(
-        || metadata.non_mail.clone(),
-        |keys| {
-            metadata
-                .non_mail
-                .iter()
-                .filter(|record| keys.contains(&record.message_key))
-                .cloned()
-                .collect()
-        },
-    );
+    let output_non_mail =
+        select_output(&metadata.non_mail, output_message_keys.as_ref(), |record| {
+            &record.message_key
+        });
     let metadata_status = status_with_property_diagnostics(&metadata.status, &metadata.messages);
 
     let mut folders = JsonlBuffer::new();
@@ -593,15 +576,22 @@ pub fn run_extract(config: ExtractConfig) -> PstdResult<ExtractionSummary> {
     Ok(summary)
 }
 
-fn select_output_messages(
-    messages: &[MessageRecord],
-    selected_keys: Option<&BTreeSet<String>>,
-) -> Vec<MessageRecord> {
-    messages
-        .iter()
-        .filter(|message| selected_keys.is_none_or(|keys| keys.contains(&message.message_key)))
-        .cloned()
-        .collect()
+// The default all-items projection shares the canonical records, including large headers.
+fn select_output<'a, T: Clone>(
+    records: &'a [T],
+    selected_keys: Option<&std::collections::BTreeSet<String>>,
+    key: impl Fn(&T) -> &String,
+) -> Cow<'a, [T]> {
+    match selected_keys {
+        None => Cow::Borrowed(records),
+        Some(keys) => Cow::Owned(
+            records
+                .iter()
+                .filter(|r| keys.contains(key(r)))
+                .cloned()
+                .collect(),
+        ),
+    }
 }
 
 fn cap_diagnostics(issues: &mut Vec<StatusRecord>, limit: usize, run_id: &str) {

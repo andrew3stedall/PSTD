@@ -1178,14 +1178,15 @@ mod tests {
         let first = crate::pst::messages::text_body_payload("m", "first body");
         let last = crate::pst::messages::text_body_payload("m", "last body");
         let hash = last.record.sha256.clone();
+        let payloads = [first, last];
         let result = render_profile(
             OutputProfile::Msg,
             &[],
             &[message],
             &[],
             &[],
-            &[first.record.clone()],
-            &[first, last],
+            std::slice::from_ref(&payloads[0].record),
+            &payloads,
             &[],
             &[],
             &[],

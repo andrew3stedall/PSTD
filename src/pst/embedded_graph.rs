@@ -15,6 +15,13 @@ pub fn build_embedded_graph(
     body_payloads: &[BodyPayload],
     attachment_payloads: &[AttachmentPayload],
 ) -> Vec<EmbeddedGraphRecord> {
+    let mut ordered_attachments = attachments
+        .iter()
+        .filter(|attachment| attachment.attachment_method == Some(5))
+        .collect::<Vec<_>>();
+    if ordered_attachments.is_empty() {
+        return Vec::new();
+    }
     let message_keys = messages
         .iter()
         .map(|message| message.message_key.clone())
@@ -29,10 +36,6 @@ pub fn build_embedded_graph(
         .iter()
         .map(|message| (message.message_key.as_str(), message))
         .collect::<BTreeMap<_, _>>();
-    let mut ordered_attachments = attachments
-        .iter()
-        .filter(|attachment| attachment.attachment_method == Some(5))
-        .collect::<Vec<_>>();
     ordered_attachments.sort_by_key(|attachment| {
         (
             attachment.message_key.clone(),
