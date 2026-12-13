@@ -2,6 +2,13 @@
 
 _Last reviewed: 14 December 2026._
 
+## Mailbox rendering (#646)
+
+Large EML and MSG exports reuse message and payload lookups. Unfiltered
+exports borrow canonical records, and embedded EML no longer copies child
+attachment bytes before encoding. CLI options and file formats are unchanged.
+See the [benchmark method and limits](../operations/mailbox-performance.md).
+
 ## Recent changes and impact summary (September–November 2026)
 
 | Slice / PRs | Summary | Impact |

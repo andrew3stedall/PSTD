@@ -108,6 +108,7 @@ mixed-folder corpora and independent readpst/import differentials pass.
 
 ## Performance and scale
 
+- **Mailbox export (#646)** reuses message and payload indexes. On a synthetic 16,000-message PST, full CLI extraction was 6.74× faster for EML and 31.24× faster for MSG. Default canonical extraction improved 1.36×. See [measurements and limits](docs/operations/mailbox-performance.md).
 - **Content output scaling (PERF-01):** Canonical email and attachment output uses borrowed ownership/ID indexes and serializes one expanded record at a time (47.09× faster 16k-message content output, 32.95× faster attachment text joins). Attachment retrieval streams manifests and validates payload bytes without cloning; duplicate attachment payload IDs and cross-message body-key collisions fail closed. See the [PERF-01 measurements and boundaries](docs/operations/perf-01-content-output.md).
 - **Index lookups, I/O, and release footprint (PERF-02):** NBT and BBT lookups use lazily built O(1) first-occurrence indexes (~440× faster on 100k-entry indexes), PST reads use single-syscall positional reads, and LTO/stripped release builds shrink the binary from 4.03 MB to 2.69 MB on aarch64 Linux.
 - **Scale ceilings (SCALE-01):** Silent 1,000-item candidate caps and the 1,024-page B-tree limit are lifted to 100,000 candidates and 262,144 pages, truncation warnings are prioritised ahead of the diagnostic budget, and embedded-child node budgets count only embedded children rather than all mailbox messages. Remaining super-linear paths are tracked in #618.
