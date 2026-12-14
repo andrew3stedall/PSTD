@@ -47,12 +47,12 @@ use crate::pst::message_metadata::{message_from_properties, status_row};
 use crate::pst::message_ownership::MessageOwnershipResolution;
 use crate::pst::message_table::{classify_message_candidate, discover_message_tables};
 use crate::pst::messages::{
-    body_coverage_report, body_payloads_from_properties, unavailable_body_record,
+    body_coverage_report, body_payloads_without_digests, unavailable_body_record,
     unresolved_body_records, BodyPayload,
 };
 use crate::pst::nbt::{NbtEntry, NbtIndex};
 use crate::pst::node_payload::load_node_property_context_with_fallback_charset;
-use crate::pst::payload_bytes::PayloadPool;
+use crate::pst::payload_bytes::{PayloadBytes, PayloadPool};
 use crate::pst::reader::PstByteReader;
 use crate::pst::recipients::message_recipients;
 use crate::pst::subnodes::{subnode_decode_plans, subnode_references_from_index, SubnodeReference};
@@ -121,6 +121,68 @@ struct FolderDiscoveryOutput {
     status: String,
 }
 
+impl DecodedMessages {
+    /// Hash all payloads decoded without a digest together, then copy each digest to
+    /// the payload's own record and to the message's list of records.
+    fn fill_digests(&mut self) {
+        let mut unhashed: Vec<&PayloadBytes> = self
+            .attachment_payloads
+            .iter()
+            .filter(|payload| payload.record.sha256.is_empty() && !payload.bytes.is_hashed())
+            .map(|payload| &payload.bytes)
+            .collect();
+        unhashed.sort_by_key(|bytes| bytes.allocation());
+        unhashed.dedup_by_key(|bytes| bytes.allocation());
+        let bodies = || {
+            self.body_payloads
+                .iter()
+                .filter(|body| body.record.sha256.is_empty())
+        };
+        let inputs: Vec<&[u8]> = unhashed
+            .iter()
+            .map(|bytes| bytes.as_slice())
+            .chain(bodies().map(|body| body.bytes.as_slice()))
+            .collect();
+        let mut digests = crate::sha256::hex_all(&inputs).into_iter();
+        for (bytes, digest) in unhashed.iter().zip(digests.by_ref()) {
+            bytes.remember_sha256(digest);
+        }
+
+        // Lists hold copies of the payload records in payload order, between records
+        // that already have a digest. A list may have dropped some copies.
+        let mut copies = self
+            .attachments
+            .iter_mut()
+            .filter(|record| record.sha256.is_empty())
+            .peekable();
+        for payload in &mut self.attachment_payloads {
+            if payload.record.sha256.is_empty() {
+                payload.record.sha256 = payload.bytes.sha256().to_string();
+                let key = &payload.record.attachment_key;
+                if let Some(copy) = copies.next_if(|copy| copy.attachment_key == *key) {
+                    copy.sha256.clone_from(&payload.record.sha256);
+                }
+            }
+        }
+        assert!(copies.next().is_none(), "attachment record without payload");
+        let mut copies = self
+            .bodies
+            .iter_mut()
+            .filter(|record| record.sha256.is_empty())
+            .peekable();
+        for body in &mut self.body_payloads {
+            if body.record.sha256.is_empty() {
+                body.record.sha256 = digests.next().expect("one digest per body");
+                let key = &body.record.body_key;
+                if let Some(copy) = copies.next_if(|copy| copy.body_key == *key) {
+                    copy.sha256.clone_from(&body.record.sha256);
+                }
+            }
+        }
+        assert!(copies.next().is_none(), "body record without payload");
+    }
+}
+
 /// Directly decoded messages, with the children embedded in them kept apart.
 #[derive(Default)]
 struct MessageChunk {
@@ -153,6 +215,7 @@ impl MessageChunk {
             rows.attachment_payloads
                 .append(&mut child.attachment_payloads);
         }
+        rows.fill_digests();
         let child_payload_count = materialize_embedded_message_payloads(
             &mut rows.attachments,
             &mut rows.attachment_payloads,
@@ -530,7 +593,7 @@ fn extract_metadata_with_limits(
                         ));
                     }
                     let loaded_body_payloads =
-                        body_payloads_from_properties(&message.message_key, &properties.context);
+                        body_payloads_without_digests(&message.message_key, &properties.context);
                     let body_report =
                         body_coverage_report(&properties.context, &loaded_body_payloads);
                     let unresolved_body_records =
@@ -1554,7 +1617,7 @@ fn recover_embedded_message(
     );
 
     let loaded_body_payloads =
-        body_payloads_from_properties(&message.message_key, &candidate.property_report.context);
+        body_payloads_without_digests(&message.message_key, &candidate.property_report.context);
     let body_report =
         body_coverage_report(&candidate.property_report.context, &loaded_body_payloads);
     let unresolved_body_records = unresolved_body_records(&message.message_key, &body_report);

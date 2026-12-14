@@ -7,3 +7,4 @@ pub mod hexenc;
 pub mod output;
 pub mod progress;
 pub mod pst;
+mod sha256;

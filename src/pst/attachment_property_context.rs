@@ -1,6 +1,6 @@
 use crate::output::{ids, metadata::AttachmentRecord};
 use crate::pst::attachments::{
-    attachment_metadata_from_properties, attachment_payload,
+    attachment_metadata_from_properties, attachment_payload_without_digest,
     unavailable_attachment_record_from_metadata, unavailable_attachment_record_from_properties,
     AttachmentMetadata, AttachmentPayload, ATTACH_METHOD_EMBEDDED_MESSAGE,
 };
@@ -202,7 +202,7 @@ pub fn attachment_payloads_from_property_context_subnodes_with_fallback_charset(
     Vec<EmbeddedMessageCandidate>,
     AttachmentPropertyContextReport,
 ) {
-    attachment_payloads_from_property_context_subnodes_with_pool(
+    let mut result = attachment_payloads_from_property_context_subnodes_with_pool(
         message_key,
         blocks,
         reader,
@@ -210,10 +210,15 @@ pub fn attachment_payloads_from_property_context_subnodes_with_fallback_charset(
         limits,
         fallback_charset,
         &PayloadPool::default(),
-    )
+    );
+    for payload in &mut result.0 {
+        payload.record.sha256 = payload.bytes.sha256().to_string();
+    }
+    result
 }
 
-/// Share byte-identical payloads with others already decoded into `pool`.
+/// Share byte-identical payloads with others already decoded into `pool`. Their
+/// records' `sha256` stays empty so that many payloads can be hashed together.
 pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
     message_key: &str,
     blocks: &[PayloadBlock],
@@ -240,6 +245,7 @@ pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
     )
 }
 
+/// As above, keeping full property evidence only for an archive.
 pub(crate) fn message_attachment_properties(
     message_key: &str,
     blocks: &[PayloadBlock],
@@ -335,8 +341,12 @@ pub(crate) fn message_attachment_properties(
         };
         match resolved {
             Ok((bytes, source_status)) => {
-                let mut payload =
-                    attachment_payload(message_key, ordinal, metadata, pool.share(bytes));
+                let mut payload = attachment_payload_without_digest(
+                    message_key,
+                    ordinal,
+                    metadata,
+                    pool.share(bytes),
+                );
                 payload.record.extraction_status = source_status;
                 payloads.push(payload);
             }

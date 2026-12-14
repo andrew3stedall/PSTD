@@ -4,8 +4,6 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sha2::{Digest, Sha256};
-
 /// Attachment bytes whose SHA-256 is computed on first use and then remembered.
 ///
 /// Clones share one allocation. The bytes cannot change after construction, so a
@@ -24,11 +22,28 @@ impl PayloadBytes {
         &self.0.bytes
     }
 
+    /// Whether the digest is already known.
+    pub(crate) fn is_hashed(&self) -> bool {
+        self.0.sha256.get().is_some()
+    }
+
+    /// Identifies the allocation that clones share.
+    pub(crate) fn allocation(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    /// Remember a digest computed together with others. It must describe these bytes.
+    pub(crate) fn remember_sha256(&self, sha256: String) {
+        debug_assert_eq!(sha256, crate::sha256::hex(&self.0.bytes));
+        // Another thread may have computed the same digest first.
+        let _ = self.0.sha256.set(sha256);
+    }
+
     /// Lowercase hexadecimal SHA-256. Concurrent first callers wait for one computation.
     pub fn sha256(&self) -> &str {
         self.0
             .sha256
-            .get_or_init(|| crate::hexenc::encode(Sha256::digest(&self.0.bytes)))
+            .get_or_init(|| crate::sha256::hex(&self.0.bytes))
     }
 }
 
