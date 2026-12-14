@@ -99,15 +99,16 @@ pub struct MetadataExtractionOutput {
     pub status: String,
 }
 
-#[derive(Debug, Clone)]
-struct EmbeddedMessageExtractionOutput {
-    messages: Vec<MessageRecord>,
-    headers: Vec<HeaderProjectionRecord>,
-    recipients: Vec<RecipientRecord>,
-    bodies: Vec<BodyRecord>,
-    body_payloads: Vec<BodyPayload>,
-    attachments: Vec<AttachmentRecord>,
-    attachment_payloads: Vec<AttachmentPayload>,
+/// Messages and everything that belongs to them.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DecodedMessages {
+    pub messages: Vec<MessageRecord>,
+    pub headers: Vec<HeaderProjectionRecord>,
+    pub recipients: Vec<RecipientRecord>,
+    pub bodies: Vec<BodyRecord>,
+    pub body_payloads: Vec<BodyPayload>,
+    pub attachments: Vec<AttachmentRecord>,
+    pub attachment_payloads: Vec<AttachmentPayload>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,97 +124,88 @@ struct FolderDiscoveryOutput {
     status: String,
 }
 
+/// Directly decoded messages, with the children embedded in them kept apart.
 #[derive(Default)]
 struct MessageChunk {
-    headers: Vec<HeaderProjectionRecord>,
-    messages: Vec<MessageRecord>,
-    recipients: Vec<RecipientRecord>,
-    bodies: Vec<BodyRecord>,
-    body_payloads: Vec<BodyPayload>,
-    attachments: Vec<AttachmentRecord>,
-    attachment_payloads: Vec<AttachmentPayload>,
-    embedded_message_outputs: Vec<EmbeddedMessageExtractionOutput>,
+    parents: DecodedMessages,
+    children: Vec<DecodedMessages>,
+}
+
+struct CompleteMessages {
+    rows: DecodedMessages,
+    child_count: usize,
+    child_payload_count: usize,
 }
 
 impl MessageChunk {
-    fn append(&mut self, mut other: Self) {
-        self.headers.append(&mut other.headers);
-        self.messages.append(&mut other.messages);
-        self.recipients.append(&mut other.recipients);
-        self.bodies.append(&mut other.bodies);
-        self.body_payloads.append(&mut other.body_payloads);
-        self.attachments.append(&mut other.attachments);
-        self.attachment_payloads
-            .append(&mut other.attachment_payloads);
-        self.embedded_message_outputs
-            .append(&mut other.embedded_message_outputs);
-    }
-
-    fn send_mail(&self, sink: &MailSink) -> PstdResult<()> {
-        sink(DecodedMail {
-            messages: &self.messages,
-            headers: &self.headers,
-            recipients: &self.recipients,
-            bodies: &self.bodies,
-            body_payloads: &self.body_payloads,
-        })?;
-        for child in &self.embedded_message_outputs {
-            sink(DecodedMail {
-                messages: &child.messages,
-                headers: &child.headers,
-                recipients: &child.recipients,
-                bodies: &child.bodies,
-                body_payloads: &child.body_payloads,
-            })?;
+    /// Append children after all parents and render the children that parents hold
+    /// as attachments. A parent and its children are always in the same chunk.
+    fn complete(self) -> CompleteMessages {
+        let Self {
+            parents: mut rows,
+            children,
+        } = self;
+        let child_count = children.iter().map(|child| child.messages.len()).sum();
+        for mut child in children {
+            rows.headers.append(&mut child.headers);
+            rows.messages.append(&mut child.messages);
+            rows.recipients.append(&mut child.recipients);
+            rows.bodies.append(&mut child.bodies);
+            rows.body_payloads.append(&mut child.body_payloads);
+            rows.attachments.append(&mut child.attachments);
+            rows.attachment_payloads
+                .append(&mut child.attachment_payloads);
         }
-        Ok(())
+        let child_payload_count = materialize_embedded_message_payloads(
+            &mut rows.attachments,
+            &mut rows.attachment_payloads,
+            &rows.messages,
+            &rows.recipients,
+            &rows.body_payloads,
+        );
+        CompleteMessages {
+            rows,
+            child_count,
+            child_payload_count,
+        }
     }
 }
 
-/// Messages decoded before their mail is handed on. Small batches also balance
-/// workers when message sizes differ.
+/// Messages decoded before they are handed on. Small batches also balance workers
+/// when message sizes differ.
 const DECODE_BATCH: usize = 32;
 
-/// Decode batches on up to `jobs` threads and pass each one to `sink` as soon as it
-/// is ready. Rows are joined in NBT order, regardless of completion order.
+/// Decode batches on up to `jobs` threads. Each worker passes its batch to `sink`
+/// before taking another, so only unfinished batches are held in memory.
 fn decode_batches(
     entries: &[NbtEntry],
     jobs: usize,
-    sink: &MailSink,
+    sink: &MessageSink,
     decode: impl Fn(&[NbtEntry]) -> MessageChunk + Sync,
-) -> PstdResult<MessageChunk> {
+) -> PstdResult<()> {
     let next = AtomicUsize::new(0);
-    let run = || -> PstdResult<Vec<(usize, MessageChunk)>> {
-        let mut done = Vec::new();
+    let run = || -> PstdResult<()> {
         loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
             let Some(batch) = entries.chunks(DECODE_BATCH).nth(index) else {
-                return Ok(done);
+                return Ok(());
             };
-            let chunk = decode(batch);
-            if let Err(error) = chunk.send_mail(sink) {
+            if let Err(error) = sink(decode(batch).complete().rows) {
                 // Nothing will be published, so stop the other workers early.
                 next.store(entries.len(), Ordering::Relaxed);
                 return Err(error);
             }
-            done.push((index, chunk));
         }
     };
     let workers = jobs.min(entries.len().div_ceil(DECODE_BATCH));
-    let mut chunks = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let others = (1..workers).map(|_| scope.spawn(run)).collect::<Vec<_>>();
-        let mut chunks = run()?;
+        run()?;
         for other in others {
-            chunks.append(&mut other.join().expect("message decoder panicked")?);
+            other.join().expect("message decoder panicked")?;
         }
-        Ok::<_, PstdError>(chunks)
-    })?;
-    chunks.sort_unstable_by_key(|(index, _)| *index);
-    let mut joined = MessageChunk::default();
-    for (_, chunk) in chunks {
-        joined.append(chunk);
-    }
-    Ok(joined)
+        Ok(())
+    })
 }
 
 #[derive(Default)]
@@ -273,27 +265,19 @@ pub fn extract_metadata_with_fallback_charset(
     )
 }
 
-/// Rows of messages that are fully decoded. Nothing later in extraction changes them.
-pub(super) struct DecodedMail<'a> {
-    pub messages: &'a [MessageRecord],
-    pub headers: &'a [HeaderProjectionRecord],
-    pub recipients: &'a [RecipientRecord],
-    pub bodies: &'a [BodyRecord],
-    pub body_payloads: &'a [BodyPayload],
-}
+/// Receives complete messages from any worker, in no particular order.
+pub(super) type MessageSink<'a> = dyn Fn(DecodedMessages) -> PstdResult<()> + Sync + 'a;
 
-/// Receives decoded mail from any worker, in no particular order.
-pub(super) type MailSink<'a> = dyn Fn(DecodedMail) -> PstdResult<()> + Sync + 'a;
-
-/// Direct output consumes only the canonical message and payload collections.
-pub(super) fn extract_file_records(
+/// Decode a mailbox for direct output. Every message goes to `sink` exactly once and
+/// is not kept. Returns the issues found.
+pub(super) fn stream_messages(
     input_path: &str,
     run_id: &str,
     pst_id: &str,
     jobs: usize,
-    sink: &MailSink,
-) -> PstdResult<MetadataExtractionOutput> {
-    extract_metadata_with_limits(
+    sink: &MessageSink,
+) -> PstdResult<Vec<StatusRecord>> {
+    let output = extract_metadata_with_limits(
         input_path,
         run_id,
         pst_id,
@@ -301,7 +285,8 @@ pub(super) fn extract_file_records(
         ParserLimits::default(),
         InputLimits::default().max_candidate_items,
         Some((jobs, sink)),
-    )
+    )?;
+    Ok(output.issues)
 }
 
 fn extract_metadata_with_limits(
@@ -311,7 +296,7 @@ fn extract_metadata_with_limits(
     fallback_charset: Option<&str>,
     limits: ParserLimits,
     max_candidate_items: usize,
-    files: Option<(usize, &MailSink)>,
+    files: Option<(usize, &MessageSink)>,
 ) -> PstdResult<MetadataExtractionOutput> {
     let reader = PstByteReader::open(input_path)?;
     let header = PstHeader::parse(&reader)?;
@@ -965,46 +950,63 @@ fn extract_metadata_with_limits(
             }
         }
         MessageChunk {
-            headers,
-            messages,
-            recipients,
-            bodies,
-            body_payloads,
-            attachments,
-            attachment_payloads,
-            embedded_message_outputs,
+            parents: DecodedMessages {
+                messages,
+                headers,
+                recipients,
+                bodies,
+                body_payloads,
+                attachments,
+                attachment_payloads,
+            },
+            children: embedded_message_outputs,
         }
     };
     let entries = &message_table_discovery.message_candidates;
     let entries = &entries[..entries.len().min(max_candidate_items)];
-    // The portable seek-based reader shares a cursor across clones.
-    let chunk = if let Some((jobs, sink)) = files {
-        let jobs = if cfg!(any(unix, windows)) { jobs } else { 1 };
-        decode_batches(entries, jobs, sink, |batch| {
-            decode(batch, &mut DecodeStats::default())
-        })?
-    } else {
-        decode(entries, &mut stats)
-    };
-    let MessageChunk {
-        mut headers,
-        mut messages,
-        mut recipients,
-        mut bodies,
-        mut body_payloads,
-        mut attachments,
-        mut attachment_payloads,
-        embedded_message_outputs,
-    } = chunk;
-    if nbt.entries.is_empty() {
-        messages.push(status_row(
+    // A PST without any node entries still reports why it has no messages.
+    let status_message = nbt.entries.is_empty().then(|| {
+        status_row(
             run_id,
             pst_id,
             &root_folder.folder_key,
             &root_folder.folder_path,
             &metadata_status,
-        ));
+        )
+    });
+    if let Some((jobs, sink)) = files {
+        // The portable seek-based reader shares a cursor across clones.
+        let jobs = if cfg!(any(unix, windows)) { jobs } else { 1 };
+        decode_batches(entries, jobs, sink, |batch| {
+            decode(batch, &mut DecodeStats::default())
+        })?;
+        if let Some(message) = status_message {
+            sink(DecodedMessages {
+                messages: vec![message],
+                ..DecodedMessages::default()
+            })?;
+        }
+        return Ok(MetadataExtractionOutput {
+            issues,
+            ..Default::default()
+        });
     }
+    let mut chunk = decode(entries, &mut stats);
+    chunk.parents.messages.extend(status_message);
+    let CompleteMessages {
+        rows:
+            DecodedMessages {
+                messages,
+                headers,
+                recipients,
+                bodies,
+                body_payloads,
+                attachments,
+                attachment_payloads,
+            },
+        child_count: embedded_message_count,
+        child_payload_count: embedded_message_payload_count,
+    } = chunk.complete();
     issues.append(&mut stats.issues);
 
     let DecodeStats {
@@ -1036,39 +1038,6 @@ fn extract_metadata_with_limits(
         compatibility_triage,
         ..
     } = stats;
-    let embedded_message_count = embedded_message_outputs
-        .iter()
-        .map(|output| output.messages.len())
-        .sum::<usize>();
-    for mut output in embedded_message_outputs {
-        headers.append(&mut output.headers);
-        messages.append(&mut output.messages);
-        recipients.append(&mut output.recipients);
-        bodies.append(&mut output.bodies);
-        body_payloads.append(&mut output.body_payloads);
-        attachments.append(&mut output.attachments);
-        attachment_payloads.append(&mut output.attachment_payloads);
-    }
-    let embedded_message_payload_count = materialize_embedded_message_payloads(
-        &mut attachments,
-        &mut attachment_payloads,
-        &messages,
-        &recipients,
-        &body_payloads,
-    );
-    if !archive {
-        return Ok(MetadataExtractionOutput {
-            messages,
-            headers,
-            recipients,
-            bodies,
-            body_payloads,
-            attachments,
-            attachment_payloads,
-            issues,
-            ..Default::default()
-        });
-    }
     let subnode_plans = subnode_decode_plans(&subnode_report.references, limits);
     let mut evidence = subnode_report
         .references
@@ -1576,7 +1545,7 @@ fn recover_embedded_message(
     limits: ParserLimits,
     pool: &PayloadPool,
     depth: usize,
-) -> EmbeddedMessageExtractionOutput {
+) -> DecodedMessages {
     let selected_charset = Some(
         candidate
             .property_report
@@ -1745,7 +1714,7 @@ fn recover_embedded_message(
     let mut headers = vec![header];
     headers.extend(nested_headers);
 
-    EmbeddedMessageExtractionOutput {
+    DecodedMessages {
         messages,
         headers,
         recipients,
@@ -2122,40 +2091,51 @@ mod tests {
     }
 
     fn batch_chunk(batch: &[NbtEntry]) -> MessageChunk {
-        MessageChunk {
+        let messages = |suffix: &str| DecodedMessages {
             messages: batch
                 .iter()
                 .map(|entry| {
                     let mut message = candidate_message("run", "pst", "", "", entry, "");
-                    message.message_key = entry.node_id.0.to_string();
+                    message.message_key = format!("{}{suffix}", entry.node_id.0);
                     message
                 })
                 .collect(),
-            ..MessageChunk::default()
+            ..DecodedMessages::default()
+        };
+        MessageChunk {
+            parents: messages(""),
+            children: vec![messages("-child")],
         }
     }
 
     #[test]
-    fn decode_batches_join_in_source_order_and_send_each_message_once() {
+    fn decode_batches_send_each_message_once_with_its_children() {
         for count in [0, 1, DECODE_BATCH, DECODE_BATCH * 9 + 5] {
-            let expected: Vec<_> = (0..count).map(|id| id.to_string()).collect();
+            let mut expected: Vec<_> = (0..count)
+                .flat_map(|id| [format!("{id}"), format!("{id}-child")])
+                .collect();
+            expected.sort();
             for jobs in [1, 8] {
                 let sent = std::sync::Mutex::new(Vec::new());
-                let joined = decode_batches(
+                decode_batches(
                     &batch_entries(count),
                     jobs,
-                    &|mail| {
-                        let keys = mail.messages.iter().map(|m| m.message_key.clone());
+                    &|rows| {
+                        let keys = rows.messages.into_iter().map(|m| m.message_key);
+                        let keys: Vec<_> = keys.collect();
+                        for pair in keys.chunks(keys.len() / 2).collect::<Vec<_>>()[..].windows(2) {
+                            for (parent, child) in pair[0].iter().zip(pair[1]) {
+                                assert_eq!(&format!("{parent}-child"), child);
+                            }
+                        }
                         sent.lock().unwrap().extend(keys);
                         Ok(())
                     },
                     batch_chunk,
                 )
                 .unwrap();
-                let keys: Vec<_> = joined.messages.into_iter().map(|m| m.message_key).collect();
-                assert_eq!(keys, expected);
                 let mut sent = sent.into_inner().unwrap();
-                sent.sort_by_key(|key| key.parse::<usize>().unwrap());
+                sent.sort();
                 assert_eq!(sent, expected);
             }
         }

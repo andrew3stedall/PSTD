@@ -6,14 +6,13 @@
 //! lossless for the non-attachment portion of a message.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Write;
-use std::thread;
 
 use crate::error::PstdResult;
 
 use crate::output::metadata::{
     AttachmentRecord, BodyRecord, HeaderProjectionRecord, MessageRecord, RecipientRecord,
 };
+use crate::output::sorted_rows::RowBatch;
 use crate::pst::attachments::AttachmentPayload;
 use crate::pst::messages::BodyPayload;
 
@@ -171,24 +170,17 @@ pub fn iter_email_content_records<'a>(
     })
 }
 
-/// Messages each worker formats before its rows are written in order.
-const CONTENT_BATCH: usize = 256;
-
-/// Stream canonical `email_content.ndjson` rows directly in sorted `message_key`
-/// order without cloning records or paying `#[serde(flatten)]` intermediate map
-/// allocation overhead. When `jobs > 1`, message chunks are formatted in parallel
-/// and written sequentially in deterministic order.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_email_content_ndjson(
-    mut out: impl Write,
+/// Format canonical `email_content.ndjson` rows, keyed by `message_key`, without
+/// cloning records or paying `#[serde(flatten)]` intermediate map allocation
+/// overhead. The records must hold everything that belongs to `messages`.
+pub(crate) fn email_content_rows(
     messages: &[MessageRecord],
     headers: &[HeaderProjectionRecord],
     recipients: &[RecipientRecord],
     bodies: &[BodyRecord],
     body_payloads: &[BodyPayload],
     attachments: &[AttachmentRecord],
-    jobs: usize,
-) -> PstdResult<()> {
+) -> PstdResult<RowBatch<String>> {
     let mut body_payload_map: HashMap<&str, &BodyPayload> =
         HashMap::with_capacity(body_payloads.len());
     for payload in body_payloads {
@@ -214,55 +206,51 @@ pub(crate) fn write_email_content_ndjson(
             .entry(header.message_key.as_str())
             .or_insert(header);
     }
-    let mut output_messages: Vec<&MessageRecord> = messages.iter().collect();
-    output_messages.sort_by(|left, right| left.message_key.cmp(&right.message_key));
-
-    let format_chunk = |chunk: &[&MessageRecord]| -> PstdResult<Vec<u8>> {
-        let mut buf = Vec::with_capacity(chunk.len() * 1024);
-        let mut scratch = Vec::with_capacity(1024);
-        let mut message_bodies: Vec<&BodyRecord> = Vec::new();
-        let mut message_recipients: Vec<&RecipientRecord> = Vec::new();
-        let mut message_attachments: Vec<&AttachmentRecord> = Vec::new();
-        for &message in chunk {
-            let key = message.message_key.as_str();
-            message_bodies.clear();
-            if let Some(list) = bodies_by_message.get(key) {
-                message_bodies.extend_from_slice(list);
-            }
-            if let Some(extra) = payloads_by_message.get(key) {
-                for &payload in extra {
-                    let bkey = payload.record.body_key.as_str();
-                    if !message_bodies.iter().any(|b| b.body_key == bkey) {
-                        message_bodies.push(&payload.record);
-                    }
+    let mut rows = RowBatch::new(messages.len());
+    let mut scratch = Vec::with_capacity(1024);
+    let mut message_bodies: Vec<&BodyRecord> = Vec::new();
+    let mut message_recipients: Vec<&RecipientRecord> = Vec::new();
+    let mut message_attachments: Vec<&AttachmentRecord> = Vec::new();
+    for message in messages {
+        let key = message.message_key.as_str();
+        message_bodies.clear();
+        if let Some(list) = bodies_by_message.get(key) {
+            message_bodies.extend_from_slice(list);
+        }
+        if let Some(extra) = payloads_by_message.get(key) {
+            for &payload in extra {
+                let bkey = payload.record.body_key.as_str();
+                if !message_bodies.iter().any(|b| b.body_key == bkey) {
+                    message_bodies.push(&payload.record);
                 }
             }
-            message_bodies.sort_by(|left, right| {
-                (body_order(&left.body_type), &left.body_key)
-                    .cmp(&(body_order(&right.body_type), &right.body_key))
+        }
+        message_bodies.sort_by(|left, right| {
+            (body_order(&left.body_type), &left.body_key)
+                .cmp(&(body_order(&right.body_type), &right.body_key))
+        });
+
+        message_recipients.clear();
+        if let Some(list) = recipients_by_message.get(key) {
+            message_recipients.extend_from_slice(list);
+            message_recipients.sort_by(|left, right| {
+                (left.ordinal, &left.recipient_type, &left.recipient_key).cmp(&(
+                    right.ordinal,
+                    &right.recipient_type,
+                    &right.recipient_key,
+                ))
             });
+        }
 
-            message_recipients.clear();
-            if let Some(list) = recipients_by_message.get(key) {
-                message_recipients.extend_from_slice(list);
-                message_recipients.sort_by(|left, right| {
-                    (left.ordinal, &left.recipient_type, &left.recipient_key).cmp(&(
-                        right.ordinal,
-                        &right.recipient_type,
-                        &right.recipient_key,
-                    ))
-                });
-            }
+        message_attachments.clear();
+        if let Some(list) = attachments_by_message.get(key) {
+            message_attachments.extend_from_slice(list);
+            message_attachments.sort_by(|left, right| {
+                (left.ordinal, &left.attachment_key).cmp(&(right.ordinal, &right.attachment_key))
+            });
+        }
 
-            message_attachments.clear();
-            if let Some(list) = attachments_by_message.get(key) {
-                message_attachments.extend_from_slice(list);
-                message_attachments.sort_by(|left, right| {
-                    (left.ordinal, &left.attachment_key)
-                        .cmp(&(right.ordinal, &right.attachment_key))
-                });
-            }
-
+        rows.push(message.message_key.clone(), |buf| {
             buf.extend_from_slice(br#"{"record_type":"email_content","schema_version":1,"#);
             scratch.clear();
             serde_json::to_writer(&mut scratch, message)?;
@@ -270,7 +258,7 @@ pub(crate) fn write_email_content_ndjson(
 
             buf.extend_from_slice(br#","header_projection":"#);
             match headers_by_message.get(key) {
-                Some(header) => serde_json::to_writer(&mut buf, header)?,
+                Some(header) => serde_json::to_writer(&mut *buf, header)?,
                 None => buf.extend_from_slice(b"null"),
             }
 
@@ -279,7 +267,7 @@ pub(crate) fn write_email_content_ndjson(
                 if idx > 0 {
                     buf.push(b',');
                 }
-                serde_json::to_writer(&mut buf, recipient)?;
+                serde_json::to_writer(&mut *buf, recipient)?;
             }
 
             buf.extend_from_slice(br#"],"bodies":["#);
@@ -295,7 +283,7 @@ pub(crate) fn write_email_content_ndjson(
                 if payload.is_some() && matches!(body.body_type.as_str(), "text" | "html" | "rtf") {
                     reconstructible = true;
                 }
-                serde_json::to_writer(&mut buf, body)?;
+                serde_json::to_writer(&mut *buf, body)?;
                 debug_assert_eq!(buf.last(), Some(&b'}'));
                 buf.pop();
                 match payload {
@@ -310,7 +298,7 @@ pub(crate) fn write_email_content_ndjson(
                             (None, None)
                         };
                         buf.extend_from_slice(br#","payload_present":true,"raw_bytes_base64":""#);
-                        push_base64(&mut buf, &payload.bytes);
+                        push_base64(buf, &payload.bytes);
                         buf.extend_from_slice(br#"","decoded_bytes_base64":"#);
                         match &decoded_b64 {
                             Some(encoded) => {
@@ -322,9 +310,9 @@ pub(crate) fn write_email_content_ndjson(
                         }
                         buf.extend_from_slice(br#","text":"#);
                         let text = std::str::from_utf8(&payload.bytes).ok();
-                        serde_json::to_writer(&mut buf, &text)?;
+                        serde_json::to_writer(&mut *buf, &text)?;
                         buf.extend_from_slice(br#","rendered_html":"#);
-                        serde_json::to_writer(&mut buf, &rendered_html)?;
+                        serde_json::to_writer(&mut *buf, &rendered_html)?;
                         buf.push(b'}');
                     }
                     None => {
@@ -340,7 +328,7 @@ pub(crate) fn write_email_content_ndjson(
                 if idx > 0 {
                     buf.push(b',');
                 }
-                serde_json::to_writer(&mut buf, &attachment.attachment_key)?;
+                serde_json::to_writer(&mut *buf, &attachment.attachment_key)?;
             }
 
             buf.extend_from_slice(br#"],"attachments":["#);
@@ -348,7 +336,7 @@ pub(crate) fn write_email_content_ndjson(
                 if idx > 0 {
                     buf.push(b',');
                 }
-                serde_json::to_writer(&mut buf, attachment)?;
+                serde_json::to_writer(&mut *buf, attachment)?;
             }
 
             buf.extend_from_slice(br#"],"reconstruction_status":""#);
@@ -357,28 +345,11 @@ pub(crate) fn write_email_content_ndjson(
             } else {
                 b"body_payload_unavailable"
             });
-            buf.extend_from_slice(b"\"}\n");
-        }
-        Ok(buf)
-    };
-
-    // Rounds bound the buffered rows to one batch per worker.
-    for round in output_messages.chunks(CONTENT_BATCH * jobs.max(1)) {
-        thread::scope(|scope| -> PstdResult<()> {
-            let mut batches = round.chunks(CONTENT_BATCH);
-            let first = batches.next().unwrap_or_default();
-            let others = batches
-                .map(|batch| scope.spawn(move || format_chunk(batch)))
-                .collect::<Vec<_>>();
-            out.write_all(&format_chunk(first)?)?;
-            for other in others {
-                out.write_all(&other.join().expect("content formatter panicked")?)?;
-            }
+            buf.extend_from_slice(b"\"}");
             Ok(())
         })?;
     }
-    out.flush()?;
-    Ok(())
+    Ok(rows)
 }
 
 fn push_base64(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -640,6 +611,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{base64_decode, base64_encode};
+    use crate::output::sorted_rows::SortedRows;
 
     #[test]
     fn base64_round_trips_empty_and_binary_content() {
@@ -671,20 +643,23 @@ mod tests {
             serde_json::to_writer(&mut expected, &row).unwrap();
             expected.push(b'\n');
         }
-        for jobs in [1, 4] {
-            let mut actual = Vec::new();
-            super::write_email_content_ndjson(
-                &mut actual,
+        let rows = SortedRows::default();
+        rows.add(
+            super::email_content_rows(
                 &extracted.messages,
                 &extracted.headers,
                 &extracted.recipients,
                 &extracted.bodies,
                 &extracted.body_payloads,
                 &extracted.attachments,
-                jobs,
             )
-            .unwrap();
-            assert_eq!(actual, expected, "mismatch with jobs={jobs}");
-        }
+            .unwrap(),
+        );
+        let batches = rows.into_batches();
+        let actual: Vec<u8> = SortedRows::sorted(&batches)
+            .into_iter()
+            .flat_map(|(_, row)| row.iter().copied())
+            .collect();
+        assert_eq!(actual, expected);
     }
 }

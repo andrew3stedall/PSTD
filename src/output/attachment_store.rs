@@ -1,15 +1,18 @@
 //! Retrieval of disk-materialized attachment bytes by stable attachment ID.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
-use std::thread;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
 use crate::error::{PstdError, PstdResult};
+use crate::output::attachment_index::AttachmentIndex;
 use crate::output::metadata::AttachmentRecord;
+use crate::output::sorted_rows::{write_slices, RowBatch, SortedRows};
 use crate::pst::attachments::AttachmentPayload;
 use crate::pst::payload_bytes::PayloadBytes;
 
@@ -29,13 +32,18 @@ pub fn write_disk_attachments(
 ) -> PstdResult<(Vec<u8>, usize)> {
     let root = extraction_root.as_ref();
     let mut manifest = Vec::new();
-    let count = write_disk_rows(root, records, payloads, &mut manifest, false, 1)?;
+    let store = AttachmentStore::new(false);
+    store.add(records, payloads, |path, bytes| {
+        write_attachment_file(root, &path, bytes)
+    })?;
+    let count = store.finish(&mut manifest)?;
     fs::write(root.join("attachments.jsonl"), &manifest)?;
     Ok((manifest, count.files))
 }
 
 #[derive(Default)]
 pub(crate) struct StorageCounts {
+    pub records: usize,
     pub files: usize,
     pub reused: usize,
     pub bytes_saved: u64,
@@ -45,134 +53,307 @@ fn shared_path(hash: &str) -> String {
     format!("attachments/sha256/{hash}")
 }
 
-/// Stream the manifest for staged exports without retaining another mailbox-sized buffer.
-pub(crate) fn write_disk_rows(
-    root: &Path,
-    records: &[AttachmentRecord],
-    payloads: &[AttachmentPayload],
-    mut manifest: impl Write,
-    deduplicate: bool,
-    jobs: usize,
-) -> PstdResult<StorageCounts> {
-    let index = crate::output::attachment_index::AttachmentIndex::new(records, payloads);
-    let mut used_paths = std::collections::BTreeSet::new();
-    let mut used_ids = std::collections::BTreeSet::new();
-    // Validate all ambiguous mappings before writing any attachment bytes.
-    for record in &index.records {
-        let path = safe_relative_path(&record.archive_path)?;
-        if !used_paths.insert(path) {
-            return Err(PstdError::OutputWrite(format!(
-                "duplicate attachment archive path: {}",
-                record.archive_path
-            )));
-        }
-        if !used_ids.insert(record.attachment_key.as_str()) {
-            return Err(PstdError::OutputWrite(format!(
-                "duplicate attachment ID in records: {}",
-                record.attachment_key
-            )));
-        }
-        index.payload(&record.attachment_key).map_err(|reason| {
-            PstdError::OutputWrite(format!("{reason}: {}", record.attachment_key))
-        })?;
-    }
-    let mut counts = StorageCounts::default();
-    let mut files = Vec::<(String, &PayloadBytes)>::new();
-    // Only index bytes whose digest was verified in this run.
-    let mut stored = HashMap::<&str, &PayloadBytes>::new();
-    for record in &index.records {
-        let payload = index.payload(&record.attachment_key).map_err(|reason| {
-            PstdError::OutputWrite(format!("{reason}: {}", record.attachment_key))
-        })?;
-        let (materialized_path, status) = match payload {
-            Some(payload) if payload_identity_matches(payload, record) => {
-                let prior = stored.get(record.sha256.as_str()).copied();
-                if payload.bytes.sha256() != record.sha256 {
-                    (None, "attachment_payload_integrity_failed")
-                } else if prior == Some(&payload.bytes) {
-                    counts.reused += 1;
-                    counts.bytes_saved += record.size_bytes;
-                    (Some(shared_path(&record.sha256)), "attachment_file_reused")
-                } else if prior.is_some() {
-                    return Err(PstdError::OutputWrite(
-                        "different attachment bytes share a verified SHA-256".into(),
-                    ));
-                } else {
-                    let relative = if deduplicate {
-                        stored.insert(&record.sha256, &payload.bytes);
-                        shared_path(&record.sha256)
-                    } else {
-                        record.archive_path.clone()
-                    };
-                    files.push((relative.clone(), &payload.bytes));
-                    counts.files += 1;
-                    (Some(relative), "attachment_file_emitted")
-                }
-            }
-            Some(_) => (None, "attachment_payload_integrity_failed"),
-            None => (None, "attachment_payload_unavailable"),
-        };
+/// Attachments sort by message, ordinal and ID in the manifest.
+type RowKey = (String, u64, String);
 
-        let mut value = serde_json::to_value(record)?;
-        let Some(object) = value.as_object_mut() else {
-            return Err(PstdError::OutputWrite(
-                "attachment record did not serialize as an object".to_string(),
-            ));
-        };
-        object.insert(
-            "materialized_path".to_string(),
-            materialized_path
-                .map(serde_json::Value::String)
-                .unwrap_or(serde_json::Value::Null),
-        );
-        object.insert(
-            "materialization_status".to_string(),
-            serde_json::Value::String(status.to_string()),
-        );
-        serde_json::to_writer(&mut manifest, &value)?;
-        manifest.write_all(b"\n")?;
-    }
-    manifest.flush()?;
-    write_files(root, &files, deduplicate, jobs)?;
-    Ok(counts)
+/// A manifest row whose shared file may turn out to belong to an earlier row.
+struct SharedRow {
+    key: RowKey,
+    /// Where the status value belongs in the formatted row.
+    status_at: usize,
+    json: Vec<u8>,
+    sha256: String,
+    size_bytes: u64,
 }
 
-fn write_files(
-    root: &Path,
-    files: &[(String, &PayloadBytes)],
+/// Writes attachment files from any thread and in any order. The manifest is
+/// written at the end, in key order.
+pub(crate) struct AttachmentStore {
     deduplicate: bool,
-    jobs: usize,
-) -> PstdResult<()> {
-    if deduplicate && !files.is_empty() {
-        fs::create_dir_all(root.join("attachments/sha256"))?;
+    rows: SortedRows<RowKey>,
+    shared_rows: Mutex<Vec<SharedRow>>,
+    /// Bytes behind each shared file. Only bytes whose digest was verified are added.
+    stored: Mutex<HashMap<String, PayloadBytes>>,
+    files: AtomicUsize,
+}
+
+impl AttachmentStore {
+    pub fn new(deduplicate: bool) -> Self {
+        Self {
+            deduplicate,
+            rows: SortedRows::default(),
+            shared_rows: Mutex::default(),
+            stored: Mutex::default(),
+            files: AtomicUsize::new(0),
+        }
     }
-    let write_group = |group: &[(String, &PayloadBytes)]| -> PstdResult<()> {
-        for (relative, bytes) in group {
-            let path = root.join(relative);
-            if deduplicate {
-                fs::File::create_new(path)?.write_all(bytes)?;
-            } else {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
+
+    /// Add every attachment of some messages. `write` receives a path relative to the
+    /// extraction root, at most once per path, and only for verified bytes.
+    pub fn add(
+        &self,
+        records: &[AttachmentRecord],
+        payloads: &[AttachmentPayload],
+        write: impl Fn(String, &PayloadBytes) -> PstdResult<()>,
+    ) -> PstdResult<()> {
+        if records.is_empty() && payloads.is_empty() {
+            return Ok(());
+        }
+        let index = AttachmentIndex::new(records, payloads);
+        let mut used_paths = BTreeSet::new();
+        let mut used_ids = BTreeSet::new();
+        // Validate all ambiguous mappings before writing any attachment bytes.
+        for record in &index.records {
+            let path = safe_relative_path(&record.archive_path)?;
+            if !used_paths.insert(path) {
+                return Err(PstdError::OutputWrite(format!(
+                    "duplicate attachment archive path: {}",
+                    record.archive_path
+                )));
+            }
+            if !used_ids.insert(record.attachment_key.as_str()) {
+                return Err(duplicate_id(&record.attachment_key));
+            }
+            index.payload(&record.attachment_key).map_err(|reason| {
+                PstdError::OutputWrite(format!("{reason}: {}", record.attachment_key))
+            })?;
+        }
+        let mut rows = RowBatch::new(index.records.len());
+        for record in &index.records {
+            let payload = index.payload(&record.attachment_key).map_err(|reason| {
+                PstdError::OutputWrite(format!("{reason}: {}", record.attachment_key))
+            })?;
+            let key = (
+                record.message_key.clone(),
+                record.ordinal,
+                record.attachment_key.clone(),
+            );
+            let (path, status) = match payload {
+                None => (None, "attachment_payload_unavailable"),
+                Some(payload)
+                    if !payload_identity_matches(payload, record)
+                        || payload.bytes.sha256() != record.sha256 =>
+                {
+                    (None, "attachment_payload_integrity_failed")
                 }
-                fs::write(path, bytes)?;
+                Some(payload) if self.deduplicate => {
+                    let path = shared_path(&record.sha256);
+                    if self.claim(&record.sha256, &payload.bytes)? {
+                        write(path.clone(), &payload.bytes)?;
+                    }
+                    let mut json = Vec::with_capacity(1024);
+                    manifest_row(&mut json, record, Some(&path), "")?;
+                    const FIELD: &[u8] = br#""materialization_status":""#;
+                    // Quotes inside values are escaped, so this only matches the field.
+                    let status_at = json
+                        .windows(FIELD.len())
+                        .position(|window| window == FIELD)
+                        .expect("manifest row has a status")
+                        + FIELD.len();
+                    self.shared_rows
+                        .lock()
+                        .expect("shared attachment rows poisoned")
+                        .push(SharedRow {
+                            key,
+                            status_at,
+                            json,
+                            sha256: record.sha256.clone(),
+                            size_bytes: record.size_bytes,
+                        });
+                    continue;
+                }
+                Some(payload) => {
+                    write(record.archive_path.clone(), &payload.bytes)?;
+                    self.files.fetch_add(1, Ordering::Relaxed);
+                    (Some(record.archive_path.as_str()), EMITTED)
+                }
+            };
+            rows.push(key, |out| manifest_row(out, record, path, status))?;
+        }
+        self.rows.add(rows);
+        Ok(())
+    }
+
+    /// Whether the caller must write the shared file for these verified bytes.
+    fn claim(&self, sha256: &str, bytes: &PayloadBytes) -> PstdResult<bool> {
+        let prior = {
+            let mut stored = self.stored.lock().expect("shared attachments poisoned");
+            match stored.get(sha256) {
+                Some(prior) => prior.clone(),
+                None => {
+                    stored.insert(sha256.to_string(), bytes.clone());
+                    return Ok(true);
+                }
+            }
+        };
+        if prior == *bytes {
+            Ok(false)
+        } else {
+            Err(PstdError::OutputWrite(
+                "different attachment bytes share a verified SHA-256".into(),
+            ))
+        }
+    }
+
+    /// Write the manifest. The first row for each shared file, in key order, is
+    /// reported as the one that emitted it.
+    pub fn finish(self, manifest: impl Write) -> PstdResult<StorageCounts> {
+        let mut counts = StorageCounts {
+            files: self.files.into_inner(),
+            ..StorageCounts::default()
+        };
+        let mut shared = self
+            .shared_rows
+            .into_inner()
+            .expect("shared attachment rows poisoned");
+        shared.sort_by(|left, right| left.key.cmp(&right.key));
+        let mut seen = HashSet::new();
+        let mut rows = RowBatch::new(shared.len());
+        for row in &shared {
+            let status = if seen.insert(row.sha256.as_str()) {
+                counts.files += 1;
+                EMITTED
+            } else {
+                counts.reused += 1;
+                counts.bytes_saved += row.size_bytes;
+                "attachment_file_reused"
+            };
+            rows.push(row.key.clone(), |out| {
+                let (before, after) = row.json.split_at(row.status_at);
+                for part in [before, status.as_bytes(), after] {
+                    out.extend_from_slice(part);
+                }
+                Ok(())
+            })?;
+        }
+        self.rows.add(rows);
+        let batches = self.rows.into_batches();
+        let rows = SortedRows::sorted(&batches);
+        let mut ids = HashSet::with_capacity(rows.len());
+        for ((_, _, id), _) in &rows {
+            if !ids.insert(id.as_str()) {
+                return Err(duplicate_id(id));
             }
         }
-        Ok(())
+        counts.records = rows.len();
+        write_slices(manifest, rows.into_iter().map(|(_, row)| row))?;
+        Ok(counts)
+    }
+}
+
+const EMITTED: &str = "attachment_file_emitted";
+
+fn duplicate_id(id: &str) -> PstdError {
+    PstdError::OutputWrite(format!("duplicate attachment ID in records: {id}"))
+}
+
+/// Create one attachment file beneath `root`, with its directories.
+pub(crate) fn write_attachment_file(root: &Path, relative: &str, bytes: &[u8]) -> PstdResult<()> {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+/// Format a manifest row: the attachment record plus where its bytes are, with
+/// fields in alphabetical order.
+fn manifest_row(
+    out: &mut Vec<u8>,
+    record: &AttachmentRecord,
+    materialized_path: Option<&str>,
+    materialization_status: &str,
+) -> PstdResult<()> {
+    #[derive(serde::Serialize)]
+    struct Row<'a> {
+        archive_path: &'a str,
+        attachment_key: &'a str,
+        attachment_method: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        authoritative: Option<bool>,
+        content_id: &'a Option<String>,
+        content_type: &'a Option<String>,
+        declared_size_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        embedded_message_key: &'a Option<String>,
+        extension: &'a Option<String>,
+        extraction_status: &'a str,
+        filename_original: &'a Option<String>,
+        filename_safe: &'a str,
+        is_hidden: bool,
+        is_inline: bool,
+        materialization_status: &'a str,
+        materialized_path: Option<&'a str>,
+        message_key: &'a str,
+        mime_sequence: Option<u64>,
+        ordinal: u64,
+        rendering_position: Option<u64>,
+        sha256: &'a str,
+        size_bytes: u64,
+        size_status: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source_body_key: &'a Option<String>,
+        source_ref: &'a str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        synthetic: bool,
+    }
+    // Naming every field makes a new one a compile error here.
+    let AttachmentRecord {
+        message_key,
+        attachment_key,
+        filename_original,
+        filename_safe,
+        content_type,
+        extension,
+        size_bytes,
+        declared_size_bytes,
+        size_status,
+        sha256,
+        is_inline,
+        is_hidden,
+        content_id,
+        attachment_method,
+        source_ref,
+        rendering_position,
+        mime_sequence,
+        embedded_message_key,
+        source_body_key,
+        synthetic,
+        authoritative,
+        ordinal,
+        archive_path,
+        extraction_status,
+    } = record;
+    let row = Row {
+        archive_path,
+        attachment_key,
+        attachment_method: *attachment_method,
+        authoritative: *authoritative,
+        content_id,
+        content_type,
+        declared_size_bytes: *declared_size_bytes,
+        embedded_message_key,
+        extension,
+        extraction_status,
+        filename_original,
+        filename_safe,
+        is_hidden: *is_hidden,
+        is_inline: *is_inline,
+        materialization_status,
+        materialized_path,
+        message_key,
+        mime_sequence: *mime_sequence,
+        ordinal: *ordinal,
+        rendering_position: *rendering_position,
+        sha256,
+        size_bytes: *size_bytes,
+        size_status,
+        source_body_key,
+        source_ref,
+        synthetic: *synthetic,
     };
-    let workers = jobs.min(files.len().div_ceil(64)).max(1);
-    thread::scope(|scope| {
-        let mut groups = files.chunks(files.len().div_ceil(workers).max(1));
-        let first = groups.next().unwrap_or_default();
-        let others = groups
-            .map(|group| scope.spawn(move || write_group(group)))
-            .collect::<Vec<_>>();
-        write_group(first)?;
-        for other in others {
-            other.join().expect("attachment writer panicked")?;
-        }
-        Ok(())
-    })
+    Ok(serde_json::to_writer(out, &row)?)
 }
 
 /// Retrieve an attachment from a disk-materialized extraction by its stable
@@ -368,10 +549,20 @@ mod tests {
         // Keep the declared digest and size of the verified file but corrupt its bytes.
         payloads[5].bytes = b"rame".to_vec().into();
         let mut manifest = Vec::new();
-        let counts =
-            super::write_disk_rows(root.path(), &records, &payloads, &mut manifest, true, 2)
+        let store = super::AttachmentStore::new(true);
+        // Later messages can arrive first. The manifest still credits the first in order.
+        for i in (0..records.len()).rev() {
+            store
+                .add(
+                    &records[i..=i],
+                    payloads.get(i..=i).unwrap_or_default(),
+                    |path, bytes| super::write_attachment_file(root.path(), &path, bytes),
+                )
                 .unwrap();
+        }
+        let counts = store.finish(&mut manifest).unwrap();
         assert_eq!((counts.files, counts.reused, counts.bytes_saved), (3, 2, 4));
+        assert_eq!(counts.records, 7);
         let rows: Vec<serde_json::Value> = std::str::from_utf8(&manifest)
             .unwrap()
             .lines()
@@ -414,5 +605,47 @@ mod tests {
         for record in &records[..2] {
             assert!(retrieve_attachment_by_id(root.path(), &record.attachment_key).is_err());
         }
+    }
+
+    #[test]
+    fn manifest_rows_match_the_record_serializer_with_sorted_fields() {
+        let mut record = attachment_payload(
+            "msg_1",
+            3,
+            AttachmentMetadata {
+                filename_original: Some("a \"materialization_status\":\" b.txt".to_string()),
+                declared_size_bytes: Some(9),
+                ..Default::default()
+            },
+            b"bytes".to_vec(),
+        )
+        .record;
+        for full in [false, true] {
+            if full {
+                record.embedded_message_key = Some("msg_2".into());
+                record.source_body_key = Some("body_1".into());
+                record.synthetic = true;
+                record.authoritative = Some(false);
+            }
+            for path in [None, Some("attachments/x")] {
+                let mut expected = serde_json::to_value(&record).unwrap();
+                expected["materialized_path"] = path.into();
+                expected["materialization_status"] = "status".into();
+                let mut actual = Vec::new();
+                super::manifest_row(&mut actual, &record, path, "status").unwrap();
+                assert_eq!(actual, serde_json::to_vec(&expected).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_ids_in_separate_batches_are_rejected() {
+        let payload = attachment_payload("a", 0, AttachmentMetadata::default(), b"x".to_vec());
+        let store = super::AttachmentStore::new(false);
+        for _ in 0..2 {
+            let records = [payload.record.clone()];
+            store.add(&records, &[], |_, _| Ok(())).unwrap();
+        }
+        assert!(store.finish(Vec::new()).is_err());
     }
 }

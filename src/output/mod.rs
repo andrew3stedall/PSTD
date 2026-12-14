@@ -14,6 +14,7 @@ pub mod msg;
 pub mod non_mail;
 pub mod paths;
 pub mod reconstruction;
+pub(crate) mod sorted_rows;
 pub mod special;
 pub mod summary;
 pub mod tar_writer;
