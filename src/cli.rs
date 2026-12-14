@@ -9,7 +9,7 @@ use crate::pst::inspect::inspect_pst;
 #[command(name = "pstd")]
 #[command(
     about = "PST email data extractor",
-    long_about = "PSTD extracts PST/OST content through a bounded canonical TAR/JSONL path and named readpst-compatible output profiles. Use `extract` for one input, `batch` for a folder of inputs, `inspect` for bounded capability diagnostics, and `version` for the installed version."
+    long_about = "PSTD extracts PST/OST content through a bounded canonical TAR/JSONL path and named readpst-compatible output profiles. Use `export-files` for NDJSON and external mail files, `extract` for one input, `batch` for a folder of inputs, `inspect` for bounded capability diagnostics, and `version` for the installed version."
 )]
 #[command(version)]
 pub struct Cli {
@@ -84,6 +84,16 @@ impl ReadpstArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Export NDJSON, body-only EML and external attachments to a new directory.
+    ExportFiles {
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+        /// Worker limit, defaulting to available CPUs up to eight.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=64))]
+        jobs: Option<u16>,
+    },
     #[command(
         about = "Extract one PST/OST input into canonical evidence and an optional named output profile."
     )]
@@ -159,6 +169,25 @@ pub enum Commands {
 pub fn run() -> i32 {
     let cli = Cli::parse();
     match cli.command {
+        Commands::ExportFiles {
+            input,
+            output,
+            jobs,
+        } => {
+            let jobs = jobs.map(usize::from).unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+            });
+            match crate::engine::export::run(&input, &output, jobs) {
+                Ok(summary) => {
+                    println!("{summary}");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("PSTD export-files failed: {err}");
+                    1
+                }
+            }
+        }
         Commands::Extract {
             input,
             output,

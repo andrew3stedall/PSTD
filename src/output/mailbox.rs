@@ -148,7 +148,7 @@ pub(super) struct MessageParts<'a> {
 }
 
 #[derive(Default)]
-pub(super) struct MailIndex<'a> {
+pub(crate) struct MailIndex<'a> {
     messages: HashMap<&'a str, MessageParts<'a>>,
     empty: MessageParts<'a>,
     payloads: HashMap<&'a str, &'a AttachmentPayload>,
@@ -209,10 +209,29 @@ impl<'a> MailIndex<'a> {
         index
     }
 
-    pub fn parts(&self, message: &MessageRecord) -> &MessageParts<'a> {
+    pub(super) fn parts(&self, message: &MessageRecord) -> &MessageParts<'a> {
         self.messages
             .get(message.message_key.as_str())
             .unwrap_or(&self.empty)
+    }
+}
+
+pub(crate) fn ineligible_status(message: &MessageRecord) -> Option<&'static str> {
+    let classification = classify_message_class(message.message_class.as_deref());
+    let is_mail = classification.kind.is_some_and(|kind| {
+        matches!(
+            kind,
+            crate::output::metadata::ItemKind::Note
+                | crate::output::metadata::ItemKind::Schedule
+                | crate::output::metadata::ItemKind::Report
+        )
+    });
+    if is_mail {
+        None
+    } else if classification.kind.is_none() {
+        Some("unavailable_missing_item_class")
+    } else {
+        Some("skipped_non_mail_item")
     }
 }
 
@@ -237,21 +256,7 @@ pub fn render_profile(
     let mut unavailable_count = 0usize;
 
     for message in ordered_messages {
-        let classification = classify_message_class(message.message_class.as_deref());
-        let is_mail = classification.kind.is_some_and(|kind| {
-            matches!(
-                kind,
-                crate::output::metadata::ItemKind::Note
-                    | crate::output::metadata::ItemKind::Schedule
-                    | crate::output::metadata::ItemKind::Report
-            )
-        });
-        if !is_mail {
-            let status = if classification.kind.is_none() {
-                "unavailable_missing_item_class"
-            } else {
-                "skipped_non_mail_item"
-            };
+        if let Some(status) = ineligible_status(message) {
             if status.starts_with("unavailable") {
                 unavailable_count += 1;
             } else {
@@ -741,7 +746,7 @@ pub(crate) fn serialize_message_eml(
     render_eml(message, &index, attachment_extensions, separate_attachments)
 }
 
-pub(super) fn render_eml(
+pub(crate) fn render_eml(
     message: &MessageRecord,
     index: &MailIndex,
     attachment_extensions: &[String],

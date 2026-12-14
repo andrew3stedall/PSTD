@@ -1,0 +1,143 @@
+//! Direct export shares the canonical record and MIME serializers, without TAR staging.
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::thread;
+
+use super::metadata::{extract_metadata, MetadataExtractionOutput};
+use crate::error::{PstdError, PstdResult};
+use crate::output::attachment_store::write_disk_attachments;
+use crate::output::ids;
+use crate::output::mailbox::{ineligible_status, render_eml, MailIndex, MailboxDecision};
+use crate::output::reconstruction::iter_email_content_records;
+use crate::pst::capability::InputCapability;
+use crate::pst::limits::InputLimits;
+
+fn writer(path: &Path) -> PstdResult<BufWriter<File>> {
+    Ok(BufWriter::with_capacity(
+        256 * 1024,
+        File::create_new(path)?,
+    ))
+}
+
+fn write_content(root: &Path, m: &MetadataExtractionOutput) -> PstdResult<()> {
+    let mut out = writer(&root.join("email_content.ndjson"))?;
+    for row in iter_email_content_records(
+        &m.messages,
+        &m.headers,
+        &m.recipients,
+        &m.bodies,
+        &m.body_payloads,
+        &m.attachments,
+    ) {
+        serde_json::to_writer(&mut out, &row)?;
+        out.write_all(b"\n")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn write_mail(root: &Path, m: &MetadataExtractionOutput) -> PstdResult<usize> {
+    let mail = root.join("eml");
+    fs::create_dir(&mail)?;
+    let mut messages: Vec<_> = m
+        .messages
+        .iter()
+        .filter(|msg| msg.item_type != "metadata_status")
+        .collect();
+    messages.sort_by_key(|msg| &msg.message_key);
+    let index = MailIndex::new(
+        &m.headers,
+        &m.recipients,
+        &m.bodies,
+        &m.body_payloads,
+        &m.attachments,
+        &m.attachment_payloads,
+    );
+    let mut out = writer(&root.join("message_status.ndjson"))?;
+    let mut emitted = 0;
+    for msg in messages {
+        let status = if let Some(status) = ineligible_status(msg) {
+            status
+        } else {
+            match render_eml(msg, &index, &[], true) {
+                Ok(bytes) => {
+                    // Only generated message IDs can become file names.
+                    if !msg.message_key.strip_prefix("msg_").is_some_and(|id| {
+                        id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    }) {
+                        return Err(PstdError::OutputWrite("invalid message ID".into()));
+                    }
+                    File::create_new(mail.join(format!("{}.eml", msg.message_key)))?
+                        .write_all(&bytes)?;
+                    emitted += 1;
+                    "emitted_message_file"
+                }
+                Err(err) => err.status,
+            }
+        };
+        serde_json::to_writer(
+            &mut out,
+            &MailboxDecision {
+                message_key: msg.message_key.clone(),
+                folder_path: msg.folder_path.clone(),
+                status: status.into(),
+                source_class: msg.message_class.clone(),
+            },
+        )?;
+        out.write_all(b"\n")?;
+    }
+    out.flush()?;
+    Ok(emitted)
+}
+
+pub(crate) fn run(input: &Path, output: &Path, jobs: usize) -> PstdResult<serde_json::Value> {
+    if output.symlink_metadata().is_ok() {
+        return Err(PstdError::InvalidConfig(
+            "output must be a new directory".into(),
+        ));
+    }
+    let capability = InputCapability::probe(input, InputLimits::default());
+    if !capability.allows_extraction {
+        return Err(super::runner::capability_error(&capability));
+    }
+    let path = input
+        .to_str()
+        .ok_or_else(|| PstdError::InvalidConfig("input path must be UTF-8".into()))?;
+    let run_id = ids::run_id(path);
+    let pst_id = ids::pst_id(path);
+    let m = extract_metadata(path, &run_id, &pst_id)?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".pstd-")
+        .tempdir_in(parent)?;
+    let root = staging.path();
+    let attachments =
+        || write_disk_attachments(root, &m.attachments, &m.attachment_payloads).map(|(_, n)| n);
+    let (mail_count, attachment_count) = thread::scope(|scope| -> PstdResult<_> {
+        let content = (jobs > 1).then(|| scope.spawn(|| write_content(root, &m)));
+        let files = (jobs > 2).then(|| scope.spawn(attachments));
+        let mail_count = write_mail(root, &m)?;
+        let attachment_count = match files {
+            Some(t) => t.join().expect("attachment writer panicked")?,
+            None => attachments()?,
+        };
+        match content {
+            Some(t) => t.join().expect("content writer panicked")?,
+            None => write_content(root, &m)?,
+        };
+        Ok((mail_count, attachment_count))
+    })?;
+    let summary = serde_json::json!({"run_id":run_id,"pst_id":pst_id,"messages":m.messages.len(),"eml_files":mail_count,"attachment_files":attachment_count,"attachment_records":m.attachments.len(),
+    "limits":m.issues.iter().filter(|x|x.code.ends_with("_limit_reached")).map(|x| &x.code).collect::<Vec<_>>()});
+    fs::write(
+        root.join("run_summary.json"),
+        serde_json::to_vec_pretty(&summary)?,
+    )?;
+    fs::rename(root, output)?;
+    Ok(summary)
+}

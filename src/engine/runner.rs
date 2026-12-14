@@ -610,7 +610,7 @@ fn cap_diagnostics(issues: &mut Vec<StatusRecord>, limit: usize, run_id: &str) {
     }
 }
 
-fn capability_error(capability: &InputCapability) -> PstdError {
+pub(super) fn capability_error(capability: &InputCapability) -> PstdError {
     match capability.status {
         InputCapabilityStatus::Unsupported => PstdError::UnsupportedPstFeature(format!(
             "input capability rejected extraction: {}",
