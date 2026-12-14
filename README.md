@@ -106,6 +106,23 @@ encoded words, and MIME filename/name parameters use RFC 2231 UTF-8 encoding wit
 ASCII fallbacks and long-value continuations. These rows are Partial until broad
 mixed-folder corpora and independent readpst/import differentials pass.
 
+## Export NDJSON, EML and separate attachments
+
+```sh
+cargo build --release --bin pstd
+target/release/pstd export-files --input mailbox.pst --output exported
+```
+
+Use a **new directory**. PSTD writes one canonical email record per line in
+`email_content.ndjson`, one body-only `eml/<message_key>.eml` per renderable
+message, and validated payloads under `attachments/`. Join `attachments.jsonl`
+by `attachment_key` and read `materialized_path` relative to the export root.
+`message_status.ndjson` explains skipped and unavailable mail. Check
+`run_summary.json` for counts and parser limits.
+
+The command defaults to at most eight workers. Use `--jobs 1` to run serially
+or specify a limit from 1 to 64. See [direct export behavior and measurements](docs/operations/direct-export.md).
+
 ## Performance and scale
 
 - **Mailbox export (#646)** reuses message and payload indexes. On a synthetic 16,000-message PST, full CLI extraction was 6.74× faster for EML and 31.24× faster for MSG. Default canonical extraction improved 1.36×. See [measurements and limits](docs/operations/mailbox-performance.md).

@@ -264,3 +264,6 @@ The direct command left no published directory. Canonical batch retained
 three complete, one partial and zero failed inputs. The sample progress
 summary retained all counts, with one extra byte of run timing metadata
 (116,914 to 116,915). PQ32–36 summaries were unchanged.
+
+For the existing canonical command, all 122 TAR entries across the four PSTs
+matched c0d46cc after excluding run IDs, timing fields and byte counters.
