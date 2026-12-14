@@ -522,7 +522,7 @@ fn extract_metadata_with_limits(
     // Each worker owns its rows. Only the canonical path collects archive diagnostics.
     let decode = |entries: &[NbtEntry], stats: &mut DecodeStats| {
         let mut messages = Vec::with_capacity(entries.len());
-        let mut headers = Vec::with_capacity(entries.len());
+        let mut headers = header_projection::HeaderBatch::new(entries.len());
         let mut bodies = Vec::new();
         let mut recipients = Vec::new();
         let mut body_payloads = Vec::new();
@@ -580,10 +580,7 @@ fn extract_metadata_with_limits(
                         entry.node_id,
                         &properties.context,
                     );
-                    headers.push(header_projection::project(
-                        &message.message_key,
-                        &properties.context,
-                    ));
+                    headers.project(&message.message_key, &properties.context);
                     if archive {
                         evidence.extend(crate::pst::evidence::property_records(
                             &message.message_key,
@@ -965,10 +962,8 @@ fn extract_metadata_with_limits(
                             &format!("property_context_unavailable; {reason}"),
                         ));
                     }
-                    headers.push(header_projection::unavailable(
-                        &candidate.message_key,
-                        "node_property_context_unavailable",
-                    ));
+                    headers
+                        .unavailable(&candidate.message_key, "node_property_context_unavailable");
                     bodies.push(unavailable_body_record(
                         &candidate.message_key,
                         "text",
@@ -991,7 +986,7 @@ fn extract_metadata_with_limits(
         MessageChunk {
             parents: DecodedMessages {
                 messages,
-                headers,
+                headers: headers.finish(),
                 recipients,
                 bodies,
                 body_payloads,

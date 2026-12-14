@@ -1,5 +1,3 @@
-use sha2::{Digest, Sha256};
-
 use crate::output::ids;
 use crate::output::metadata::HeaderProjectionRecord;
 use crate::pst::mapi::{MapiValue, PR_TRANSPORT_MESSAGE_HEADERS, PR_TRANSPORT_MESSAGE_HEADERS_A};
@@ -7,7 +5,65 @@ use crate::pst::property_context::PropertyContext;
 
 const MAX_RAW_HEADER_BYTES: usize = 64 * 1024;
 
+/// Batch the hashes of complete raw headers. A batch holds at most one
+/// header's hex evidence limit in extra bytes. Larger inputs are hashed
+/// immediately, without truncation. Pending records never leave the builder.
+pub(crate) struct HeaderBatch {
+    rows: Vec<HeaderProjectionRecord>,
+    pending: Vec<(usize, Vec<u8>)>,
+    pending_bytes: usize,
+}
+
+impl HeaderBatch {
+    pub(crate) fn new(count: usize) -> Self {
+        Self {
+            rows: Vec::with_capacity(count),
+            pending: Vec::new(),
+            pending_bytes: 0,
+        }
+    }
+
+    pub(crate) fn project(&mut self, key: &str, properties: &PropertyContext) {
+        let index = self.rows.len();
+        let row = project_with_digest(key, properties, |raw| {
+            if raw.len() > MAX_RAW_HEADER_BYTES - self.pending_bytes {
+                return Some(crate::sha256::hex(raw));
+            }
+            self.pending_bytes += raw.len();
+            self.pending.push((index, raw.to_vec()));
+            None
+        });
+        self.rows.push(row);
+    }
+
+    pub(crate) fn unavailable(&mut self, key: &str, status: &str) {
+        self.rows.push(unavailable(key, status));
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<HeaderProjectionRecord> {
+        let inputs: Vec<_> = self
+            .pending
+            .iter()
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect();
+        let hashes = crate::sha256::hex_all(&inputs);
+        assert_eq!(self.pending.len(), hashes.len());
+        for ((index, _), hash) in self.pending.into_iter().zip(hashes) {
+            self.rows[index].raw_header_sha256 = Some(hash);
+        }
+        self.rows
+    }
+}
+
 pub fn project(message_key: &str, properties: &PropertyContext) -> HeaderProjectionRecord {
+    project_with_digest(message_key, properties, |raw| Some(crate::sha256::hex(raw)))
+}
+
+fn project_with_digest(
+    message_key: &str,
+    properties: &PropertyContext,
+    digest: impl FnOnce(&[u8]) -> Option<String>,
+) -> HeaderProjectionRecord {
     let (tag, source, charset_policy) = if properties.value(PR_TRANSPORT_MESSAGE_HEADERS).is_some()
     {
         (
@@ -28,13 +84,18 @@ pub fn project(message_key: &str, properties: &PropertyContext) -> HeaderProject
     let property = properties
         .value(tag)
         .expect("header property selected above");
+    let tag_hex = format!("{tag:08x}");
     let raw_evidence_key = Some(ids::stable_id(
         "evidence",
-        &[message_key, "property", &format!("{tag:08x}")],
+        &[message_key, "property", &tag_hex],
     ));
-    let (raw_header_size_bytes, raw_header_sha256, raw_header_bytes_hex) =
-        raw_fields(&property.raw);
-    let header_key = ids::stable_id("header", &[message_key, source, &format!("{tag:08x}")]);
+    let raw = &property.raw;
+    let raw_header_size_bytes = raw.len() as u64;
+    let raw_header_sha256 = digest(raw);
+    let raw_header_bytes_hex = Some(crate::hexenc::encode(
+        &raw[..raw.len().min(MAX_RAW_HEADER_BYTES)],
+    ));
+    let header_key = ids::stable_id("header", &[message_key, source, &tag_hex]);
 
     let Some(decoded) = property.decoded.as_ref() else {
         return HeaderProjectionRecord {
@@ -198,14 +259,19 @@ fn validate_and_normalize(input: &str) -> Result<(String, bool), &'static str> {
     if input.is_empty() {
         return Err("empty");
     }
-    if input.contains('\n') && input.replace("\r\n", "").contains('\n') {
+    // Bare LF anywhere (including after the header terminator) wins over
+    // field errors. Keep that validation order without copying the input.
+    if input
+        .split_inclusive('\n')
+        .any(|line| line.ends_with('\n') && !line.ends_with("\r\n"))
+    {
         return Err("bare_line_feed");
     }
     if input.contains('\r') && !input.contains("\r\n") {
         return Err("bare_carriage_return");
     }
 
-    let mut normalized = Vec::new();
+    let mut normalized = String::new();
     let mut previous_was_field = false;
     let mut saw_header = false;
     let mut embedded_body = false;
@@ -230,7 +296,8 @@ fn validate_and_normalize(input: &str) -> Result<(String, bool), &'static str> {
             {
                 return Err("control_character");
             }
-            normalized.push(line.to_string());
+            normalized.push('\n');
+            normalized.push_str(line);
             continue;
         }
 
@@ -251,7 +318,10 @@ fn validate_and_normalize(input: &str) -> Result<(String, bool), &'static str> {
         {
             return Err("control_character");
         }
-        normalized.push(line.to_string());
+        if saw_header {
+            normalized.push('\n');
+        }
+        normalized.push_str(line);
         previous_was_field = true;
         saw_header = true;
     }
@@ -259,7 +329,7 @@ fn validate_and_normalize(input: &str) -> Result<(String, bool), &'static str> {
     if !saw_header || normalized.is_empty() {
         return Err("no_fields");
     }
-    Ok((normalized.join("\n"), embedded_body))
+    Ok((normalized, embedded_body))
 }
 
 fn trim_nul(raw: &[u8]) -> &[u8] {
@@ -267,29 +337,16 @@ fn trim_nul(raw: &[u8]) -> &[u8] {
     &raw[..end]
 }
 
-#[allow(clippy::chunks_exact_to_as_chunks)]
 fn unicode_raw_is_well_formed(raw: &[u8]) -> bool {
-    if !raw.len().is_multiple_of(2) {
+    let (pairs, rest) = raw.as_chunks::<2>();
+    if !rest.is_empty() {
         return false;
     }
-    let units = raw
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-        .take_while(|unit| *unit != 0)
-        .collect::<Vec<_>>();
-    String::from_utf16(&units).is_ok()
-}
-
-fn raw_fields(raw: &[u8]) -> (u64, Option<String>, Option<String>) {
-    let mut hasher = Sha256::new();
-    hasher.update(raw);
-    let digest = crate::hexenc::encode(hasher.finalize());
-    let bounded = &raw[..raw.len().min(MAX_RAW_HEADER_BYTES)];
-    (
-        raw.len() as u64,
-        Some(digest),
-        Some(crate::hexenc::encode(bounded)),
-    )
+    let units = pairs
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .take_while(|&unit| unit != 0);
+    char::decode_utf16(units).all(|unit| unit.is_ok())
 }
 
 #[cfg(test)]
@@ -315,6 +372,42 @@ mod tests {
             },
         );
         PropertyContext::from_values(values)
+    }
+
+    #[test]
+    fn batched_headers_keep_hashes_aligned_for_absent_invalid_and_oversized_values() {
+        let mut batch = super::HeaderBatch::new(12);
+        let mut expected = Vec::new();
+        for len in [0, 1, 2, 55, 56, 63, 64, 512, 65535, 65537] {
+            let properties = context(PR_TRANSPORT_MESSAGE_HEADERS, vec![len as u8; len], None);
+            batch.project("msg", &properties);
+            expected.push(project("msg", &properties));
+            if len == 2 {
+                let absent = PropertyContext::default();
+                batch.project("absent", &absent);
+                expected.push(project("absent", &absent));
+                batch.unavailable("bad", "missing");
+                expected.push(super::unavailable("bad", "missing"));
+            }
+        }
+        assert!(batch.pending_bytes <= super::MAX_RAW_HEADER_BYTES);
+        assert_eq!(
+            serde_json::to_vec(&batch.finish()).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn raw_utf16_validation_stops_at_nul_but_rejects_odd_lengths() {
+        let valid = super::unicode_raw_is_well_formed;
+        assert!(valid(&[0, 0, 0, 0xd8]));
+        assert!(!valid(&[0, 0, 0]));
+        assert!(!valid(&[0, 0xd8, 0, 0]));
+        assert!(valid(&[0, 0xd8, 0, 0xdc]));
+        assert_eq!(
+            super::validate_and_normalize("bad\r\n\r\nbody\n"),
+            Err("bare_line_feed")
+        );
     }
 
     #[test]
