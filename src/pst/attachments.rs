@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use sha2::{Digest, Sha256};
 
 use crate::output::ids;
@@ -20,6 +23,236 @@ pub const ATTACH_METHOD_EMBEDDED_MESSAGE: i32 = 5;
 pub struct AttachmentPayload {
     pub record: AttachmentRecord,
     pub bytes: Vec<u8>,
+}
+
+/// Attachment payload whose validated bytes may be shared across occurrences
+/// within a single direct-export run.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedAttachmentPayload {
+    pub record: AttachmentRecord,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+struct CachedBlob {
+    bytes: Arc<Vec<u8>>,
+    sha256: Arc<str>,
+}
+
+const DEDUP_SHARDS: usize = 64;
+const MAX_BUCKET_ENTRIES: usize = 8;
+
+/// Sharded exact-match SHA-256 and byte-storage cache for a single extraction run.
+///
+/// Duplicate payloads match by an O(1) length+sample fingerprint followed by
+/// exact byte equality, avoiding both redundant SHA-256 hashing and duplicate
+/// heap retention during parallel decoding.
+pub(crate) struct AttachmentBlobPool {
+    shards: [Mutex<HashMap<u64, Vec<CachedBlob>>>; DEDUP_SHARDS],
+}
+
+impl AttachmentBlobPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Return `(sha256_hex, shared_bytes)` for `bytes`.
+    ///
+    /// On an exact byte match with a previously hashed blob, SHA-256 is skipped
+    /// and `bytes` is dropped in favour of the existing `Arc<Vec<u8>>`.
+    pub(crate) fn intern_bytes(&self, bytes: Vec<u8>) -> (String, Arc<Vec<u8>>) {
+        let fp = sample_fingerprint(&bytes);
+        let shard = &self.shards[(fp as usize) & (DEDUP_SHARDS - 1)];
+        let candidates: Vec<CachedBlob> = {
+            let guard = shard.lock().expect("attachment blob pool poisoned");
+            guard
+                .get(&fp)
+                .map(|bucket| {
+                    bucket
+                        .iter()
+                        .filter(|entry| entry.bytes.len() == bytes.len())
+                        .map(|entry| CachedBlob {
+                            bytes: Arc::clone(&entry.bytes),
+                            sha256: Arc::clone(&entry.sha256),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for entry in candidates {
+            if entry.bytes.as_slice() == bytes.as_slice() {
+                return (entry.sha256.to_string(), entry.bytes);
+            }
+        }
+        let sha256: Arc<str> = Arc::from(sha256_hex(&bytes));
+        let arc = Arc::new(bytes);
+        let mut guard = shard.lock().expect("attachment blob pool poisoned");
+        let bucket = guard.entry(fp).or_default();
+        for entry in bucket.iter() {
+            if entry.bytes.as_slice() == arc.as_slice() {
+                return (entry.sha256.to_string(), Arc::clone(&entry.bytes));
+            }
+        }
+        if bucket.len() < MAX_BUCKET_ENTRIES {
+            bucket.push(CachedBlob {
+                bytes: Arc::clone(&arc),
+                sha256: Arc::clone(&sha256),
+            });
+        }
+        (sha256.to_string(), arc)
+    }
+
+    /// Reuse an existing canonical `Arc<Vec<u8>>` for bytes whose SHA-256 was
+    /// already computed, or insert them into the pool without re-hashing.
+    pub(crate) fn intern_prehashed(&self, bytes: Vec<u8>, sha256: &str) -> Arc<Vec<u8>> {
+        let fp = sample_fingerprint(&bytes);
+        let shard = &self.shards[(fp as usize) & (DEDUP_SHARDS - 1)];
+        let candidates: Vec<Arc<Vec<u8>>> = {
+            let guard = shard.lock().expect("attachment blob pool poisoned");
+            guard
+                .get(&fp)
+                .map(|bucket| {
+                    bucket
+                        .iter()
+                        .filter(|entry| {
+                            entry.bytes.len() == bytes.len() && entry.sha256.as_ref() == sha256
+                        })
+                        .map(|entry| Arc::clone(&entry.bytes))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for existing in candidates {
+            if existing.as_slice() == bytes.as_slice() {
+                return existing;
+            }
+        }
+        let arc = Arc::new(bytes);
+        let mut guard = shard.lock().expect("attachment blob pool poisoned");
+        let bucket = guard.entry(fp).or_default();
+        for entry in bucket.iter() {
+            if entry.bytes.as_slice() == arc.as_slice() {
+                return Arc::clone(&entry.bytes);
+            }
+        }
+        if bucket.len() < MAX_BUCKET_ENTRIES {
+            bucket.push(CachedBlob {
+                bytes: Arc::clone(&arc),
+                sha256: Arc::from(sha256),
+            });
+        }
+        arc
+    }
+}
+
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn read_u64_prefix(slice: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    let n = slice.len().min(8);
+    buf[..n].copy_from_slice(&slice[..n]);
+    u64::from_le_bytes(buf)
+}
+
+fn sample_fingerprint(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    let mut h = mix64(len as u64);
+    if len == 0 {
+        return h;
+    }
+    let first = read_u64_prefix(bytes);
+    let mid = read_u64_prefix(&bytes[len / 2..]);
+    let last = read_u64_prefix(&bytes[len.saturating_sub(8)..]);
+    h = mix64(h ^ first);
+    h = mix64(h ^ mid);
+    mix64(h ^ last)
+}
+
+pub(crate) enum PayloadSink<'a> {
+    Owned(Vec<AttachmentPayload>),
+    Shared {
+        pool: &'a AttachmentBlobPool,
+        payloads: Vec<SharedAttachmentPayload>,
+    },
+}
+
+impl<'a> PayloadSink<'a> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::Shared { payloads, .. } => payloads.len(),
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        message_key: &str,
+        ordinal: usize,
+        metadata: AttachmentMetadata,
+        bytes: Vec<u8>,
+        status: &str,
+    ) {
+        match self {
+            Self::Owned(v) => {
+                let mut payload = attachment_payload(message_key, ordinal, metadata, bytes);
+                payload.record.extraction_status = status.to_string();
+                v.push(payload);
+            }
+            Self::Shared { pool, payloads } => {
+                let mut payload =
+                    shared_attachment_payload(message_key, ordinal, metadata, bytes, pool);
+                payload.record.extraction_status = status.to_string();
+                payloads.push(payload);
+            }
+        }
+    }
+
+    pub(crate) fn filename_record_count(&self) -> usize {
+        match self {
+            Self::Owned(v) => v
+                .iter()
+                .filter(|p| p.record.filename_original.is_some())
+                .count(),
+            Self::Shared { payloads, .. } => payloads
+                .iter()
+                .filter(|p| p.record.filename_original.is_some())
+                .count(),
+        }
+    }
+
+    pub(crate) fn total_size_bytes(&self) -> u64 {
+        match self {
+            Self::Owned(v) => v.iter().map(|p| p.record.size_bytes).sum(),
+            Self::Shared { payloads, .. } => payloads.iter().map(|p| p.record.size_bytes).sum(),
+        }
+    }
+}
+
+pub(crate) fn shared_attachment_payload(
+    message_key: &str,
+    ordinal: usize,
+    metadata: AttachmentMetadata,
+    bytes: Vec<u8>,
+    pool: &AttachmentBlobPool,
+) -> SharedAttachmentPayload {
+    let len = bytes.len() as u64;
+    let (sha256, bytes) = pool.intern_bytes(bytes);
+    let record = attachment_record_with_sha256(
+        message_key,
+        ordinal,
+        metadata,
+        Some(len),
+        sha256,
+        "extracted",
+    );
+    SharedAttachmentPayload { record, bytes }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -129,17 +362,32 @@ fn attachment_record(
     bytes: Option<&[u8]>,
     status: &str,
 ) -> AttachmentRecord {
+    let payload_bytes = bytes.unwrap_or(&[]);
+    let sha256 = sha256_hex(payload_bytes);
+    attachment_record_with_sha256(
+        message_key,
+        ordinal,
+        metadata,
+        bytes.map(|value| value.len() as u64),
+        sha256,
+        status,
+    )
+}
+
+fn attachment_record_with_sha256(
+    message_key: &str,
+    ordinal: usize,
+    metadata: AttachmentMetadata,
+    present_len: Option<u64>,
+    sha256: String,
+    status: &str,
+) -> AttachmentRecord {
     let attachment_key = ids::attachment_key(message_key, ordinal);
     let filename_safe = safe_filename(metadata.filename_original.as_deref(), ordinal);
     let extension = file_extension(&filename_safe);
     let archive_path = format!("attachments/{message_key}/{attachment_key}_{filename_safe}");
-    let payload_bytes = bytes.unwrap_or(&[]);
-    let sha256 = sha256_hex(payload_bytes);
-    let size_bytes = payload_bytes.len() as u64;
-    let size_status = size_status(
-        metadata.declared_size_bytes,
-        bytes.map(|value| value.len() as u64),
-    );
+    let size_bytes = present_len.unwrap_or(0);
+    let size_status = size_status(metadata.declared_size_bytes, present_len);
 
     AttachmentRecord {
         message_key: message_key.to_string(),
@@ -827,5 +1075,32 @@ mod table_row_tests {
         assert_eq!(added[0].filename_original, None);
         assert_eq!(added[0].declared_size_bytes, None);
         assert!(added[0].extraction_status.ends_with("row_unattributed"));
+    }
+
+    #[test]
+    fn blob_pool_shares_identical_bytes_and_separates_same_prefix_collisions() {
+        use std::sync::Arc;
+
+        let pool = super::AttachmentBlobPool::new();
+        let a = vec![0x42u8; 64];
+        let mut b = vec![0x42u8; 64];
+        b[12] = 0x99; // Same length, first 8, mid 8, and last 8 bytes as `a`.
+
+        let (sha_a1, arc_a1) = pool.intern_bytes(a.clone());
+        let (sha_a2, arc_a2) = pool.intern_bytes(a.clone());
+        let (sha_b, arc_b) = pool.intern_bytes(b.clone());
+        let (sha_empty1, arc_empty1) = pool.intern_bytes(Vec::new());
+        let (sha_empty2, arc_empty2) = pool.intern_bytes(Vec::new());
+
+        assert_eq!(sha_a1, sha_a2);
+        assert!(Arc::ptr_eq(&arc_a1, &arc_a2));
+        assert_ne!(sha_a1, sha_b);
+        assert!(!Arc::ptr_eq(&arc_a1, &arc_b));
+        assert_eq!(arc_b.as_slice(), b.as_slice());
+        assert_eq!(sha_empty1, sha_empty2);
+        assert!(Arc::ptr_eq(&arc_empty1, &arc_empty2));
+
+        let prehashed = pool.intern_prehashed(a, &sha_a1);
+        assert!(Arc::ptr_eq(&arc_a1, &prehashed));
     }
 }

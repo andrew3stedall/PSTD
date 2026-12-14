@@ -6,11 +6,11 @@ use std::thread;
 
 use super::metadata::{extract_file_records, MetadataExtractionOutput};
 use crate::error::{PstdError, PstdResult};
-use crate::output::attachment_store::write_disk_rows;
+use crate::output::attachment_store::write_shared_disk_rows;
 use crate::output::ids;
 use crate::output::mailbox::{ineligible_status, render_eml, MailIndex, MailboxDecision};
 use crate::output::metadata::MessageRecord;
-use crate::output::reconstruction::iter_email_content_records;
+use crate::output::reconstruction::write_email_content_ndjson;
 use crate::pst::capability::InputCapability;
 use crate::pst::limits::InputLimits;
 
@@ -21,21 +21,17 @@ fn writer(path: &Path) -> PstdResult<BufWriter<File>> {
     ))
 }
 
-fn write_content(root: &Path, m: &MetadataExtractionOutput) -> PstdResult<()> {
-    let mut out = writer(&root.join("email_content.ndjson"))?;
-    for row in iter_email_content_records(
+fn write_content(root: &Path, m: &MetadataExtractionOutput, jobs: usize) -> PstdResult<()> {
+    write_email_content_ndjson(
+        writer(&root.join("email_content.ndjson"))?,
         &m.messages,
         &m.headers,
         &m.recipients,
         &m.bodies,
         &m.body_payloads,
         &m.attachments,
-    ) {
-        serde_json::to_writer(&mut out, &row)?;
-        out.write_all(b"\n")?;
-    }
-    out.flush()?;
-    Ok(())
+        jobs,
+    )
 }
 
 fn emit_message(mail: &Path, index: &MailIndex, msg: &MessageRecord) -> PstdResult<&'static str> {
@@ -165,26 +161,30 @@ pub(crate) fn run(
         .prefix(".pstd-")
         .tempdir_in(parent)?;
     let root = staging.path();
+    let content_jobs = (jobs / 4).max(1);
+    let attachment_jobs = (jobs / 4).max(1);
+    let mail_jobs = jobs.saturating_sub(content_jobs + attachment_jobs).max(1);
     let attachments = || {
-        write_disk_rows(
+        write_shared_disk_rows(
             root,
             &m.attachments,
-            &m.attachment_payloads,
+            &m.shared_attachment_payloads,
             writer(&root.join("attachments.jsonl"))?,
             deduplicate,
+            attachment_jobs,
         )
     };
     let (mail_count, attachment_count) = thread::scope(|scope| -> PstdResult<_> {
-        let content = (jobs > 1).then(|| scope.spawn(|| write_content(root, &m)));
+        let content = (jobs > 1).then(|| scope.spawn(|| write_content(root, &m, content_jobs)));
         let files = (jobs > 2).then(|| scope.spawn(attachments));
-        let mail_count = write_mail(root, &m, jobs.saturating_sub(2))?;
+        let mail_count = write_mail(root, &m, mail_jobs)?;
         let attachment_count = match files {
             Some(t) => t.join().expect("attachment writer panicked")?,
             None => attachments()?,
         };
         match content {
             Some(t) => t.join().expect("content writer panicked")?,
-            None => write_content(root, &m)?,
+            None => write_content(root, &m, 1)?,
         };
         Ok((mail_count, attachment_count))
     })?;

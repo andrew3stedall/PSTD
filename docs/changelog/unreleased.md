@@ -8,6 +8,11 @@ Added opt-in `--deduplicate-attachments` to `pstd export-files`. Identical
 verified attachment payloads are written once per export under
 `attachments/sha256/<sha256>` while preserving per-message `attachment_key`,
 logical `archive_path`, and `filename_original` in `attachments.jsonl`.
+Extraction uses a sharded exact-match blob pool to skip duplicate SHA-256
+hashing and duplicate payload retention; direct export writes use O(1) pointer
+deduplication, zero-DOM manifest serialization, parallel file writes within the
+`--jobs` budget, single-`pread` slice-by-8 CRC32 Unicode block verification,
+and parallel flatten-free `email_content.ndjson` formatting.
 `retrieve_attachment_by_id` resolves `materialized_path` and verifies size and
 SHA-256 on read. `run_summary.json` reports `deduplicate_attachments`,
 `attachment_files_reused`, and `attachment_bytes_saved`. See

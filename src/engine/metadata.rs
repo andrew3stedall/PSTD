@@ -19,12 +19,12 @@ use crate::output::special::build_special_items;
 use crate::pst::attachment_property_context::{
     attachment_payloads_from_property_context_subnodes_with_fallback_charset,
     attachment_records_from_property_context_subnodes_with_fallback_charset,
-    EmbeddedMessageCandidate,
+    shared_attachment_payloads_from_property_context_subnodes, EmbeddedMessageCandidate,
 };
 use crate::pst::attachment_table::attachment_payloads_from_subnode_blocks_with_reader;
 use crate::pst::attachments::{
     attachment_table_rows, records_for_uncovered_table_rows, unavailable_attachment_record,
-    AttachmentPayload,
+    AttachmentBlobPool, AttachmentPayload, SharedAttachmentPayload,
 };
 use crate::pst::bbt::BbtIndex;
 use crate::pst::compatibility::{
@@ -84,6 +84,7 @@ pub struct MetadataExtractionOutput {
     pub non_mail: Vec<NonMailRecord>,
     pub attachments: Vec<AttachmentRecord>,
     pub attachment_payloads: Vec<AttachmentPayload>,
+    pub(crate) shared_attachment_payloads: Vec<SharedAttachmentPayload>,
     pub compatibility_triage: Vec<CompatibilityTriageRecord>,
     pub decoder_backlog: Vec<DecoderBacklogItem>,
     pub decoder_backlog_review: Vec<DecoderBacklogReviewSummary>,
@@ -130,6 +131,7 @@ struct MessageChunk {
     body_payloads: Vec<BodyPayload>,
     attachments: Vec<AttachmentRecord>,
     attachment_payloads: Vec<AttachmentPayload>,
+    shared_attachment_payloads: Vec<SharedAttachmentPayload>,
     embedded_message_outputs: Vec<EmbeddedMessageExtractionOutput>,
 }
 
@@ -253,6 +255,7 @@ fn extract_metadata_with_limits(
     let message_references: Vec<MessageReferenceRecord> = Vec::new();
     let mut stats = DecodeStats::default();
     let archive = file_jobs.is_none();
+    let blob_pool = (!archive).then(AttachmentBlobPool::new);
     let subnode_report = subnode_references_from_index(&nbt);
     // First reference per node wins, matching the previous per-message linear search.
     let mut subnode_reference_by_node = HashMap::with_capacity(subnode_report.references.len());
@@ -386,6 +389,7 @@ fn extract_metadata_with_limits(
         let mut body_payloads = Vec::new();
         let mut attachments = Vec::new();
         let mut attachment_payloads = Vec::new();
+        let mut shared_attachment_payloads = Vec::new();
         let mut embedded_message_outputs = Vec::new();
         let evidence = &mut stats.evidence;
         let issues = &mut stats.issues;
@@ -613,17 +617,34 @@ fn extract_metadata_with_limits(
                             }
                             let (
                                 mut property_context_payloads,
+                                mut shared_property_context_payloads,
                                 mut property_context_attachments,
                                 mut embedded_message_candidates,
                                 attachment_property_report,
-                            ) = attachment_payloads_from_property_context_subnodes_with_fallback_charset(
-                                &message.message_key,
-                                &loaded_subnodes.payloads,
-                                &reader,
-                                &bbt,
-                                limits,
-                                selected_charset,
-                            );
+                            ) = if let Some(pool) = blob_pool.as_ref() {
+                                let (shared, records, embedded, report) =
+                                    shared_attachment_payloads_from_property_context_subnodes(
+                                        &message.message_key,
+                                        &loaded_subnodes.payloads,
+                                        &reader,
+                                        &bbt,
+                                        limits,
+                                        selected_charset,
+                                        pool,
+                                    );
+                                (Vec::new(), shared, records, embedded, report)
+                            } else {
+                                let (owned, records, embedded, report) =
+                                    attachment_payloads_from_property_context_subnodes_with_fallback_charset(
+                                        &message.message_key,
+                                        &loaded_subnodes.payloads,
+                                        &reader,
+                                        &bbt,
+                                        limits,
+                                        selected_charset,
+                                    );
+                                (owned, Vec::new(), records, embedded, report)
+                            };
                             for candidate in embedded_message_candidates.drain(..) {
                                 embedded_message_outputs.push(recover_embedded_message(
                                     run_id,
@@ -686,13 +707,15 @@ fn extract_metadata_with_limits(
                                 );
                             }
 
+                            let property_context_payload_len = property_context_payloads.len()
+                                + shared_property_context_payloads.len();
                             let attachment_record_count = loaded_attachments.len()
                                 + unavailable_attachment_records.len()
-                                + property_context_payloads.len()
+                                + property_context_payload_len
                                 + property_context_attachments.len();
 
                             if loaded_attachments.is_empty()
-                                && property_context_payloads.is_empty()
+                                && property_context_payload_len == 0
                                 && property_context_attachments.is_empty()
                             {
                                 let status = format!(
@@ -740,7 +763,7 @@ fn extract_metadata_with_limits(
                                     attachment_property_report.rejected_context_count,
                                 );
                                 message.extraction_status = if loaded_attachments.is_empty()
-                                    && property_context_payloads.is_empty()
+                                    && property_context_payload_len == 0
                                 {
                                     "metadata_body_and_attachment_metadata".to_string()
                                 } else {
@@ -750,10 +773,28 @@ fn extract_metadata_with_limits(
                                     attachments.push(payload.record.clone());
                                     attachment_payloads.push(payload);
                                 }
-                                attachments.append(&mut property_context_attachments);
-                                for payload in loaded_attachments.drain(..) {
+                                for payload in shared_property_context_payloads.drain(..) {
                                     attachments.push(payload.record.clone());
-                                    attachment_payloads.push(payload);
+                                    shared_attachment_payloads.push(payload);
+                                }
+                                attachments.append(&mut property_context_attachments);
+                                if let Some(pool) = blob_pool.as_ref() {
+                                    for payload in loaded_attachments.drain(..) {
+                                        let bytes = pool.intern_prehashed(
+                                            payload.bytes,
+                                            &payload.record.sha256,
+                                        );
+                                        attachments.push(payload.record.clone());
+                                        shared_attachment_payloads.push(SharedAttachmentPayload {
+                                            record: payload.record,
+                                            bytes,
+                                        });
+                                    }
+                                } else {
+                                    for payload in loaded_attachments.drain(..) {
+                                        attachments.push(payload.record.clone());
+                                        attachment_payloads.push(payload);
+                                    }
                                 }
                                 attachments.append(&mut unavailable_attachment_records);
                             }
@@ -875,6 +916,7 @@ fn extract_metadata_with_limits(
             body_payloads,
             attachments,
             attachment_payloads,
+            shared_attachment_payloads,
             embedded_message_outputs,
         }
     };
@@ -912,6 +954,9 @@ fn extract_metadata_with_limits(
                     .attachment_payloads
                     .append(&mut part.attachment_payloads);
                 joined
+                    .shared_attachment_payloads
+                    .append(&mut part.shared_attachment_payloads);
+                joined
                     .embedded_message_outputs
                     .append(&mut part.embedded_message_outputs);
             }
@@ -926,6 +971,7 @@ fn extract_metadata_with_limits(
         mut body_payloads,
         mut attachments,
         mut attachment_payloads,
+        mut shared_attachment_payloads,
         embedded_message_outputs,
     } = chunk;
     if nbt.entries.is_empty() {
@@ -989,6 +1035,15 @@ fn extract_metadata_with_limits(
         &body_payloads,
     );
     if !archive {
+        if let Some(pool) = blob_pool.as_ref() {
+            for payload in attachment_payloads.drain(..) {
+                let bytes = pool.intern_prehashed(payload.bytes, &payload.record.sha256);
+                shared_attachment_payloads.push(SharedAttachmentPayload {
+                    record: payload.record,
+                    bytes,
+                });
+            }
+        }
         return Ok(MetadataExtractionOutput {
             messages,
             headers,
@@ -997,6 +1052,7 @@ fn extract_metadata_with_limits(
             body_payloads,
             attachments,
             attachment_payloads,
+            shared_attachment_payloads,
             issues,
             ..Default::default()
         });
@@ -1353,6 +1409,7 @@ fn extract_metadata_with_limits(
         non_mail,
         attachments,
         attachment_payloads,
+        shared_attachment_payloads: Vec::new(),
         compatibility_triage,
         decoder_backlog,
         decoder_backlog_review,
@@ -1988,6 +2045,7 @@ pub fn fallback_metadata(
         non_mail: Vec::new(),
         attachments: Vec::new(),
         attachment_payloads: Vec::new(),
+        shared_attachment_payloads: Vec::new(),
         compatibility_triage: Vec::new(),
         decoder_backlog: Vec::new(),
         decoder_backlog_review: Vec::new(),

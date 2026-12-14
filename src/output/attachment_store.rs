@@ -1,15 +1,18 @@
 //! Retrieval of disk-materialized attachment bytes by stable attachment ID.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
 
 use sha2::{Digest, Sha256};
 
 use crate::error::{PstdError, PstdResult};
 use crate::output::metadata::AttachmentRecord;
-use crate::pst::attachments::AttachmentPayload;
+use crate::pst::attachments::{AttachmentPayload, SharedAttachmentPayload};
 
 #[derive(Debug, Clone)]
 pub struct RetrievedAttachment {
@@ -43,6 +46,287 @@ fn shared_path(hash: &str) -> String {
     format!("attachments/sha256/{hash}")
 }
 
+#[derive(Default)]
+struct FastKeyHasher(u64);
+
+impl Hasher for FastKeyHasher {
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0 ^ (bytes.len() as u64);
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let word = u64::from_le_bytes(*chunk);
+            h = h.rotate_left(5).wrapping_mul(0x517c_c1b7_2722_0a95) ^ word;
+        }
+        for &byte in remainder {
+            h = h.wrapping_mul(0x100_0000_01b3) ^ u64::from(byte);
+        }
+        self.0 = h;
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastKeyHasher>>;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Zero-allocation disk attachment manifest row with fields in strict ASCII
+/// alphabetical order, matching `serde_json::to_value(AttachmentRecord)` +
+/// `materialized_path` + `materialization_status` byte-for-byte.
+#[derive(serde::Serialize)]
+struct DiskAttachmentManifestRow<'a> {
+    archive_path: &'a str,
+    attachment_key: &'a str,
+    attachment_method: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authoritative: Option<bool>,
+    content_id: Option<&'a str>,
+    content_type: Option<&'a str>,
+    declared_size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    embedded_message_key: Option<&'a str>,
+    extension: Option<&'a str>,
+    extraction_status: &'a str,
+    filename_original: Option<&'a str>,
+    filename_safe: &'a str,
+    is_hidden: bool,
+    is_inline: bool,
+    materialization_status: &'static str,
+    materialized_path: Option<&'a str>,
+    message_key: &'a str,
+    mime_sequence: Option<u64>,
+    ordinal: u64,
+    rendering_position: Option<u64>,
+    sha256: &'a str,
+    size_bytes: u64,
+    size_status: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_body_key: Option<&'a str>,
+    source_ref: &'a str,
+    #[serde(skip_serializing_if = "is_false")]
+    synthetic: bool,
+}
+
+impl<'a> DiskAttachmentManifestRow<'a> {
+    fn new(
+        record: &'a AttachmentRecord,
+        materialized_path: Option<&'a str>,
+        materialization_status: &'static str,
+    ) -> Self {
+        Self {
+            archive_path: &record.archive_path,
+            attachment_key: &record.attachment_key,
+            attachment_method: record.attachment_method,
+            authoritative: record.authoritative,
+            content_id: record.content_id.as_deref(),
+            content_type: record.content_type.as_deref(),
+            declared_size_bytes: record.declared_size_bytes,
+            embedded_message_key: record.embedded_message_key.as_deref(),
+            extension: record.extension.as_deref(),
+            extraction_status: &record.extraction_status,
+            filename_original: record.filename_original.as_deref(),
+            filename_safe: &record.filename_safe,
+            is_hidden: record.is_hidden,
+            is_inline: record.is_inline,
+            materialization_status,
+            materialized_path,
+            message_key: &record.message_key,
+            mime_sequence: record.mime_sequence,
+            ordinal: record.ordinal,
+            rendering_position: record.rendering_position,
+            sha256: &record.sha256,
+            size_bytes: record.size_bytes,
+            size_status: &record.size_status,
+            source_body_key: record.source_body_key.as_deref(),
+            source_ref: &record.source_ref,
+            synthetic: record.synthetic,
+        }
+    }
+}
+
+/// Fast path for direct exports whose attachment payloads were hashed and
+/// deduplicated in-process by `AttachmentBlobPool`.
+///
+/// Validates all attachment IDs and paths before any file is written, streams
+/// `attachments.jsonl` in deterministic sorted order without intermediate DOM
+/// allocations, checks duplicates via O(1) `Arc::ptr_eq`, and writes physical
+/// files concurrently across `jobs` worker threads.
+pub(crate) fn write_shared_disk_rows(
+    root: &Path,
+    records: &[AttachmentRecord],
+    payloads: &[SharedAttachmentPayload],
+    mut manifest: impl Write,
+    deduplicate: bool,
+    jobs: usize,
+) -> PstdResult<StorageCounts> {
+    let mut all_records: Vec<&AttachmentRecord> = Vec::with_capacity(records.len());
+    all_records.extend(records.iter());
+    let mut keys: HashSet<&str> = HashSet::with_capacity(records.len());
+    for record in records {
+        if !keys.insert(record.attachment_key.as_str()) {
+            return Err(PstdError::OutputWrite(format!(
+                "duplicate attachment ID in records: {}",
+                record.attachment_key
+            )));
+        }
+    }
+    let mut payload_map: FastHashMap<&str, Option<&SharedAttachmentPayload>> =
+        FastHashMap::with_capacity_and_hasher(payloads.len(), BuildHasherDefault::default());
+    for payload in payloads {
+        let key = payload.record.attachment_key.as_str();
+        if keys.insert(key) {
+            all_records.push(&payload.record);
+        }
+        payload_map
+            .entry(key)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(payload));
+    }
+    all_records.sort_by(|left, right| {
+        (&left.message_key, left.ordinal, &left.attachment_key).cmp(&(
+            &right.message_key,
+            right.ordinal,
+            &right.attachment_key,
+        ))
+    });
+
+    // Validate all paths and duplicate payload IDs before writing any file.
+    let mut used_paths_fast: HashSet<&str> = HashSet::with_capacity(all_records.len());
+    let mut used_paths_norm: Option<HashSet<PathBuf>> = None;
+    for record in &all_records {
+        validate_relative_path_str(&record.archive_path)?;
+        let needs_norm = record.archive_path.contains("//") || record.archive_path.contains('\\');
+        if needs_norm || used_paths_norm.is_some() {
+            let set = used_paths_norm.get_or_insert_with(|| {
+                used_paths_fast
+                    .iter()
+                    .map(|p| Path::new(p).to_path_buf())
+                    .collect()
+            });
+            if !set.insert(Path::new(&record.archive_path).to_path_buf()) {
+                return Err(PstdError::OutputWrite(format!(
+                    "duplicate attachment archive path: {}",
+                    record.archive_path
+                )));
+            }
+        } else if !used_paths_fast.insert(record.archive_path.as_str()) {
+            return Err(PstdError::OutputWrite(format!(
+                "duplicate attachment archive path: {}",
+                record.archive_path
+            )));
+        }
+        if matches!(payload_map.get(record.attachment_key.as_str()), Some(None)) {
+            return Err(PstdError::OutputWrite(format!(
+                "duplicate attachment ID in payloads: {}",
+                record.attachment_key
+            )));
+        }
+    }
+
+    let mut counts = StorageCounts::default();
+    let mut stored: FastHashMap<&str, &Arc<Vec<u8>>> = if deduplicate {
+        FastHashMap::with_capacity_and_hasher(payloads.len(), BuildHasherDefault::default())
+    } else {
+        FastHashMap::default()
+    };
+    let mut write_jobs: Vec<(String, &Arc<Vec<u8>>)> = Vec::with_capacity(payloads.len());
+
+    for record in &all_records {
+        let payload = payload_map
+            .get(record.attachment_key.as_str())
+            .and_then(|slot| *slot);
+        let (materialized_path, status) = match payload {
+            Some(payload) if shared_payload_identity_matches(payload, record) => {
+                if deduplicate {
+                    if let Some(&prior) = stored.get(record.sha256.as_str()) {
+                        if !Arc::ptr_eq(prior, &payload.bytes)
+                            && prior.as_slice() != payload.bytes.as_slice()
+                        {
+                            return Err(PstdError::OutputWrite(
+                                "different attachment bytes share a verified SHA-256".into(),
+                            ));
+                        }
+                        counts.reused += 1;
+                        counts.bytes_saved += record.size_bytes;
+                        (Some(shared_path(&record.sha256)), "attachment_file_reused")
+                    } else {
+                        let path = shared_path(&record.sha256);
+                        stored.insert(record.sha256.as_str(), &payload.bytes);
+                        write_jobs.push((path.clone(), &payload.bytes));
+                        counts.files += 1;
+                        (Some(path), "attachment_file_emitted")
+                    }
+                } else {
+                    write_jobs.push((record.archive_path.clone(), &payload.bytes));
+                    counts.files += 1;
+                    (Some(record.archive_path.clone()), "attachment_file_emitted")
+                }
+            }
+            Some(_) => (None, "attachment_payload_integrity_failed"),
+            None => (None, "attachment_payload_unavailable"),
+        };
+
+        let row = DiskAttachmentManifestRow::new(record, materialized_path.as_deref(), status);
+        serde_json::to_writer(&mut manifest, &row)?;
+        manifest.write_all(b"\n")?;
+    }
+    manifest.flush()?;
+
+    if !write_jobs.is_empty() {
+        if deduplicate {
+            fs::create_dir_all(root.join("attachments/sha256"))?;
+        } else {
+            let mut dirs = HashSet::with_capacity(write_jobs.len());
+            for (rel, _) in &write_jobs {
+                if let Some(parent) = Path::new(rel).parent() {
+                    if dirs.insert(parent) {
+                        fs::create_dir_all(root.join(parent))?;
+                    }
+                }
+            }
+        }
+        let workers = jobs.clamp(1, 8).min(write_jobs.len().div_ceil(64));
+        let write_chunk = |chunk: &[(String, &Arc<Vec<u8>>)]| -> PstdResult<()> {
+            for (rel, bytes) in chunk {
+                let path = root.join(rel);
+                if deduplicate {
+                    fs::File::create_new(path)?.write_all(bytes)?;
+                } else {
+                    fs::write(path, bytes.as_slice())?;
+                }
+            }
+            Ok(())
+        };
+        if workers <= 1 {
+            write_chunk(&write_jobs)?;
+        } else {
+            thread::scope(|scope| -> PstdResult<()> {
+                let mut chunks = write_jobs.chunks(write_jobs.len().div_ceil(workers));
+                let first = chunks.next().unwrap();
+                let handles: Vec<_> = chunks
+                    .map(|chunk| scope.spawn(move || write_chunk(chunk)))
+                    .collect();
+                write_chunk(first)?;
+                for handle in handles {
+                    handle.join().expect("attachment file writer panicked")?;
+                }
+                Ok(())
+            })?;
+        }
+    }
+
+    Ok(counts)
+}
+
 /// Stream the manifest for staged exports without retaining another mailbox-sized buffer.
 pub(crate) fn write_disk_rows(
     root: &Path,
@@ -53,7 +337,7 @@ pub(crate) fn write_disk_rows(
 ) -> PstdResult<StorageCounts> {
     let index = crate::output::attachment_index::AttachmentIndex::new(records, payloads);
     let mut used_paths = std::collections::BTreeSet::new();
-    let mut used_ids = std::collections::BTreeSet::new();
+    let mut used_ids = HashSet::with_capacity(index.records.len());
     // Validate all ambiguous mappings before writing any attachment bytes.
     for record in &index.records {
         let path = safe_relative_path(&record.archive_path)?;
@@ -75,7 +359,7 @@ pub(crate) fn write_disk_rows(
     }
     let mut counts = StorageCounts::default();
     // Only index bytes after validation and a successful write in this run.
-    let mut stored = HashMap::<&str, &[u8]>::new();
+    let mut stored: FastHashMap<&str, &[u8]> = FastHashMap::default();
     for record in &index.records {
         let payload = index.payload(&record.attachment_key).map_err(|reason| {
             PstdError::OutputWrite(format!("{reason}: {}", record.attachment_key))
@@ -119,23 +403,8 @@ pub(crate) fn write_disk_rows(
             None => (None, "attachment_payload_unavailable"),
         };
 
-        let mut value = serde_json::to_value(record)?;
-        let Some(object) = value.as_object_mut() else {
-            return Err(PstdError::OutputWrite(
-                "attachment record did not serialize as an object".to_string(),
-            ));
-        };
-        object.insert(
-            "materialized_path".to_string(),
-            materialized_path
-                .map(serde_json::Value::String)
-                .unwrap_or(serde_json::Value::Null),
-        );
-        object.insert(
-            "materialization_status".to_string(),
-            serde_json::Value::String(status.to_string()),
-        );
-        serde_json::to_writer(&mut manifest, &value)?;
+        let row = DiskAttachmentManifestRow::new(record, materialized_path.as_deref(), status);
+        serde_json::to_writer(&mut manifest, &row)?;
         manifest.write_all(b"\n")?;
     }
     manifest.flush()?;
@@ -236,7 +505,7 @@ pub fn retrieve_attachment_by_id(
     Ok(RetrievedAttachment { record, bytes })
 }
 
-fn safe_relative_path(path: &str) -> PstdResult<PathBuf> {
+fn validate_relative_path_str(path: &str) -> PstdResult<()> {
     let path = Path::new(path);
     if path.as_os_str().is_empty()
         || path.is_absolute()
@@ -255,7 +524,12 @@ fn safe_relative_path(path: &str) -> PstdResult<PathBuf> {
             path.display()
         )));
     }
-    Ok(path.to_path_buf())
+    Ok(())
+}
+
+fn safe_relative_path(path: &str) -> PstdResult<PathBuf> {
+    validate_relative_path_str(path)?;
+    Ok(Path::new(path).to_path_buf())
 }
 
 fn payload_identity_matches(payload: &AttachmentPayload, record: &AttachmentRecord) -> bool {
@@ -265,6 +539,26 @@ fn payload_identity_matches(payload: &AttachmentPayload, record: &AttachmentReco
         && payload.bytes.len() as u64 == record.size_bytes
         && payload.record.sha256 == record.sha256
         && payload.record.size_bytes == record.size_bytes
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn shared_payload_identity_matches(
+    payload: &SharedAttachmentPayload,
+    record: &AttachmentRecord,
+) -> bool {
+    payload.record.message_key == record.message_key
+        && payload.record.attachment_key == record.attachment_key
+        && payload.record.archive_path == record.archive_path
+        && payload.bytes.len() as u64 == record.size_bytes
+        && payload.record.sha256 == record.sha256
+        && payload.record.size_bytes == record.size_bytes
+        && is_sha256_hex(&record.sha256)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -380,5 +674,121 @@ mod tests {
         for record in &records[..2] {
             assert!(retrieve_attachment_by_id(root.path(), &record.attachment_key).is_err());
         }
+    }
+
+    #[test]
+    fn disk_manifest_row_matches_value_serialization_byte_for_byte() {
+        let mut record = attachment_payload(
+            "msg_1",
+            0,
+            AttachmentMetadata {
+                filename_original: Some("quote\"test.pdf".to_string()),
+                content_type: Some("application/pdf".to_string()),
+                is_inline: true,
+                is_hidden: true,
+                content_id: Some("<cid@example>".to_string()),
+                attachment_method: Some(1),
+                declared_size_bytes: Some(4),
+                rendering_position: Some(0),
+                mime_sequence: Some(2),
+            },
+            b"data".to_vec(),
+        )
+        .record;
+
+        for populated in [false, true] {
+            if populated {
+                record.embedded_message_key = Some("msg_child".to_string());
+                record.source_body_key = Some("body_1".to_string());
+                record.synthetic = true;
+                record.authoritative = Some(true);
+            }
+            let expected = {
+                let mut value = serde_json::to_value(&record).unwrap();
+                let obj = value.as_object_mut().unwrap();
+                obj.insert(
+                    "materialized_path".to_string(),
+                    serde_json::Value::String("attachments/sha256/abc".to_string()),
+                );
+                obj.insert(
+                    "materialization_status".to_string(),
+                    serde_json::Value::String("attachment_file_reused".to_string()),
+                );
+                serde_json::to_string(&value).unwrap()
+            };
+            let actual = serde_json::to_string(&super::DiskAttachmentManifestRow::new(
+                &record,
+                Some("attachments/sha256/abc"),
+                "attachment_file_reused",
+            ))
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn write_shared_disk_rows_reuses_arc_and_rejects_hash_collision() {
+        use crate::pst::attachments::{shared_attachment_payload, AttachmentBlobPool};
+        use std::sync::Arc;
+
+        let root = tempdir().unwrap();
+        let pool = AttachmentBlobPool::new();
+        let p1 = shared_attachment_payload(
+            "m1",
+            0,
+            AttachmentMetadata {
+                filename_original: Some("a.bin".to_string()),
+                ..Default::default()
+            },
+            b"shared-content".to_vec(),
+            &pool,
+        );
+        let p2 = shared_attachment_payload(
+            "m2",
+            0,
+            AttachmentMetadata {
+                filename_original: Some("b.bin".to_string()),
+                ..Default::default()
+            },
+            b"shared-content".to_vec(),
+            &pool,
+        );
+        assert!(Arc::ptr_eq(&p1.bytes, &p2.bytes));
+
+        let records = vec![p1.record.clone(), p2.record.clone()];
+        let mut manifest = Vec::new();
+        let counts = super::write_shared_disk_rows(
+            root.path(),
+            &records,
+            &[p1.clone(), p2.clone()],
+            &mut manifest,
+            true,
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            (counts.files, counts.reused, counts.bytes_saved),
+            (1, 1, 14)
+        );
+        std::fs::write(root.path().join("attachments.jsonl"), &manifest).unwrap();
+        for p in [&p1, &p2] {
+            let got = retrieve_attachment_by_id(root.path(), &p.record.attachment_key).unwrap();
+            assert_eq!(got.bytes, b"shared-content");
+            assert_eq!(got.record.filename_original, p.record.filename_original);
+        }
+
+        // Different bytes claiming the exact same SHA-256 must fail closed.
+        let mut forged = p2;
+        forged.bytes = Arc::new(b"DIFFERENT-BYTE".to_vec());
+        let root2 = tempdir().unwrap();
+        let err = super::write_shared_disk_rows(
+            root2.path(),
+            &records,
+            &[p1, forged],
+            Vec::new(),
+            true,
+            2,
+        );
+        assert!(err.is_err());
     }
 }
