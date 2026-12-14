@@ -488,7 +488,7 @@ fn large_mailbox_keeps_every_message() {
 #[test]
 fn direct_export_preserves_canonical_rows_across_worker_boundaries() {
     let dir = tempfile::tempdir().unwrap();
-    let (input, _) = generate(dir.path(), "parallel.pst");
+    let (input, _) = generate_sized(dir.path(), "parallel.pst", 300);
     let canonical = extract(&input, &dir.path().join("canonical"));
     let normalize = |mut rows: Vec<Value>| {
         for row in &mut rows {
@@ -497,9 +497,9 @@ fn direct_export_preserves_canonical_rows_across_worker_boundaries() {
         rows
     };
     let expected = normalize(canonical.rows("email_content"));
-    assert!(expected.len() > 64);
+    assert!(expected.len() > 256);
     let mut reference = None;
-    for jobs in ["1", "4"] {
+    for jobs in ["1", "8"] {
         let dest = dir.path().join(jobs);
         assert!(std::process::Command::new(env!("CARGO_BIN_EXE_pstd"))
             .args(["export-files", "--input"])

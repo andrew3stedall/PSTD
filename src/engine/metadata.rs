@@ -233,7 +233,6 @@ fn extract_metadata_with_limits(
     )?;
 
     let (mut root_folder, mut root_inventory) = root_folder_from_header(pst_id, &header);
-    let mut messages = Vec::new();
     let mut issues = Vec::new();
     // Limit warnings are recorded first so the diagnostic budget cannot drop them.
     for (tree, page_limit_reached) in [
@@ -360,13 +359,6 @@ fn extract_metadata_with_limits(
     }
 
     if nbt.entries.is_empty() {
-        messages.push(status_row(
-            run_id,
-            pst_id,
-            &root_folder.folder_key,
-            &root_folder.folder_path,
-            &metadata_status,
-        ));
         issues.push(StatusRecord::info(
             run_id,
             "m3_metadata_root_only",
@@ -895,10 +887,15 @@ fn extract_metadata_with_limits(
     };
     let entries = &message_table_discovery.message_candidates;
     let entries = &entries[..entries.len().min(max_candidate_items)];
-    let jobs = file_jobs
-        .unwrap_or(1)
-        .min(entries.len().div_ceil(32))
-        .max(1);
+    // The portable seek-based reader shares a cursor across clones.
+    let jobs = if cfg!(any(unix, windows)) {
+        file_jobs
+            .unwrap_or(1)
+            .min(entries.len().div_ceil(32))
+            .max(1)
+    } else {
+        1
+    };
     let chunk = if jobs == 1 {
         decode(entries, &mut stats)
     } else {
@@ -930,7 +927,7 @@ fn extract_metadata_with_limits(
     };
     let MessageChunk {
         mut headers,
-        messages: decoded,
+        mut messages,
         mut recipients,
         mut bodies,
         mut body_payloads,
@@ -938,8 +935,14 @@ fn extract_metadata_with_limits(
         mut attachment_payloads,
         embedded_message_outputs,
     } = chunk;
-    if messages.is_empty() {
-        messages = decoded;
+    if nbt.entries.is_empty() {
+        messages.push(status_row(
+            run_id,
+            pst_id,
+            &root_folder.folder_key,
+            &root_folder.folder_path,
+            &metadata_status,
+        ));
     }
     issues.append(&mut stats.issues);
     evidence.append(&mut stats.evidence);
