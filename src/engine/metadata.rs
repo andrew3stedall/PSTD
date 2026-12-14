@@ -240,17 +240,19 @@ const DECODE_BATCH: usize = 32;
 fn decode_batches(
     entries: &[NbtEntry],
     jobs: usize,
-    sink: &MessageSink,
+    sink: &dyn MessageSink,
     decode: impl Fn(&[NbtEntry]) -> MessageChunk + Sync,
 ) -> PstdResult<()> {
     let next = AtomicUsize::new(0);
     let run = || -> PstdResult<()> {
+        let stop = StopOnDrop(sink);
         loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
             let Some(batch) = entries.chunks(DECODE_BATCH).nth(index) else {
+                std::mem::forget(stop);
                 return Ok(());
             };
-            if let Err(error) = sink(decode(batch).complete().rows) {
+            if let Err(error) = sink.add(index, decode(batch).complete().rows) {
                 // Nothing will be published, so stop the other workers early.
                 next.store(entries.len(), Ordering::Relaxed);
                 return Err(error);
@@ -325,8 +327,29 @@ pub fn extract_metadata_with_fallback_charset(
     )
 }
 
-/// Receives complete messages from any worker, in no particular order.
-pub(super) type MessageSink<'a> = dyn Fn(DecodedMessages) -> PstdResult<()> + Sync + 'a;
+/// Receives complete messages from any worker.
+pub(super) trait MessageSink: Sync {
+    /// Batches are numbered from 0 in message order without gaps. They are taken by
+    /// workers in that order but may arrive in any order.
+    fn add(&self, batch: usize, rows: DecodedMessages) -> PstdResult<()>;
+
+    /// A worker failed or panicked, so its batch may never arrive.
+    fn stop(&self) {}
+}
+
+impl<F: Fn(usize, DecodedMessages) -> PstdResult<()> + Sync> MessageSink for F {
+    fn add(&self, batch: usize, rows: DecodedMessages) -> PstdResult<()> {
+        self(batch, rows)
+    }
+}
+
+struct StopOnDrop<'a>(&'a dyn MessageSink);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
 
 /// Decode a mailbox for direct output. Every message goes to `sink` exactly once and
 /// is not kept. Returns the issues found.
@@ -335,7 +358,7 @@ pub(super) fn stream_messages(
     run_id: &str,
     pst_id: &str,
     jobs: usize,
-    sink: &MessageSink,
+    sink: &dyn MessageSink,
 ) -> PstdResult<Vec<StatusRecord>> {
     let output = extract_metadata_with_limits(
         input_path,
@@ -356,7 +379,7 @@ fn extract_metadata_with_limits(
     fallback_charset: Option<&str>,
     limits: ParserLimits,
     max_candidate_items: usize,
-    files: Option<(usize, &MessageSink)>,
+    files: Option<(usize, &dyn MessageSink)>,
 ) -> PstdResult<MetadataExtractionOutput> {
     let reader = PstByteReader::open(input_path)?;
     let header = PstHeader::parse(&reader)?;
@@ -1015,10 +1038,11 @@ fn extract_metadata_with_limits(
             decode(batch, &mut DecodeStats::default())
         })?;
         if let Some(message) = status_message {
-            sink(DecodedMessages {
+            let rows = DecodedMessages {
                 messages: vec![message],
                 ..DecodedMessages::default()
-            })?;
+            };
+            sink.add(entries.len().div_ceil(DECODE_BATCH), rows)?;
         }
         return Ok(MetadataExtractionOutput {
             issues,
@@ -2154,7 +2178,7 @@ mod tests {
                 decode_batches(
                     &batch_entries(count),
                     jobs,
-                    &|rows| {
+                    &|_: usize, rows: DecodedMessages| {
                         let keys = rows.messages.into_iter().map(|m| m.message_key);
                         let keys: Vec<_> = keys.collect();
                         for pair in keys.chunks(keys.len() / 2).collect::<Vec<_>>()[..].windows(2) {
@@ -2181,7 +2205,7 @@ mod tests {
             let result = decode_batches(
                 &batch_entries(DECODE_BATCH * 9),
                 jobs,
-                &|_| Err(PstdError::OutputWrite("full".into())),
+                &|_: usize, _: DecodedMessages| Err(PstdError::OutputWrite("full".into())),
                 batch_chunk,
             );
             assert!(result.is_err());

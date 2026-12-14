@@ -11,6 +11,12 @@ target/release/pstd export-files --input mailbox.pst --output exported --jobs 8
 target/release/pstd export-files --input mailbox.pst --output exported --jobs 8 --deduplicate-attachments
 ```
 
+To write all emails into one archive instead of one file each, add `--pack-emails`:
+
+```sh
+target/release/pstd export-files --input mailbox.pst --output exported --pack-emails
+```
+
 The output must be a **new directory**. Each run reads one input. Work is
 staged in a sibling directory and published by rename after all writes succeed.
 Failed runs clean up staging on normal error returns. A forced termination may
@@ -24,6 +30,7 @@ created during the run. On other platforms ensure exclusive use of the destinati
 |---|---|
 | `email_content.ndjson` | Same record schema and order as canonical `data/email_content.jsonl`. Body content and attachment references are included. |
 | `eml/<message_key>.eml` | Message headers and bodies using the separate profile's serializer. Attachment payloads are external. The original message may be unavailable or ineligible. |
+| `eml.tar` and `eml_index.ndjson` | Replace `eml/` with `--pack-emails`. See [below](#opt-in-packed-emails---pack-emails). |
 | `message_status.ndjson` | Per-message decision, source class and folder. Check for `emitted_message_file` before opening an EML. Metadata-only status rows are excluded. |
 | `attachments.jsonl` | NDJSON manifest in the existing attachment retrieval format. Join `attachment_ids` to `attachment_key` and verify `message_key`. Resolve non-null `materialized_path` relative to the export root. |
 | `attachments/` | Validated files, including zero-byte files and recovered embedded EML payloads. Absent when no file is written. With `--deduplicate-attachments`, shared files live at `attachments/sha256/<sha256>`. |
@@ -56,6 +63,53 @@ paths under `attachments/`.
 - Corrupted payloads claiming the same digest still fail closed as
   `attachment_payload_integrity_failed` with `materialized_path: null`. Different
   bytes claiming a verified SHA-256 abort the export.
+
+## Opt-in packed emails (`--pack-emails`)
+
+Creating one file per email takes longer than decoding on filesystems such as
+Btrfs, and thousands of small files are slow to copy and delete. With
+`--pack-emails`, the emails go into one uncompressed TAR file named `eml.tar`.
+
+- `tar -xf eml.tar` creates the same `eml/<message_key>.eml` files, with the same
+  bytes, as an export without the option.
+- `eml_index.ndjson` has one row per email, ordered by `message_key`, with the
+  `offset` and `size` of its bytes in `eml.tar`. Read that range to get one email
+  without unpacking or scanning the archive:
+
+  ```python
+  import json
+
+  rows = map(json.loads, open("exported/eml_index.ndjson"))
+  position = {row["message_key"]: (row["offset"], row["size"]) for row in rows}
+
+  def read_eml(message_key):
+      offset, size = position[message_key]
+      with open("exported/eml.tar", "rb") as archive:
+          archive.seek(offset)
+          return archive.read(size)
+  ```
+
+- The archive follows the order of messages in the PST. Its bytes do not depend on
+  the number of workers.
+- `run_summary.json` also contains `"eml_archive": "eml.tar"`. `eml_files` still
+  counts the emails. All other files are the same as without the option.
+- Attachments remain separate files. The option can be combined with
+  `--deduplicate-attachments`.
+
+Workers may finish messages out of order. At most 64 MiB of rendered emails wait
+for an earlier batch before workers pause.
+
+Median of nine alternating runs with eight workers on a 12-thread laptop. Memory is
+the highest peak of those runs.
+
+| Mailbox | Filesystem | Separate files | Packed | Peak memory |
+|---|---|---:|---:|---:|
+| 16,000 ordinary messages | Btrfs | 1.04 s | 0.61 s | 222 → 204 MB |
+| 16,000 repetitive messages | Btrfs | 1.03 s | 0.59 s | 207 → 189 MB |
+| Many duplicate attachments | Btrfs | 0.41 s | 0.28 s | 34 → 34 MB |
+| 16,000 ordinary messages | tmpfs | 0.51 s | 0.49 s | 202 → 204 MB |
+| 16,000 repetitive messages | tmpfs | 0.48 s | 0.47 s | 185 → 188 MB |
+| Many duplicate attachments | tmpfs | 0.24 s | 0.23 s | 33 → 34 MB |
 
 ## Performance and bounds
 

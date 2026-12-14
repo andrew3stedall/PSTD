@@ -14,6 +14,16 @@ Fixed an error introduced by the change to write EML files while decoding: a PST
 without any indexed nodes failed with `message was not rendered` instead of
 exporting its status row.
 
+## Optional packed emails (#658)
+
+Added opt-in `--pack-emails` to `pstd export-files`. It writes all emails into one
+standard `eml.tar` instead of one file each, and their positions into
+`eml_index.ndjson`, so one email can be read without unpacking. Unpacking gives
+the same files as a normal export, and the bytes do not depend on the number of
+workers. On a Btrfs destination the 16,000-message benchmark mailboxes export in
+about 0.6 s instead of 1.0 s. On tmpfs the time is unchanged. See
+[the export guide](../operations/direct-export.md).
+
 ## EML files written while decoding (#652)
 
 `pstd export-files` writes EML files while later messages are still being

@@ -96,6 +96,9 @@ pub enum Commands {
         /// Store identical attachment bytes once per export using SHA-256 paths.
         #[arg(long)]
         deduplicate_attachments: bool,
+        /// Write all emails to one eml.tar with an index instead of one file each.
+        #[arg(long)]
+        pack_emails: bool,
     },
     #[command(
         about = "Extract one PST/OST input into canonical evidence and an optional named output profile."
@@ -177,11 +180,16 @@ pub fn run() -> i32 {
             output,
             jobs,
             deduplicate_attachments,
+            pack_emails,
         } => {
-            let jobs = jobs.map(usize::from).unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
-            });
-            match crate::engine::export::run(&input, &output, jobs, deduplicate_attachments) {
+            let options = crate::engine::export::Options {
+                jobs: jobs.map(usize::from).unwrap_or_else(|| {
+                    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+                }),
+                deduplicate_attachments,
+                pack_emails,
+            };
+            match crate::engine::export::run(&input, &output, &options) {
                 Ok(summary) => {
                     println!("{summary}");
                     0

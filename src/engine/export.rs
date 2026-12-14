@@ -5,8 +5,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+use super::eml_archive::{EmlArchive, EmlBatch};
 use super::file_queue::{FileQueue, QueuedFile};
-use super::metadata::{stream_messages, DecodedMessages};
+use super::metadata::{stream_messages, DecodedMessages, MessageSink};
 use crate::error::{PstdError, PstdResult, StatusRecord};
 use crate::output::attachment_store::{write_attachment_file, AttachmentStore, StorageCounts};
 use crate::output::ids;
@@ -88,26 +89,34 @@ struct Collected {
     content: SortedRows<String>,
     statuses: SortedRows<String>,
     attachments: AttachmentStore,
+    /// Receives the emails instead of one file each.
+    archive: Option<EmlArchive>,
     emitted: AtomicUsize,
     skipped: AtomicUsize,
     unavailable: AtomicUsize,
 }
 
 impl Collected {
-    fn new(deduplicate: bool) -> Self {
-        Self {
+    fn new(root: &Path, options: &Options) -> PstdResult<Self> {
+        let archive = options
+            .pack_emails
+            .then(|| EmlArchive::create(root))
+            .transpose()?;
+        Ok(Self {
             content: SortedRows::default(),
             statuses: SortedRows::default(),
-            attachments: AttachmentStore::new(deduplicate),
+            attachments: AttachmentStore::new(options.deduplicate_attachments),
+            archive,
             emitted: AtomicUsize::new(0),
             skipped: AtomicUsize::new(0),
             unavailable: AtomicUsize::new(0),
-        }
+        })
     }
 
     /// Render everything one batch contributes. Files go to `write` immediately.
     fn add(
         &self,
+        batch_number: usize,
         batch: DecodedMessages,
         write: impl Fn(OutputFile) -> PstdResult<()>,
     ) -> PstdResult<()> {
@@ -121,6 +130,7 @@ impl Collected {
             &[],
         );
         let mut statuses = RowBatch::new(batch.messages.len());
+        let mut packed = EmlBatch::default();
         for msg in &batch.messages {
             if msg.item_type == "metadata_status" {
                 // A placeholder for a mailbox without messages, not a message.
@@ -130,7 +140,12 @@ impl Collected {
                 Some(status) => status,
                 None => match render_eml(msg, &index, &[], true) {
                     Ok(bytes) => {
-                        write(OutputFile::Eml(eml_name(&msg.message_key)?, bytes))?;
+                        let name = eml_name(&msg.message_key)?;
+                        if self.archive.is_some() {
+                            packed.push(&msg.message_key, &name, &bytes)?;
+                        } else {
+                            write(OutputFile::Eml(name, bytes))?;
+                        }
                         "emitted_message_file"
                     }
                     Err(error) => error.status,
@@ -152,6 +167,9 @@ impl Collected {
                 Ok(serde_json::to_writer(out, &decision)?)
             })?;
         }
+        if let Some(archive) = &self.archive {
+            archive.add(batch_number, packed)?;
+        }
         self.statuses.add(statuses);
         self.content.add(email_content_rows(
             &batch.messages,
@@ -169,6 +187,24 @@ impl Collected {
     }
 }
 
+/// Passes decoded batches on, with their files going to `write`.
+struct ExportSink<'a, W> {
+    collected: &'a Collected,
+    write: W,
+}
+
+impl<W: Fn(OutputFile) -> PstdResult<()> + Sync> MessageSink for ExportSink<'_, W> {
+    fn add(&self, batch: usize, rows: DecodedMessages) -> PstdResult<()> {
+        self.collected.add(batch, rows, &self.write)
+    }
+
+    fn stop(&self) {
+        if let Some(archive) = &self.collected.archive {
+            archive.stop();
+        }
+    }
+}
+
 /// What the summary reports.
 struct Written {
     issues: Vec<StatusRecord>,
@@ -182,6 +218,9 @@ struct Written {
 impl Collected {
     /// Write the collected rows in order.
     fn finish(self, root: &Path, issues: Vec<StatusRecord>, jobs: usize) -> PstdResult<Written> {
+        if let Some(archive) = self.archive {
+            archive.finish(root)?;
+        }
         let content = self.content.into_batches();
         let write_content = || write_rows(&root.join("email_content.ndjson"), &content);
         let (messages, attachments) = thread::scope(|scope| -> PstdResult<_> {
@@ -216,14 +255,16 @@ fn write_all(
     run_id: &str,
     pst_id: &str,
     root: &Path,
-    deduplicate: bool,
-    jobs: usize,
+    options: &Options,
 ) -> PstdResult<Written> {
-    let collected = Collected::new(deduplicate);
+    let jobs = options.jobs;
+    let collected = Collected::new(root, options)?;
     if jobs == 1 {
-        let issues = stream_messages(path, run_id, pst_id, jobs, &|batch| {
-            collected.add(batch, |file| file.write(root))
-        })?;
+        let sink = ExportSink {
+            collected: &collected,
+            write: |file: OutputFile| file.write(root),
+        };
+        let issues = stream_messages(path, run_id, pst_id, jobs, &sink)?;
         return collected.finish(root, issues, jobs);
     }
     let queue = FileQueue::new();
@@ -232,10 +273,11 @@ fn write_all(
         let writers = (0..file_writers(root))
             .map(|_| scope.spawn(|| queue.write_all(root)))
             .collect::<Vec<_>>();
-        let written = stream_messages(path, run_id, pst_id, jobs, &|batch| {
-            collected.add(batch, |file| queue.push(file))
-        })
-        .and_then(|issues| {
+        let sink = ExportSink {
+            collected: &collected,
+            write: |file| queue.push(file),
+        };
+        let written = stream_messages(path, run_id, pst_id, jobs, &sink).and_then(|issues| {
             queue.close();
             collected.finish(root, issues, jobs)
         });
@@ -265,12 +307,14 @@ fn write_rows(path: &Path, rows: &[RowBatch<String>]) -> PstdResult<usize> {
     Ok(count)
 }
 
-pub(crate) fn run(
-    input: &Path,
-    output: &Path,
-    jobs: usize,
-    deduplicate: bool,
-) -> PstdResult<serde_json::Value> {
+pub(crate) struct Options {
+    pub jobs: usize,
+    pub deduplicate_attachments: bool,
+    /// Write all emails to one TAR file instead of one file each.
+    pub pack_emails: bool,
+}
+
+pub(crate) fn run(input: &Path, output: &Path, options: &Options) -> PstdResult<serde_json::Value> {
     if output.symlink_metadata().is_ok() {
         return Err(PstdError::InvalidConfig(
             "output must be a new directory".into(),
@@ -294,7 +338,9 @@ pub(crate) fn run(
         .prefix(".pstd-")
         .tempdir_in(parent)?;
     let root = staging.path();
-    fs::create_dir(root.join("eml"))?;
+    if !options.pack_emails {
+        fs::create_dir(root.join("eml"))?;
+    }
     let Written {
         issues,
         messages,
@@ -302,13 +348,13 @@ pub(crate) fn run(
         skipped,
         unavailable,
         attachments,
-    } = write_all(path, &run_id, &pst_id, root, deduplicate, jobs)?;
+    } = write_all(path, &run_id, &pst_id, root, options)?;
     let limits: Vec<_> = issues
         .iter()
         .filter(|x| x.code.ends_with("_limit_reached"))
         .map(|x| &x.code)
         .collect();
-    let summary = serde_json::json!({
+    let mut summary = serde_json::json!({
         "run_id": run_id,
         "pst_id": pst_id,
         "messages": messages,
@@ -316,12 +362,15 @@ pub(crate) fn run(
         "skipped_messages": skipped,
         "unavailable_messages": unavailable,
         "attachment_files": attachments.files,
-        "deduplicate_attachments": deduplicate,
+        "deduplicate_attachments": options.deduplicate_attachments,
         "attachment_files_reused": attachments.reused,
         "attachment_bytes_saved": attachments.bytes_saved,
         "attachment_records": attachments.records,
         "limits": limits,
     });
+    if options.pack_emails {
+        summary["eml_archive"] = "eml.tar".into();
+    }
     fs::write(
         root.join("run_summary.json"),
         serde_json::to_vec_pretty(&summary)?,
@@ -358,7 +407,12 @@ mod tests {
     );
 
     fn write(root: &Path, jobs: usize) -> PstdResult<Written> {
-        write_all(FIXTURE, "run", "pst", root, false, jobs)
+        let options = Options {
+            jobs,
+            deduplicate_attachments: false,
+            pack_emails: false,
+        };
+        write_all(FIXTURE, "run", "pst", root, &options)
     }
 
     #[test]
@@ -385,6 +439,24 @@ mod tests {
                 .map(drop)
                 .expect_err("existing message files must fail");
             assert!(error.to_string().contains("ambiguous message ID"));
+        }
+    }
+
+    #[test]
+    fn attachment_errors_stop_a_packed_export() {
+        for jobs in [1, 8] {
+            let tmp = tempfile::tempdir().unwrap();
+            // Takes the place of the attachment directory.
+            fs::write(tmp.path().join("attachments"), b"").unwrap();
+            let options = Options {
+                jobs,
+                deduplicate_attachments: false,
+                pack_emails: true,
+            };
+            let error = write_all(FIXTURE, "run", "pst", tmp.path(), &options)
+                .map(drop)
+                .expect_err("attachments cannot be written");
+            assert!(!error.to_string().contains("incomplete"), "{error}");
         }
     }
 
