@@ -87,7 +87,9 @@ impl TableHeader {
 
     fn columns<'a>(&self, buf: &'a [u8]) -> impl Iterator<Item = TableColumn> + 'a {
         buf[8..self.rows_start]
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|bytes| TableColumn {
                 tag: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
                 offset: u16::from_le_bytes([bytes[4], bytes[5]]),
