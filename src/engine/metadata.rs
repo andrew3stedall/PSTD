@@ -601,7 +601,6 @@ fn extract_metadata_with_limits(
                         bbt: &bbt,
                         limits,
                     });
-                    let mut message_subnode_probe_status = None;
                     let mut already_probed = false;
                     let mut message_property_has_attachments = message.has_attachments;
                     if !message_property_has_attachments {
@@ -644,21 +643,16 @@ fn extract_metadata_with_limits(
                                 loaded_subnodes.report.failed_block_count;
                             stats.pq14_message_subnode_unsupported_layouts +=
                                 loaded_subnodes.layout_report.unsupported_layout_count;
-                            let status = format!(
-                                "pq14_message_subnode_probe; {}; {}",
-                                loaded_subnodes.report.status, loaded_subnodes.layout_report.status
-                            );
                             if archive {
                                 issues.push(StatusRecord::info(
                                     run_id,
                                     "pq14_message_subnode_probe",
                                     format!(
-                                        "Message-level subnode probe for node_{:x}: {status}",
-                                        entry.node_id.0
+                                        "Message-level subnode probe for node_{:x}: pq14_message_subnode_probe; {}; {}",
+                                        entry.node_id.0, loaded_subnodes.report.status, loaded_subnodes.layout_report.status
                                     ),
                                 ));
                             }
-                            message_subnode_probe_status = Some(status);
                             already_probed = true;
                         }
                     }
@@ -884,9 +878,11 @@ fn extract_metadata_with_limits(
                     } else if message.has_attachments {
                         message.extraction_status =
                             "metadata_body_and_attachment_metadata".to_string();
-                    } else if let Some(status) = message_subnode_probe_status {
-                        message.attachment_status =
-                            format!("attachment_payload_property_absent; {status}");
+                    } else if let Some((_, loaded)) = subnodes {
+                        message.attachment_status = format!(
+                            "attachment_payload_property_absent; pq14_message_subnode_probe; {}; {}",
+                            loaded.report.status, loaded.layout_report.status
+                        );
                     } else {
                         message.attachment_status =
                             "attachment_payload_property_absent".to_string();
