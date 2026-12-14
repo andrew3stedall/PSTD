@@ -267,3 +267,20 @@ summary retained all counts, with one extra byte of run timing metadata
 
 For the existing canonical command, all 122 TAR entries across the four PSTs
 matched c0d46cc after excluding run IDs, timing fields and byte counters.
+
+## Shared external attachments (#650)
+
+Added opt-in `pstd export-files --deduplicate-attachments` to store verified
+identical attachment payloads once per export under `attachments/sha256/<sha256>`.
+Across the four public PST fixtures, email records, EML bytes, and retrieved
+attachment bytes matched the default `export-files` output:
+
+- `tika-testPST.pst`: 3 attachment records → 2 physical files, 1 reused,
+  attachment storage reduced from 40,756 to 28,894 bytes (11,862 bytes saved).
+- `sample.pst` and `tika-various-body-types.pst`: 0 external attachments,
+  unchanged.
+- `java-libpst-dist-list.pst`: rejected cleanly for duplicate attachment ID
+  with no published directory.
+
+Canonical `batch` retained three complete, one partial, and zero failed inputs.
+Sample progress and PQ32–36 summaries were identical to #648.

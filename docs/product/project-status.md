@@ -76,7 +76,7 @@ The java-libpst comparison fixture has a deterministic fail-closed baseline: 25 
 
 ## Performance and scale (PERF-01..03, SCALE-01)
 
-- **Direct file export (#648)** writes canonical NDJSON, separate EML and attachment files with a bounded worker count. [Contract and measurements](../operations/direct-export.md).
+- **Direct file export (#648, #650)** writes canonical NDJSON, separate EML and attachment files with a bounded worker count, plus opt-in `--deduplicate-attachments` SHA-256 storage within an export run. [Contract and measurements](../operations/direct-export.md).
 - **Mailbox export (#646)** reuses message and payload indexes. On a synthetic 16,000-message PST, full CLI extraction was 6.74× faster for EML and 31.24× faster for MSG. Default canonical extraction improved 1.36×. See [measurements and limits](../operations/mailbox-performance.md).
 - **PERF-01:** Email-content joins and attachment text/disk lookup use borrowed indexes and stream one expanded record at a time (47.09× faster 16k-message content output, 32.95× faster attachment text joins). Duplicate attachment payload IDs fail disk export before writes; body-key collisions cannot inject another message's payload. See [PERF-01](../operations/perf-01-content-output.md).
 - **PERF-02:** NBT/BBT lookups use lazily built O(1) first-occurrence indexes (~440× faster at 100k entries), PST reads use single-syscall positional reads, and LTO/stripped release builds shrink the binary from 4.03 MB to 2.69 MB on aarch64 Linux.

@@ -2,6 +2,17 @@
 
 _Last reviewed: 14 December 2026._
 
+## Shared external attachments (#650)
+
+Added opt-in `--deduplicate-attachments` to `pstd export-files`. Identical
+verified attachment payloads are written once per export under
+`attachments/sha256/<sha256>` while preserving per-message `attachment_key`,
+logical `archive_path`, and `filename_original` in `attachments.jsonl`.
+`retrieve_attachment_by_id` resolves `materialized_path` and verifies size and
+SHA-256 on read. `run_summary.json` reports `deduplicate_attachments`,
+`attachment_files_reused`, and `attachment_bytes_saved`. See
+[the export guide](../operations/direct-export.md).
+
 ## Direct file export (#648)
 
 Added `pstd export-files --input mailbox.pst --output exported`. The command
