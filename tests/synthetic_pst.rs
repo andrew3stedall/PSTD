@@ -66,7 +66,6 @@ fn extract(input: &Path, output: &Path) -> Extraction {
     let config = pstd::config::ExtractConfig {
         input: input.to_path_buf(),
         output: output.to_path_buf(),
-        continue_on_error: false,
         overwrite: true,
         manifest_only: false,
         archive_format: "tar".to_string(),

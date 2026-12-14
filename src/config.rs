@@ -354,7 +354,6 @@ fn parse_attachment_extensions(raw: Option<&str>) -> PstdResult<Vec<String>> {
 pub struct ExtractConfig {
     pub input: PathBuf,
     pub output: PathBuf,
-    pub continue_on_error: bool,
     pub overwrite: bool,
     pub manifest_only: bool,
     pub archive_format: String,

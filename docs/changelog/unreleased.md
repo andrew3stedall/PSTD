@@ -2,6 +2,21 @@
 
 _Last reviewed: 15 December 2026._
 
+## Incomplete runs warn and invalid input fails (#660)
+
+When some pages of a PST's node or block index are damaged, `pstd export-files` and
+`pstd extract` still write what can be read, but now print a warning and list it
+under `warnings` in `run_summary.json`. `pstd batch` reports the file as
+`partial_success`. Pages are checked by structure and, in Unicode files, by their
+stored checksum. Undamaged files have no `warnings` field and unchanged output.
+
+`pstd extract` now exits with code 1 when nothing can be read from the input: the file
+is missing, is not a PST, or uses an unsupported format or encryption. It used to
+report `metadata_unavailable` and exit with code 0. `--continue-on-error` is still
+accepted by `extract` but has no effect. `pstd batch` reports such a file as failed,
+exits with code 1 and continues with the next file. In the library, `ExtractConfig`
+no longer has `continue_on_error`, and `fallback_metadata` was removed.
+
 ## Damaged and incomplete files stop with an error (#656)
 
 `pstd export-files` and `pstd extract` now exit with an error when the node or block
@@ -14,7 +29,7 @@ reports such a file as failed, exits with code 1 and continues with the next fil
 `--continue-on-error` is the default. It now continues, as it already did with more
 workers.
 
-An index that is only partly damaged is still used for what can be read.
+An index that is only partly damaged is still used for what can be read. See #660.
 
 ## Less CPU work in extraction (#654)
 

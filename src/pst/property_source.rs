@@ -242,6 +242,7 @@ mod tests {
             status: "test".into(),
             lookup_index: Default::default(),
             page_limit_reached: false,
+            damaged_pages: 0,
         };
         for (bid, payload) in blocks {
             let offset = bytes.len();

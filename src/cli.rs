@@ -108,6 +108,7 @@ pub enum Commands {
         input: std::path::PathBuf,
         #[arg(long)]
         output: std::path::PathBuf,
+        /// Accepted for compatibility. An input that cannot be read is always an error.
         #[arg(long, default_value_t = true)]
         continue_on_error: bool,
         #[arg(long, default_value_t = false)]
@@ -191,6 +192,12 @@ pub fn run() -> i32 {
             };
             match crate::engine::export::run(&input, &output, &options) {
                 Ok(summary) => {
+                    for warning in summary["warnings"].as_array().into_iter().flatten() {
+                        eprintln!(
+                            "PSTD export-files warning: {}",
+                            warning.as_str().unwrap_or_default()
+                        );
+                    }
                     println!("{summary}");
                     0
                 }
@@ -203,7 +210,7 @@ pub fn run() -> i32 {
         Commands::Extract {
             input,
             output,
-            continue_on_error,
+            continue_on_error: _,
             overwrite,
             manifest_only,
             archive_format,
@@ -224,7 +231,6 @@ pub fn run() -> i32 {
             let config = ExtractConfig {
                 input,
                 output,
-                continue_on_error,
                 overwrite,
                 manifest_only,
                 archive_format,
@@ -237,6 +243,9 @@ pub fn run() -> i32 {
             };
             match run_extract(config) {
                 Ok(summary) => {
+                    for warning in &summary.warnings {
+                        eprintln!("PSTD extract warning: {warning}");
+                    }
                     println!("PSTD extract completed: {}", summary.status);
                     0
                 }

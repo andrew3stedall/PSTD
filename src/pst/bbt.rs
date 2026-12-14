@@ -271,6 +271,9 @@ pub struct BbtIndex {
     /// still queued, so the index is known to be incomplete.
     #[serde(default)]
     pub page_limit_reached: bool,
+    /// Pages that are damaged or could not be reached. Entries may be missing.
+    #[serde(default)]
+    pub damaged_pages: u64,
 }
 
 impl BbtIndex {
@@ -351,6 +354,7 @@ impl BbtIndex {
                     status: "root_unavailable".to_string(),
                     lookup_index: FirstKeyIndex::new(),
                     page_limit_reached: false,
+                    damaged_pages: 0,
                 },
                 Vec::new(),
             ));
@@ -372,6 +376,7 @@ impl BbtIndex {
         let mut seen_offsets = HashSet::new();
         let mut queue = VecDeque::from([root_ref]);
         let mut page_limit_reached = false;
+        let mut damaged_pages = 0u64;
 
         while let Some(page_ref) = queue.pop_front() {
             if seen_offsets.contains(&page_ref.offset.0) {
@@ -401,6 +406,9 @@ impl BbtIndex {
             };
 
             parsed_pages += 1;
+            if !parsed.status.starts_with("complete") || !layout.page_checksum_matches(&page) {
+                damaged_pages += 1;
+            }
             truncated_entry_count += parsed.truncated_entry_count as u64;
             page_diagnostics.push(parsed.diagnostic());
 
@@ -423,7 +431,8 @@ impl BbtIndex {
         }
 
         let duplicate_entry_count = duplicate_block_count(&entries);
-        let status = format!(
+        damaged_pages += traversal_error_count - u64::from(page_limit_reached);
+        let mut status = format!(
             "tree_traversed; parsed_pages={}; discovered_child_pages={}; entries={}; truncated_entries={}; duplicate_entries={}; traversal_errors={}; max_pages={}",
             parsed_pages,
             discovered_child_pages,
@@ -433,6 +442,9 @@ impl BbtIndex {
             traversal_error_count,
             limits.max_btree_pages
         );
+        if damaged_pages > 0 {
+            status.push_str(&format!("; damaged_pages={damaged_pages}"));
+        }
 
         Ok((
             Self {
@@ -446,6 +458,7 @@ impl BbtIndex {
                 status,
                 lookup_index: FirstKeyIndex::new(),
                 page_limit_reached,
+                damaged_pages,
             },
             page_diagnostics,
         ))
@@ -500,6 +513,7 @@ mod tests {
             status: "test".to_string(),
             lookup_index: FirstKeyIndex::new(),
             page_limit_reached: false,
+            damaged_pages: 0,
         }
     }
 

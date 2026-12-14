@@ -304,7 +304,6 @@ fn run_batch_item(config: &BatchConfig, pst_path: &Path, item_output: &Path) -> 
     let extract_config = ExtractConfig {
         input: pst_path.to_path_buf(),
         output: item_output.to_path_buf(),
-        continue_on_error: config.continue_on_error,
         overwrite: config.overwrite,
         manifest_only: config.manifest_only,
         archive_format: config.archive_format.clone(),
@@ -354,6 +353,8 @@ fn batch_item_from_extraction_summary(
     duration_seconds: f64,
 ) -> BatchItemSummary {
     let status = classify_extraction_summary(&summary).to_string();
+    let mut message = summary.warnings;
+    message.push(summary.status);
     BatchItemSummary {
         pst_path: pst_path.display().to_string(),
         pst_output: item_output.display().to_string(),
@@ -371,7 +372,7 @@ fn batch_item_from_extraction_summary(
         tar_shards_written: summary.tar_shards_written,
         bytes_written: summary.bytes_written,
         output_exists: item_output.exists(),
-        message: Some(summary.status),
+        message: Some(message.join("; ")),
     }
 }
 
@@ -442,7 +443,7 @@ fn read_existing_summary(item_output: &Path) -> Option<ExtractionSummary> {
 fn classify_extraction_summary(summary: &ExtractionSummary) -> &'static str {
     if summary.messages_not_extracted > 0
         || summary.attachments_not_extracted > 0
-        || summary.status.contains("metadata_unavailable")
+        || !summary.warnings.is_empty()
         || summary.status.contains("partial")
     {
         "partial_success"
@@ -778,6 +779,7 @@ mod tests {
             bytes_written: 0,
             tar_shards_written: 1,
             status: status.to_string(),
+            warnings: Vec::new(),
         }
     }
 }

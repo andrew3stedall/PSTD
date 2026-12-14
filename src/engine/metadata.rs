@@ -422,12 +422,26 @@ fn extract_metadata_with_limits(
         ("NBT", nbt.page_limit_reached),
     ] {
         if page_limit_reached {
-            issues.push(limit_warning(
+            issues.push(warning(
                 run_id,
                 "btree_page_limit_reached",
                 format!(
                     "{tree} traversal stopped at the {}-page limit; blocks or nodes beyond it are not indexed and extraction is incomplete.",
                     limits.max_btree_pages
+                ),
+            ));
+        }
+    }
+    for (tree, damaged_pages) in [
+        ("block (BBT)", bbt.damaged_pages),
+        ("node (NBT)", nbt.damaged_pages),
+    ] {
+        if damaged_pages > 0 {
+            issues.push(warning(
+                run_id,
+                INDEX_DAMAGED,
+                format!(
+                    "the {tree} index is partly damaged (pages damaged or not reachable: {damaged_pages}), so emails, folders or attachments may be missing"
                 ),
             ));
         }
@@ -461,7 +475,7 @@ fn extract_metadata_with_limits(
         max_candidate_items,
     );
     if folder_discovery.omitted_candidate_count > 0 {
-        issues.push(limit_warning(
+        issues.push(warning(
             run_id,
             "folder_candidate_limit_reached",
             format!(
@@ -548,7 +562,7 @@ fn extract_metadata_with_limits(
             // Inserted first so the diagnostic budget cannot drop it.
             issues.insert(
                 0,
-                limit_warning(
+                warning(
                 run_id,
                 "message_candidate_limit_reached",
                 format!(
@@ -1163,7 +1177,7 @@ fn extract_metadata_with_limits(
     if omitted_inventory_entries > 0 || omitted_inventory_candidates > 0 {
         issues.insert(
             0,
-            limit_warning(
+            warning(
                 run_id,
                 "item_inventory_limit_reached",
                 format!(
@@ -1598,11 +1612,23 @@ fn discover_folder_hierarchy(
 /// Item envelopes allowed per decodable candidate; bounds the undecoded inventory.
 const INVENTORY_ITEMS_PER_CANDIDATE: usize = 10;
 
+/// Issue code for an index that could only be read in part.
+const INDEX_DAMAGED: &str = "index_partly_damaged";
+
+/// What an operator must know about a run that otherwise succeeded.
+pub(super) fn warnings(issues: &[StatusRecord]) -> Vec<String> {
+    issues
+        .iter()
+        .filter(|issue| issue.code == INDEX_DAMAGED)
+        .map(|issue| issue.message.clone())
+        .collect()
+}
+
 fn unreadable_index(tree: &str, reason: impl std::fmt::Display) -> PstdError {
     PstdError::UnreadableIndex(format!("the {tree} index cannot be read: {reason}"))
 }
 
-fn limit_warning(run_id: &str, code: &str, message: String) -> StatusRecord {
+fn warning(run_id: &str, code: &str, message: String) -> StatusRecord {
     StatusRecord {
         severity: StatusSeverity::Warning,
         ..StatusRecord::info(run_id, code, message)
@@ -2043,87 +2069,6 @@ fn base_manifest(
             issue_count: 0,
         },
     ]
-}
-
-pub fn fallback_metadata(
-    run_id: &str,
-    pst_id: &str,
-    error: &PstdError,
-) -> MetadataExtractionOutput {
-    let folder_key = ids::folder_key(pst_id, "metadata-fallback-root");
-    let folder = FolderRecord {
-        pst_id: pst_id.to_string(),
-        folder_key: folder_key.clone(),
-        parent_folder_key: None,
-        folder_path: "/".to_string(),
-        folder_name: "root".to_string(),
-        folder_node_id: None,
-        item_count_total: None,
-        child_folder_count: None,
-        status: "metadata_unavailable".to_string(),
-    };
-    let inventory = FolderInventoryRecord {
-        pst_id: pst_id.to_string(),
-        folder_key: folder_key.clone(),
-        folder_path: "/".to_string(),
-        item_count_total: None,
-        item_count_email: None,
-        item_count_unknown: None,
-        child_folder_count: None,
-        inventory_status: "metadata_unavailable".to_string(),
-    };
-    MetadataExtractionOutput {
-        folders: vec![folder],
-        folder_inventory: vec![inventory],
-        items: Vec::new(),
-        item_routing_counts: vec![ItemRoutingCountRecord {
-            folder_key: Some(folder_key.clone()),
-            folder_path: "/".to_string(),
-            item_count: 0,
-            emitted_count: 0,
-            filtered_count: 0,
-            skipped_count: 0,
-            unavailable_count: 0,
-            failed_count: 0,
-        }],
-        evidence: Vec::new(),
-        headers: Vec::new(),
-        messages: vec![status_row(
-            run_id,
-            pst_id,
-            &folder_key,
-            "/",
-            "metadata_unavailable",
-        )],
-        recipients: Vec::new(),
-        message_references: Vec::new(),
-        bodies: Vec::new(),
-        body_payloads: Vec::new(),
-        embedded_graph: Vec::new(),
-        mime_parts: Vec::new(),
-        cid_references: Vec::new(),
-        special_items: Vec::new(),
-        contacts: Vec::new(),
-        calendars: Vec::new(),
-        non_mail: Vec::new(),
-        attachments: Vec::new(),
-        attachment_payloads: Vec::new(),
-        compatibility_triage: Vec::new(),
-        decoder_backlog: Vec::new(),
-        decoder_backlog_review: Vec::new(),
-        decoder_issue_candidates: Vec::new(),
-        decoder_candidate_selection: Vec::new(),
-        manifest: Vec::new(),
-        issues: vec![StatusRecord::info(
-            run_id,
-            "m3_metadata_unavailable",
-            format!("Metadata extraction unavailable: {error}"),
-        )],
-        folders_discovered: 0,
-        messages_discovered: 0,
-        messages_extracted: 0,
-        status: "metadata_unavailable".to_string(),
-    }
 }
 
 /// Recipients for one message: its recipient table read by column tag. A

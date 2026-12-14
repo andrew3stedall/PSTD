@@ -533,6 +533,7 @@ mod tests {
             status: "test".to_string(),
             lookup_index: Default::default(),
             page_limit_reached: false,
+            damaged_pages: 0,
         }
     }
 }

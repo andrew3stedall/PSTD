@@ -16,4 +16,7 @@ pub struct ExtractionSummary {
     pub bytes_written: u64,
     pub tar_shards_written: u64,
     pub status: String,
+    /// Reasons why a run that succeeded may be incomplete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
