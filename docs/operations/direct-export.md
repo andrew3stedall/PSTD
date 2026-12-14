@@ -21,7 +21,8 @@ The output must be a **new directory**. Each run reads one input. Work is
 staged in a sibling directory and published by rename after all writes succeed.
 A PST whose node or block index cannot be read fails with an error instead of
 producing an empty export. Failed runs clean up staging on normal error returns.
-A forced termination may leave a hidden `.pstd-*` directory. This command does not resume or overwrite
+If only some index pages are damaged, the command exports what it can read, exits
+with code 0 and prints a warning. A forced termination may leave a hidden `.pstd-*` directory. This command does not resume or overwrite
 an existing export. On Linux the final rename atomically refuses a destination
 created during the run. On other platforms ensure exclusive use of the destination.
 
@@ -35,7 +36,7 @@ created during the run. On other platforms ensure exclusive use of the destinati
 | `message_status.ndjson` | Per-message decision, source class and folder. Check for `emitted_message_file` before opening an EML. Metadata-only status rows are excluded. |
 | `attachments.jsonl` | NDJSON manifest in the existing attachment retrieval format. Join `attachment_ids` to `attachment_key` and verify `message_key`. Resolve non-null `materialized_path` relative to the export root. |
 | `attachments/` | Validated files, including zero-byte files and recovered embedded EML payloads. Absent when no file is written. With `--deduplicate-attachments`, shared files live at `attachments/sha256/<sha256>`. |
-| `run_summary.json` | Run and PST IDs, row and file totals, deduplication counters (`deduplicate_attachments`, `attachment_files_reused`, `attachment_bytes_saved`), skipped and unavailable message counts, and parser limit codes. Also printed on success. |
+| `run_summary.json` | Run and PST IDs, row and file totals, deduplication counters (`deduplicate_attachments`, `attachment_files_reused`, `attachment_bytes_saved`), skipped and unavailable message counts, and parser limit codes. `warnings` is present only when messages may be missing because an index is partly damaged. Also printed on success. |
 
 A missing or invalid payload retains its manifest record with a null path.
 An ambiguous attachment ID or path aborts publication. No inline attachment

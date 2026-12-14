@@ -156,6 +156,96 @@ fn damaged_sample(root: usize, len: usize) -> Vec<u8> {
     bytes
 }
 
+fn read_u64(bytes: &[u8], at: usize) -> usize {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize
+}
+
+/// A partly damaged index still yields what can be read, with a warning everywhere an
+/// operator may look.
+#[test]
+fn partly_damaged_indexes_are_reported() {
+    for (root, index) in [(0xe0, "node (NBT)"), (0xf0, "block (BBT)")] {
+        for cleared in [512, 1] {
+            let tmp = tempfile::tempdir().unwrap();
+            let input = tmp.path().join("in");
+            fs::create_dir(&input).unwrap();
+            let pst = input.join("damaged.pst");
+            let mut bytes = fs::read("tests/fixtures/pst/sample.pst").unwrap();
+            // The root page refers to other pages. Damage the last of those.
+            let page = read_u64(&bytes, root);
+            let (count, entry_size) = (bytes[page + 488] as usize, bytes[page + 490] as usize);
+            assert!(count > 1 && bytes[page + 491] > 0);
+            let child = read_u64(&bytes, page + (count - 1) * entry_size + 16);
+            if cleared == 1 {
+                // Only the checksum shows this.
+                bytes[child + 487] ^= 1;
+            } else {
+                bytes[child..child + cleared].fill(0);
+            }
+            fs::write(&pst, bytes).unwrap();
+
+            let expected = format!("the {index} index is partly damaged");
+            for (command, extra) in [
+                ("export-files", ["--jobs", "1"].as_slice()),
+                ("export-files", &["--jobs", "4"]),
+                ("extract", &[]),
+            ] {
+                let out = tmp.path().join(format!("{command}{}", extra.len()));
+                let _ = fs::remove_dir_all(&out);
+                let (success, stderr) = pstd(command, &pst, &out, extra);
+                assert!(success, "{command} {index} {cleared}: {stderr}");
+                assert!(stderr.contains(&format!("{command} warning: {expected}")));
+                let summary: Value =
+                    serde_json::from_slice(&fs::read(out.join("run_summary.json")).unwrap())
+                        .unwrap();
+                let warnings = summary["warnings"].as_array().unwrap();
+                assert_eq!(warnings.len(), 1);
+                assert!(warnings[0].as_str().unwrap().starts_with(&expected));
+            }
+            let out = tmp.path().join("batch");
+            assert!(pstd("batch", &input, &out, &[]).0);
+            let summary: Value =
+                serde_json::from_slice(&fs::read(out.join("batch_summary.json")).unwrap()).unwrap();
+            assert_eq!(summary["items"][0]["status"], "partial_success");
+            let message = summary["items"][0]["message"].as_str().unwrap();
+            assert!(message.starts_with(&expected));
+        }
+    }
+}
+
+#[test]
+fn undamaged_files_have_no_warnings() {
+    for input in [INPUT, "tests/fixtures/pst/sample.pst"] {
+        let tmp = tempfile::tempdir().unwrap();
+        for command in ["export-files", "extract"] {
+            let out = tmp.path().join(command);
+            assert_eq!(
+                pstd(command, Path::new(input), &out, &[]),
+                (true, String::new())
+            );
+            let summary: Value =
+                serde_json::from_slice(&fs::read(out.join("run_summary.json")).unwrap()).unwrap();
+            assert!(summary.get("warnings").is_none());
+        }
+    }
+}
+
+#[test]
+fn inputs_that_are_not_pst_files_fail() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (input, reason) in [
+        ("Cargo.toml", "not a PST file"),
+        ("missing.pst", "source could not be opened: missing.pst"),
+    ] {
+        for command in ["export-files", "extract"] {
+            let out = tmp.path().join(command);
+            let (success, stderr) = pstd(command, Path::new(input), &out, &[]);
+            assert!(!success);
+            assert!(stderr.contains(reason), "{command}: {stderr}");
+        }
+    }
+}
+
 /// Without an index nothing can be found in the file. That must not look like a
 /// finished run.
 #[test]

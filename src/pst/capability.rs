@@ -290,7 +290,7 @@ fn index_status_is_partial(status: &str) -> bool {
     if status.starts_with("unavailable") || status.starts_with("error") {
         return true;
     }
-    for field in ["traversal_errors=", "truncated_entries="] {
+    for field in ["traversal_errors=", "truncated_entries=", "damaged_pages="] {
         if let Some(value) = status
             .split(field)
             .nth(1)

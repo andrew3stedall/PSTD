@@ -7,7 +7,7 @@ use std::thread;
 
 use super::eml_archive::{EmlArchive, EmlBatch};
 use super::file_queue::{FileQueue, QueuedFile};
-use super::metadata::{stream_messages, DecodedMessages, MessageSink};
+use super::metadata::{stream_messages, warnings, DecodedMessages, MessageSink};
 use crate::error::{PstdError, PstdResult, StatusRecord};
 use crate::output::attachment_store::{write_attachment_file, AttachmentStore, StorageCounts};
 use crate::output::ids;
@@ -368,6 +368,10 @@ pub(crate) fn run(input: &Path, output: &Path, options: &Options) -> PstdResult<
         "attachment_records": attachments.records,
         "limits": limits,
     });
+    let warnings = warnings(&issues);
+    if !warnings.is_empty() {
+        summary["warnings"] = warnings.into();
+    }
     if options.pack_emails {
         summary["eml_archive"] = "eml.tar".into();
     }

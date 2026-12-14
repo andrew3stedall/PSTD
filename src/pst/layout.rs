@@ -1,6 +1,8 @@
 use crate::error::PstdResult;
 use crate::pst::binary::{u16_le_at, u8_at};
+use crate::pst::payload::pst_crc32;
 use crate::pst::primitives::PstVariant;
+use crate::pst::trailer::PageTrailer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PstLayout {
@@ -56,6 +58,19 @@ impl PstLayout {
 
     pub fn read_level(&self, page: &[u8], offset: usize, source_offset: u64) -> PstdResult<u8> {
         u8_at(page, offset, source_offset)
+    }
+
+    /// Whether a page matches the checksum in its trailer. Only the Unicode layout has
+    /// been confirmed with real files, so other pages are not checked.
+    pub fn page_checksum_matches(&self, page: &[u8]) -> bool {
+        if !self.has_unicode_page_trailer() {
+            return true;
+        }
+        let Some(data) = page.len().checked_sub(PageTrailer::LEN) else {
+            return false;
+        };
+        PageTrailer::parse(&page[data..], 0)
+            .is_ok_and(|trailer| trailer.crc == pst_crc32(&page[..data]))
     }
 
     pub fn has_unicode_page_trailer(&self) -> bool {

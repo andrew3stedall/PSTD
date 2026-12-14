@@ -5,7 +5,7 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 
 use crate::config::ExtractConfig;
-use crate::engine::metadata::{extract_metadata_with_fallback_charset, fallback_metadata};
+use crate::engine::metadata::{extract_metadata_with_fallback_charset, warnings};
 use crate::error::{PstdError, PstdResult, StatusRecord};
 use crate::output::attachment_store::write_disk_attachments;
 use crate::output::attachment_text::iter_attachment_text_records;
@@ -52,27 +52,17 @@ pub fn run_extract(config: ExtractConfig) -> PstdResult<ExtractionSummary> {
     )?;
 
     let capability = InputCapability::probe(&config.input, InputLimits::default());
-    let mut metadata = if capability.allows_extraction {
-        match extract_metadata_with_fallback_charset(
-            &input_display,
-            &run_id,
-            &pst_id,
-            config.readpst.fallback_charset.as_deref(),
-        ) {
-            Ok(value) => value,
-            // Nothing in the mailbox can be found, so there is nothing to continue with.
-            Err(reason @ PstdError::UnreadableIndex(_)) => return Err(reason),
-            Err(reason) if config.continue_on_error => fallback_metadata(&run_id, &pst_id, &reason),
-            Err(reason) => return Err(reason),
-        }
-    } else {
-        let reason = capability_error(&capability);
-        if config.continue_on_error && !matches!(reason, PstdError::UnreadableIndex(_)) {
-            fallback_metadata(&run_id, &pst_id, &reason)
-        } else {
-            return Err(reason);
-        }
-    };
+    // Without a readable file there is nothing to extract, so this is never a success.
+    if !capability.allows_extraction {
+        return Err(capability_error(&capability));
+    }
+    let mut metadata = extract_metadata_with_fallback_charset(
+        &input_display,
+        &run_id,
+        &pst_id,
+        config.readpst.fallback_charset.as_deref(),
+    )?;
+    let warnings = warnings(&metadata.issues);
     cap_diagnostics(
         &mut metadata.issues,
         InputLimits::default().max_diagnostics,
@@ -546,6 +536,7 @@ pub fn run_extract(config: ExtractConfig) -> PstdResult<ExtractionSummary> {
         bytes_written: 0,
         tar_shards_written: 0,
         status: metadata_status,
+        warnings,
     };
 
     tar.append_bytes(
@@ -622,11 +613,14 @@ pub(super) fn capability_error(capability: &InputCapability) -> PstdError {
             Some(0),
             "input capability budget exceeded before extraction",
         ),
-        InputCapabilityStatus::Malformed => {
-            PstdError::pst_parse(Some(0), "input capability header is malformed or truncated")
-        }
+        InputCapabilityStatus::Malformed => PstdError::pst_parse(
+            Some(0),
+            "the input is not a PST file, or its header is damaged",
+        ),
         InputCapabilityStatus::Unavailable => {
-            PstdError::SourceOpen("input capability could not be established".to_string())
+            let reason = capability.diagnostics.join("; ");
+            let prefix = "source could not be opened: ";
+            PstdError::SourceOpen(reason.strip_prefix(prefix).unwrap_or(&reason).to_string())
         }
         InputCapabilityStatus::Partial if capability.index_status.starts_with("not_ready:") => {
             PstdError::UnreadableIndex(format!(

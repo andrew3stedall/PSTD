@@ -123,7 +123,7 @@ fn load_and_verify_block(reader: &PstByteReader, block_ref: BlockRef) -> PstdRes
                     ));
                 }
                 let size = block_ref.size as usize;
-                if trailer.crc != block_crc32(&raw[..size]) {
+                if trailer.crc != pst_crc32(&raw[..size]) {
                     return Err(PstdError::pst_parse(
                         Some(block_ref.offset.0),
                         BLOCK_CHECKSUM_MISMATCH,
@@ -149,9 +149,9 @@ fn read_unicode_block_layout(reader: &PstByteReader) -> PstdResult<bool> {
     ))
 }
 
-/// MS-PST block CRC: reflected CRC-32 polynomial, initial value zero, no final
+/// MS-PST CRC of blocks and pages: reflected CRC-32 polynomial, initial value zero, no final
 /// complement.
-fn block_crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn pst_crc32(bytes: &[u8]) -> u32 {
     // crc32fast complements its state on entry and exit.
     let mut hasher = crc32fast::Hasher::new_with_initial(!0);
     hasher.update(bytes);
@@ -167,7 +167,7 @@ pub(crate) fn unicode_block_for_tests(data: &[u8]) -> Vec<u8> {
     block[..data.len()].copy_from_slice(data);
     let trailer = aligned - BlockTrailer::LEN;
     block[trailer..trailer + 2].copy_from_slice(&(data.len() as u16).to_le_bytes());
-    block[trailer + 4..trailer + 8].copy_from_slice(&block_crc32(data).to_le_bytes());
+    block[trailer + 4..trailer + 8].copy_from_slice(&pst_crc32(data).to_le_bytes());
     block
 }
 
@@ -304,6 +304,7 @@ mod tests {
             status: "test".to_string(),
             lookup_index: Default::default(),
             page_limit_reached: false,
+            damaged_pages: 0,
         }
     }
 
@@ -331,15 +332,15 @@ mod tests {
                     (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1))
                 })
             });
-            assert_eq!(super::block_crc32(&data[..len]), expected, "length {len}");
+            assert_eq!(super::pst_crc32(&data[..len]), expected, "length {len}");
         }
     }
 
     #[test]
     fn verifies_unicode_block_trailer_checksum_and_size() {
         let data = b"attachment bytes under a checksum";
-        let crc = super::block_crc32(data);
-        assert_eq!(super::block_crc32(b""), 0);
+        let crc = super::pst_crc32(data);
+        assert_eq!(super::pst_crc32(b""), 0);
         assert_ne!(crc, 0);
 
         // Internal BID (bit 1 set) so the bytes are not run through the cipher.
@@ -384,7 +385,7 @@ mod tests {
             .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xff) as u8)
             .collect();
         for len in (0..=64).chain([65, 127, 128, 513, 4096, 8176]) {
-            assert_eq!(super::block_crc32(&buf[..len]), ref_crc32(&buf[..len]));
+            assert_eq!(super::pst_crc32(&buf[..len]), ref_crc32(&buf[..len]));
         }
     }
 }

@@ -155,7 +155,7 @@ Review these files first:
 | Status | Meaning |
 |---|---|
 | `completed` | The run completed without recorded partial or failed PST items. |
-| `completed_with_partial_success` | One or more PSTs completed with recoverable extraction gaps. |
+| `completed_with_partial_success` | One or more PSTs completed with recoverable extraction gaps, such as a partly damaged index. The item message says why. |
 | `completed_with_failures` | Batch continued after one or more PST-level failures. |
 | `failed_stopped_early` | Batch stopped after a failure because continue-on-error was disabled. |
 | `skipped_completed` | Existing per-PST output was reused because `--overwrite` was not set. |

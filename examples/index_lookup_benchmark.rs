@@ -29,6 +29,7 @@ fn main() {
             status: "benchmark".to_string(),
             lookup_index: Default::default(),
             page_limit_reached: false,
+            damaged_pages: 0,
         };
 
         // Resolve every block once, as a whole-file extraction does.
