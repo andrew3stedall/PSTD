@@ -162,18 +162,15 @@ pub fn heap_candidate_offsets(buf: &[u8]) -> Vec<usize> {
 }
 
 pub fn heap_candidate_offsets_with_limit(buf: &[u8], max_scan_offset: usize) -> Vec<usize> {
-    if buf.len() < 8 {
-        return Vec::new();
-    }
+    heap_candidates(buf, max_scan_offset).collect()
+}
 
-    let max_start = buf.len().saturating_sub(8).min(max_scan_offset);
-    let mut offsets = Vec::new();
-    for start in 0..=max_start {
-        if has_heap_signature_at(buf, start) && has_valid_page_map_at(buf, start) {
-            offsets.push(start);
-        }
-    }
-    offsets
+pub(crate) fn heap_candidates(
+    buf: &[u8],
+    max_scan_offset: usize,
+) -> impl Iterator<Item = usize> + '_ {
+    (0..=buf.len().saturating_sub(8).min(max_scan_offset))
+        .filter(|&start| has_heap_signature_at(buf, start) && has_valid_page_map_at(buf, start))
 }
 
 pub fn heap_signature_offsets_with_limit(buf: &[u8], max_scan_offset: usize) -> Vec<usize> {

@@ -1,8 +1,8 @@
 use crate::output::{ids, metadata::AttachmentRecord};
 use crate::pst::attachments::{
-    attachment_metadata_from_properties, attachment_payload,
-    unavailable_attachment_record_from_properties, AttachmentMetadata, AttachmentPayload,
-    ATTACH_METHOD_EMBEDDED_MESSAGE,
+    attachment_metadata_from_properties, attachment_payload_without_digest,
+    unavailable_attachment_record_from_metadata, unavailable_attachment_record_from_properties,
+    AttachmentMetadata, AttachmentPayload, ATTACH_METHOD_EMBEDDED_MESSAGE,
 };
 use crate::pst::bbt::BbtIndex;
 use crate::pst::bth::BthMap;
@@ -85,6 +85,9 @@ pub fn attachment_records_from_property_context_subnodes_with_fallback_charset(
     let mut embedded_contexts = Vec::new();
 
     for block in blocks {
+        if block.bytes.get(3) != Some(&HEAP_CLIENT_PROPERTY_CONTEXT) {
+            continue;
+        }
         let Ok(heap) = HeapOnNode::parse(&block.bytes, block.block_ref.offset.0) else {
             continue;
         };
@@ -99,8 +102,7 @@ pub fn attachment_records_from_property_context_subnodes_with_fallback_charset(
             rejected_context_count += 1;
             continue;
         };
-        let Ok(report) = PropertyContext::from_bth_with_fallback_charset(&bth, fallback_charset)
-        else {
+        let Ok(report) = PropertyContext::from_owned_bth(bth, fallback_charset) else {
             rejected_context_count += 1;
             continue;
         };
@@ -200,7 +202,7 @@ pub fn attachment_payloads_from_property_context_subnodes_with_fallback_charset(
     Vec<EmbeddedMessageCandidate>,
     AttachmentPropertyContextReport,
 ) {
-    attachment_payloads_from_property_context_subnodes_with_pool(
+    let mut result = attachment_payloads_from_property_context_subnodes_with_pool(
         message_key,
         blocks,
         reader,
@@ -208,10 +210,15 @@ pub fn attachment_payloads_from_property_context_subnodes_with_fallback_charset(
         limits,
         fallback_charset,
         &PayloadPool::default(),
-    )
+    );
+    for payload in &mut result.0 {
+        payload.record.sha256 = payload.bytes.sha256().to_string();
+    }
+    result
 }
 
-/// Share byte-identical payloads with others already decoded into `pool`.
+/// Share byte-identical payloads with others already decoded into `pool`. Their
+/// records' `sha256` stays empty so that many payloads can be hashed together.
 pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
     message_key: &str,
     blocks: &[PayloadBlock],
@@ -220,6 +227,34 @@ pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
     limits: ParserLimits,
     fallback_charset: Option<&str>,
     pool: &PayloadPool,
+) -> (
+    Vec<AttachmentPayload>,
+    Vec<AttachmentRecord>,
+    Vec<EmbeddedMessageCandidate>,
+    AttachmentPropertyContextReport,
+) {
+    message_attachment_properties(
+        message_key,
+        blocks,
+        reader,
+        bbt,
+        limits,
+        fallback_charset,
+        pool,
+        true,
+    )
+}
+
+/// As above, keeping full property evidence only for an archive.
+pub(crate) fn message_attachment_properties(
+    message_key: &str,
+    blocks: &[PayloadBlock],
+    reader: &PstByteReader,
+    bbt: &BbtIndex,
+    limits: ParserLimits,
+    fallback_charset: Option<&str>,
+    pool: &PayloadPool,
+    archive: bool,
 ) -> (
     Vec<AttachmentPayload>,
     Vec<AttachmentRecord>,
@@ -236,6 +271,9 @@ pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
     let mut embedded_contexts: Vec<(&PayloadBlock, PropertyContext)> = Vec::new();
 
     for block in blocks {
+        if block.bytes.get(3) != Some(&HEAP_CLIENT_PROPERTY_CONTEXT) {
+            continue;
+        }
         let Ok(heap) = HeapOnNode::parse(&block.bytes, block.block_ref.offset.0) else {
             continue;
         };
@@ -244,47 +282,54 @@ pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
         }
         property_context_count += 1;
 
-        let Ok(mut bth) =
-            BthMap::parse_property_context_from_heap(&heap, &block.bytes, block.block_ref.offset.0)
+        let Ok(mut heap_properties) =
+            crate::pst::bth::HeapProperties::parse(&heap, &block.bytes, block.block_ref.offset.0)
         else {
             rejected_context_count += 1;
             continue;
         };
-        crate::pst::property_source::resolve_values(
-            &mut bth,
-            crate::pst::property_source::owning_subnode_root(block, blocks),
-            reader,
-            bbt,
-            limits,
-        );
-        let Ok(report) = PropertyContext::from_bth_with_fallback_charset(&bth, fallback_charset)
-        else {
+        if heap_properties
+            .entries
+            .iter()
+            .any(|entry| entry.unresolved_hnid.is_some())
+        {
+            crate::pst::property_source::resolve_heap_values(
+                &mut heap_properties,
+                crate::pst::property_source::owning_subnode_root(block, blocks),
+                reader,
+                bbt,
+                limits,
+            );
+        }
+        let Ok(mut properties) = crate::pst::property_context::attachment_properties(
+            heap_properties,
+            fallback_charset,
+            archive,
+        ) else {
             rejected_context_count += 1;
             continue;
         };
-        if positive_integer32_property(&report.context, PR_ATTACH_METHOD)
+        if positive_integer32_property(&properties, PR_ATTACH_METHOD)
             == Some(ATTACH_METHOD_EMBEDDED_MESSAGE)
         {
-            embedded_contexts.push((block, report.context));
+            embedded_contexts.push((block, properties));
             continue;
         }
 
         let ordinal = payloads.len() + records.len();
-        let Some(mut record) =
-            filename_attachment_record(message_key, ordinal, &report.context, blocks)
-        else {
+        let Some(metadata) = validated_attachment_metadata(&properties) else {
             rejected_context_count += 1;
             continue;
         };
 
         // BIN values decoded from a PC are already resolved. Do not reinterpret
         // a genuine four-byte payload as another HNID (table rows use a separate path).
-        let resolved_binary =
-            report.context.value(PR_ATTACH_DATA_BIN).and_then(|value| {
-                match value.decoded.as_ref() {
-                    Some(MapiValue::Binary(bytes)) => Some(bytes.clone()),
-                    _ => None,
-                }
+        let resolved_binary = properties
+            .values
+            .get_mut(&PR_ATTACH_DATA_BIN)
+            .and_then(|value| match value.decoded.as_mut() {
+                Some(MapiValue::Binary(bytes)) => Some(std::mem::take(bytes)),
+                _ => None,
             });
         let resolved = if let Some(bytes) = resolved_binary {
             Ok((
@@ -292,28 +337,27 @@ pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
                 "attachment_payload_extracted_property_context".to_string(),
             ))
         } else {
-            resolve_attachment_payload(&report.context, blocks, reader, bbt, limits)
+            resolve_attachment_payload(&properties, blocks, reader, bbt, limits)
         };
         match resolved {
             Ok((bytes, source_status)) => {
-                let metadata = AttachmentMetadata {
-                    filename_original: record.filename_original.clone(),
-                    content_type: record.content_type.clone(),
-                    is_inline: record.is_inline,
-                    is_hidden: record.is_hidden,
-                    content_id: record.content_id.clone(),
-                    attachment_method: record.attachment_method,
-                    declared_size_bytes: record.declared_size_bytes,
-                    rendering_position: record.rendering_position,
-                    mime_sequence: record.mime_sequence,
-                };
-                let mut payload =
-                    attachment_payload(message_key, ordinal, metadata, pool.share(bytes));
+                let mut payload = attachment_payload_without_digest(
+                    message_key,
+                    ordinal,
+                    metadata,
+                    pool.share(bytes),
+                );
                 payload.record.extraction_status = source_status;
                 payloads.push(payload);
             }
             Err(reason) => {
                 payload_failure_count += 1;
+                let mut record = unavailable_attachment_record_from_metadata(
+                    message_key,
+                    ordinal,
+                    metadata,
+                    &reference_status(&properties, blocks),
+                );
                 record.extraction_status = format!(
                     "{}; data_tree_error={}",
                     record.extraction_status,
@@ -492,8 +536,7 @@ fn embedded_message_candidate(
             object.data_nid, object.data_bid
         )
     })?;
-    let property_report = PropertyContext::from_bth_with_fallback_charset(&bth, fallback_charset)
-        .map_err(|_| {
+    let property_report = PropertyContext::from_owned_bth(bth, fallback_charset).map_err(|_| {
         format!(
             "stage=property_context; data_nid=0x{:08x}; data_bid=0x{:x}",
             object.data_nid, object.data_bid
@@ -710,6 +753,18 @@ fn filename_attachment_record(
     properties: &PropertyContext,
     blocks: &[PayloadBlock],
 ) -> Option<AttachmentRecord> {
+    let metadata = validated_attachment_metadata(properties)?;
+    Some(unavailable_attachment_record_from_metadata(
+        message_key,
+        ordinal,
+        metadata,
+        &reference_status(properties, blocks),
+    ))
+}
+
+// The same typed method, size and filename checks apply whether or not the
+// data resolves. Build the final record only after that decision.
+fn validated_attachment_metadata(properties: &PropertyContext) -> Option<AttachmentMetadata> {
     let filename = first_non_empty_string(
         properties,
         &[
@@ -722,31 +777,23 @@ fn filename_attachment_record(
     let method = positive_integer32_property(properties, PR_ATTACH_METHOD)?;
     let declared_size = non_negative_integer32_property(properties, PR_ATTACH_SIZE)?;
 
-    let extraction_status = match resolved_subnode_data_reference(properties, blocks) {
+    let mut metadata = attachment_metadata_from_properties(properties);
+    if metadata.attachment_method != Some(method)
+        || metadata.declared_size_bytes != Some(declared_size as u64)
+    {
+        return None;
+    }
+    metadata.filename_original = filename;
+    Some(metadata)
+}
+
+fn reference_status(properties: &PropertyContext, blocks: &[PayloadBlock]) -> String {
+    match resolved_subnode_data_reference(properties, blocks) {
         Some((data_nid, data_bid)) => format!(
             "attachment_metadata_extracted_payload_subnode_reference_resolved; data_nid=0x{data_nid:08x}; data_bid=0x{data_bid:x}"
         ),
         None => "attachment_metadata_extracted_payload_reference_unresolved".to_string(),
-    };
-    let mut record = unavailable_attachment_record_from_properties(
-        message_key,
-        ordinal,
-        properties,
-        &extraction_status,
-    );
-    if record.attachment_method != Some(method)
-        || record.declared_size_bytes != Some(declared_size as u64)
-    {
-        return None;
     }
-    record.filename_original = filename.clone();
-    record.filename_safe = crate::pst::attachments::safe_filename(filename.as_deref(), ordinal);
-    record.extension = crate::pst::attachments::file_extension(&record.filename_safe);
-    record.archive_path = format!(
-        "attachments/{message_key}/{}_{}",
-        record.attachment_key, record.filename_safe
-    );
-    Some(record)
 }
 
 fn first_non_empty_string(properties: &PropertyContext, tags: &[u32]) -> Option<String> {

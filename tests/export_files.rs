@@ -133,3 +133,28 @@ fn duplicate_attachment_ids_discard_staged_output() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("duplicate attachment ID"));
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
 }
+
+/// A mailbox whose node index is empty still exports one placeholder content row.
+#[test]
+fn empty_node_index_exports_a_status_row_without_messages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("empty.pst");
+    let mut bytes = fs::read("tests/fixtures/pst/sample.pst").unwrap();
+    // The Unicode header stores the NBT root's file offset here. Clear that page's entries.
+    let page = u64::from_le_bytes(bytes[0xe0..0xe8].try_into().unwrap()) as usize;
+    bytes[page..page + 488].fill(0);
+    fs::write(&input, bytes).unwrap();
+    for jobs in ["1", "4"] {
+        let out = tmp.path().join(jobs);
+        assert!(export(input.to_str().unwrap(), &out, jobs));
+        let content = rows(&fs::read(out.join("email_content.ndjson")).unwrap());
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["item_type"], "metadata_status");
+        assert_eq!(fs::read(out.join("message_status.ndjson")).unwrap(), b"");
+        assert_eq!(fs::read_dir(out.join("eml")).unwrap().count(), 0);
+        let summary: Value =
+            serde_json::from_slice(&fs::read(out.join("run_summary.json")).unwrap()).unwrap();
+        assert_eq!(summary["messages"], 1);
+        assert_eq!(summary["unavailable_messages"], 0);
+    }
+}

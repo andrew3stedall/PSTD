@@ -2,6 +2,18 @@
 
 _Last reviewed: 14 December 2026._
 
+## Less CPU work in extraction (#654)
+
+`pstd export-files` uses 54–56% fewer instructions and 22–43% less memory. The
+16,000-message benchmark mailboxes export in about 0.5 s instead of 0.9 s on
+tmpfs, and in 0.9–1.1 s instead of 1.1–1.3 s on Btrfs, where creating the files
+is now the limit. Output bytes, paths and order are unchanged. See
+[the export guide](../operations/direct-export.md).
+
+Fixed an error introduced by the change to write EML files while decoding: a PST
+without any indexed nodes failed with `message was not rendered` instead of
+exporting its status row.
+
 ## EML files written while decoding (#652)
 
 `pstd export-files` writes EML files while later messages are still being

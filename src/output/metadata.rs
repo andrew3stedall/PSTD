@@ -1,3 +1,36 @@
+// These flat records are also written inside email-content NDJSON. Generate
+// that writer from the same ordered fields as the canonical Serde record.
+// Only unconditional fields with their original names are supported here.
+macro_rules! content_record {
+    (
+        #[derive($($derive:path),*)]
+        pub struct $name:ident {
+            pub $first:ident: $first_ty:ty,
+            $(pub $field:ident: $ty:ty,)*
+        }
+    ) => {
+        #[derive($($derive),*)]
+        pub struct $name {
+            pub $first: $first_ty,
+            $(pub $field: $ty,)*
+        }
+
+        impl $name {
+            pub(super) fn append_fields(&self, out: &mut Vec<u8>) -> crate::error::PstdResult<()> {
+                use super::content_json::Field;
+                out.extend_from_slice(concat!("\"", stringify!($first), "\":").as_bytes());
+                self.$first.append(out)?;
+                $(
+                    out.extend_from_slice(concat!(",\"", stringify!($field), "\":").as_bytes());
+                    self.$field.append(out)?;
+                )*
+                Ok(())
+            }
+        }
+    };
+}
+
+content_record! {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MessageRecord {
     pub run_id: String,
@@ -47,7 +80,9 @@ pub struct MessageRecord {
     pub attachment_status: String,
     pub extraction_status: String,
 }
+}
 
+content_record! {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HeaderProjectionRecord {
     pub message_key: String,
@@ -64,7 +99,9 @@ pub struct HeaderProjectionRecord {
     pub authoritative: bool,
     pub status: String,
 }
+}
 
+content_record! {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RecipientRecord {
     pub message_key: String,
@@ -77,6 +114,7 @@ pub struct RecipientRecord {
     pub resolution_status: String,
     pub ordinal: u64,
 }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MessageReferenceRecord {
@@ -88,6 +126,7 @@ pub struct MessageReferenceRecord {
     pub source: String,
 }
 
+content_record! {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BodyRecord {
     pub message_key: String,
@@ -98,6 +137,7 @@ pub struct BodyRecord {
     pub size_bytes: u64,
     pub sha256: String,
     pub status: String,
+}
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

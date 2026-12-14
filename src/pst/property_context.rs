@@ -50,6 +50,218 @@ struct InterpretedTag {
     was_byte_swapped: bool,
 }
 
+/// Only the archive needs per-property evidence. Direct messages retain
+/// selected values, counts and the last definition of each tag for PQ9.
+pub(crate) struct MessageProperties {
+    pub context: PropertyContext,
+    pub charset_resolution: crate::pst::mapi::CharsetResolution,
+    pub parsed_property_count: usize,
+    pub selected_property_count: usize,
+    pub unknown_property_count: usize,
+    pub decode_error_count: usize,
+    shape: Option<TagShape>,
+    traversal: String,
+}
+
+#[derive(Clone, Copy)]
+enum TagKind {
+    Uncounted,
+    Plausible,
+    Swapped,
+    Suspicious,
+}
+
+#[derive(Default)]
+struct TagShape {
+    plausible: usize,
+    suspicious: usize,
+    swapped: usize,
+}
+
+impl MessageProperties {
+    pub(super) fn full(report: PropertyContextParseReport, traversal: String) -> Self {
+        Self {
+            context: report.context.with_pq10_traversal_status(&traversal),
+            charset_resolution: report.charset_resolution,
+            parsed_property_count: report.parsed_property_count,
+            selected_property_count: report.selected_property_count,
+            unknown_property_count: report.unknown_property_count,
+            decode_error_count: report.decode_error_count,
+            shape: None,
+            traversal,
+        }
+    }
+
+    pub(crate) fn metadata_only_status(&self) -> String {
+        let shape = match &self.shape {
+            Some(shape) => shape_status(shape.plausible, shape.suspicious, shape.swapped),
+            None => self.context.pq9_status(),
+        };
+        format!("metadata_only; {shape}; pq10_traversal={}", self.traversal)
+    }
+
+    pub(super) fn project(
+        heap: crate::pst::bth::HeapProperties<'_>,
+        fallback_charset: Option<&str>,
+        traversal: String,
+    ) -> Self {
+        let charset_resolution = heap_charset(&heap, fallback_charset);
+        let mut values = HashMap::with_capacity(heap.entries.len());
+        let mut selected = 0;
+        let mut unknown = 0;
+        let mut errors = 0;
+        let mut tags = Vec::with_capacity(heap.entries.len());
+        for entry in heap.entries {
+            let Some(raw_tag) = entry.tag() else { continue };
+            let interpreted = interpret_property_tag(raw_tag);
+            let tag = interpreted.tag;
+            let unresolved = entry.unresolved_hnid.is_some();
+            errors += usize::from(unresolved);
+            let def = property_def(tag);
+            // Status counters describe the last value per interpreted tag.
+            // The synthetic traversal marker overwrites any source value at
+            // that tag after the distinct property count has been taken.
+            tags.push((
+                tag,
+                if unresolved || tag == PQ10_TRAVERSAL_STATUS_TAG {
+                    TagKind::Uncounted
+                } else if interpreted.was_byte_swapped {
+                    TagKind::Swapped
+                } else if interpreted.is_plausible || def.is_some() {
+                    TagKind::Plausible
+                } else {
+                    TagKind::Suspicious
+                },
+            ));
+            let Some(def) = def else {
+                unknown += 1;
+                continue;
+            };
+            selected += 1;
+            let value = project_value(entry, def, &charset_resolution.charset);
+            errors += usize::from(!unresolved && value.decoded.is_none());
+            values.insert(tag, value);
+        }
+        // Stable ordering keeps the source's last definition for duplicate
+        // tags. Typical heap BTH leaves are already in ascending tag order.
+        tags.sort_by_key(|entry| entry.0);
+        let mut shape = TagShape::default();
+        let mut parsed = 0;
+        for group in tags.chunk_by(|a, b| a.0 == b.0) {
+            parsed += 1;
+            match group[group.len() - 1].1 {
+                TagKind::Plausible => shape.plausible += 1,
+                TagKind::Swapped => {
+                    shape.plausible += 1;
+                    shape.swapped += 1;
+                }
+                TagKind::Suspicious => shape.suspicious += 1,
+                TagKind::Uncounted => {}
+            }
+        }
+        Self {
+            context: PropertyContext { values },
+            charset_resolution,
+            parsed_property_count: parsed,
+            selected_property_count: selected,
+            unknown_property_count: unknown,
+            decode_error_count: errors,
+            shape: Some(shape),
+            traversal,
+        }
+    }
+}
+
+fn heap_charset(
+    heap: &crate::pst::bth::HeapProperties<'_>,
+    fallback: Option<&str>,
+) -> crate::pst::mapi::CharsetResolution {
+    let mut message = None;
+    let mut internet = None;
+    for entry in &heap.entries {
+        let Some(raw) = entry.tag() else { continue };
+        // No other interpreted tag can supply either code page.
+        if raw == PR_MESSAGE_CODEPAGE
+            || raw == PR_INTERNET_CPID
+            || raw.swap_bytes() == PR_MESSAGE_CODEPAGE
+            || raw.swap_bytes() == PR_INTERNET_CPID
+        {
+            match interpret_property_tag(raw).tag {
+                PR_MESSAGE_CODEPAGE => message = Some(entry.value.as_ref()),
+                PR_INTERNET_CPID => internet = Some(entry.value.as_ref()),
+                _ => {}
+            }
+        }
+    }
+    resolve_string8_charset(message, internet, fallback)
+}
+
+fn project_value(
+    entry: crate::pst::bth::HeapProperty<'_>,
+    def: crate::pst::mapi::MapiPropertyDef,
+    charset: &str,
+) -> PropertyValue {
+    use crate::pst::mapi::{
+        PR_ATTACH_DATA_OBJ, PR_TRANSPORT_MESSAGE_HEADERS, PR_TRANSPORT_MESSAGE_HEADERS_A,
+    };
+    let tag = def.tag;
+    let mut value = PropertyValue {
+        tag,
+        name: String::new(),
+        raw: Vec::new(),
+        decoded: None,
+        status: String::new(),
+    };
+    if entry.unresolved_hnid.is_some() {
+        value.status = "property_value_reference_unresolved".into();
+        value.raw = entry.value.into_owned();
+    } else if def.value_type == MapiValueType::Binary && tag != PR_ATTACH_DATA_OBJ {
+        value.decoded = Some(MapiValue::Binary(entry.value.into_owned()));
+    } else {
+        value.decoded =
+            decode_value_with_fallback(def.value_type, &entry.value, Some(charset)).ok();
+        if matches!(
+            tag,
+            PR_TRANSPORT_MESSAGE_HEADERS | PR_TRANSPORT_MESSAGE_HEADERS_A | PR_ATTACH_DATA_OBJ
+        ) {
+            value.raw = entry.value.into_owned();
+        }
+    }
+    value
+}
+
+/// Embedded object diagnostics inspect raw members of the entire 0x3701
+/// family. Keep full evidence whenever the method can select that path.
+pub(super) fn attachment_properties(
+    heap: crate::pst::bth::HeapProperties<'_>,
+    fallback: Option<&str>,
+    archive: bool,
+) -> PstdResult<PropertyContext> {
+    use crate::pst::mapi::PR_ATTACH_METHOD;
+    if archive
+        || heap.entries.iter().any(|entry| {
+            entry
+                .tag()
+                .is_some_and(|tag| interpret_property_tag(tag).tag == PR_ATTACH_METHOD)
+                && entry.value.starts_with(
+                    &crate::pst::attachments::ATTACH_METHOD_EMBEDDED_MESSAGE.to_le_bytes(),
+                )
+        })
+    {
+        return Ok(PropertyContext::from_owned_bth(heap.into_owned(), fallback)?.context);
+    }
+    let charset = heap_charset(&heap, fallback);
+    let mut values = HashMap::with_capacity(heap.entries.len());
+    for entry in heap.entries {
+        let Some(tag) = entry.tag() else { continue };
+        let Some(def) = property_def(interpret_property_tag(tag).tag) else {
+            continue;
+        };
+        values.insert(def.tag, project_value(entry, def, &charset.charset));
+    }
+    Ok(PropertyContext { values })
+}
+
 impl PropertyContext {
     pub fn from_values(values: HashMap<u32, PropertyValue>) -> Self {
         Self { values }
@@ -67,24 +279,40 @@ impl PropertyContext {
         bth: &BthMap,
         fallback_charset: Option<&str>,
     ) -> PstdResult<PropertyContextParseReport> {
-        let mut message_codepage = None;
-        let mut internet_cpid = None;
-        for entry in &bth.entries {
-            if entry.key.len() < 4 {
-                continue;
-            }
-            let raw_tag =
-                u32::from_le_bytes([entry.key[0], entry.key[1], entry.key[2], entry.key[3]]);
-            let interpreted = interpret_property_tag(raw_tag);
-            match interpreted.tag {
-                PR_MESSAGE_CODEPAGE => message_codepage = Some(entry.value.as_slice()),
-                PR_INTERNET_CPID => internet_cpid = Some(entry.value.as_slice()),
-                _ => {}
-            }
-        }
-        let charset_resolution =
-            resolve_string8_charset(message_codepage, internet_cpid, fallback_charset);
-        let mut values = HashMap::new();
+        let charset = bth_charset(bth, fallback_charset);
+        Self::decode_entries(
+            bth.entries.iter().map(|entry| {
+                (
+                    raw_tag(&entry.key),
+                    entry.unresolved_hnid,
+                    entry.value.clone(),
+                )
+            }),
+            charset,
+        )
+    }
+
+    /// The decoder owns the BTH. Transfer each resolved allocation straight
+    /// into the evidence record, including unresolved references and unknown tags.
+    pub(crate) fn from_owned_bth(
+        bth: BthMap,
+        fallback_charset: Option<&str>,
+    ) -> PstdResult<PropertyContextParseReport> {
+        let charset = bth_charset(&bth, fallback_charset);
+        Self::decode_entries(
+            bth.entries
+                .into_iter()
+                .map(|entry| (raw_tag(&entry.key), entry.unresolved_hnid, entry.value)),
+            charset,
+        )
+    }
+
+    fn decode_entries(
+        entries: impl ExactSizeIterator<Item = (Option<u32>, Option<u32>, Vec<u8>)>,
+        charset_resolution: crate::pst::mapi::CharsetResolution,
+    ) -> PstdResult<PropertyContextParseReport> {
+        let bth_entry_count = entries.len();
+        let mut values = HashMap::with_capacity(bth_entry_count);
         let mut selected_property_count = 0usize;
         let mut unknown_property_count = 0usize;
         let mut unknown_property_tags = Vec::new();
@@ -95,13 +323,11 @@ impl PropertyContext {
         let mut decode_error_count = 0usize;
         let mut charset_conversion_error_count = 0usize;
 
-        for entry in &bth.entries {
-            if entry.key.len() < 4 {
+        for (tag, unresolved_hnid, raw) in entries {
+            let Some(raw_tag) = tag else {
                 skipped_key_count += 1;
                 continue;
-            }
-            let raw_tag =
-                u32::from_le_bytes([entry.key[0], entry.key[1], entry.key[2], entry.key[3]]);
+            };
             let interpreted = interpret_property_tag(raw_tag);
             if interpreted.is_plausible {
                 plausible_property_tag_count += 1;
@@ -109,7 +335,7 @@ impl PropertyContext {
                 suspicious_property_tag_count += 1;
             }
 
-            if entry.unresolved_hnid.is_some() {
+            if unresolved_hnid.is_some() {
                 decode_error_count += 1;
                 if property_def(interpreted.tag).is_some() {
                     selected_property_count += 1;
@@ -124,7 +350,7 @@ impl PropertyContext {
                         name: property_def(interpreted.tag)
                             .map(|def| def.name.to_string())
                             .unwrap_or_else(|| format!("unknown_0x{:08x}", interpreted.tag)),
-                        raw: entry.value.clone(),
+                        raw,
                         decoded: None,
                         status: "property_value_reference_unresolved".to_string(),
                     },
@@ -139,7 +365,7 @@ impl PropertyContext {
                     PropertyValue {
                         tag: interpreted.tag,
                         name: format!("unknown_0x{:08x}", interpreted.tag),
-                        raw: entry.value.clone(),
+                        raw,
                         decoded: None,
                         status: unknown_property_status(raw_tag, interpreted),
                     },
@@ -149,26 +375,18 @@ impl PropertyContext {
             if interpreted.was_byte_swapped {
                 byte_swapped_selected_property_count += 1;
             }
-            let decoded = match decode_value_with_fallback(
-                def.value_type,
-                &entry.value,
-                Some(charset_resolution.charset.as_str()),
-            ) {
-                Ok(value) => {
-                    if def.value_type == MapiValueType::String8
-                        && decode_string8_with_status(
-                            &entry.value,
-                            Some(charset_resolution.charset.as_str()),
-                        )
-                        .1
-                    {
-                        charset_conversion_error_count += 1;
+            let charset = Some(charset_resolution.charset.as_str());
+            let decoded = if def.value_type == MapiValueType::String8 {
+                let (text, conversion_error) = decode_string8_with_status(&raw, charset);
+                charset_conversion_error_count += usize::from(conversion_error);
+                Some(MapiValue::String(text))
+            } else {
+                match decode_value_with_fallback(def.value_type, &raw, charset) {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        decode_error_count += 1;
+                        None
                     }
-                    Some(value)
-                }
-                Err(_) => {
-                    decode_error_count += 1;
-                    None
                 }
             };
             selected_property_count += 1;
@@ -177,7 +395,7 @@ impl PropertyContext {
                 PropertyValue {
                     tag: interpreted.tag,
                     name: def.name.to_string(),
-                    raw: entry.value.clone(),
+                    raw,
                     decoded,
                     status: selected_property_status(raw_tag, interpreted),
                 },
@@ -212,7 +430,7 @@ impl PropertyContext {
 
         Ok(PropertyContextParseReport {
             context: Self { values },
-            bth_entry_count: bth.entries.len(),
+            bth_entry_count,
             parsed_property_count,
             selected_property_count,
             unknown_property_count,
@@ -260,10 +478,7 @@ impl PropertyContext {
         let plausible = self.plausible_property_tag_count();
         let suspicious = self.suspicious_property_tag_count();
         let byte_swapped_selected = self.byte_swapped_selected_property_count();
-        format!(
-            "pq9_tag_shape=plausible:{plausible},suspicious:{suspicious},byte_swapped_selected:{byte_swapped_selected}; pq9_next_blocker={}",
-            pq9_next_blocker(plausible, suspicious)
-        )
+        shape_status(plausible, suspicious, byte_swapped_selected)
     }
 
     pub fn pq10_status(&self) -> String {
@@ -299,6 +514,36 @@ impl PropertyContext {
             .filter(|value| value.status.starts_with("selected_byte_swapped_tag"))
             .count()
     }
+}
+
+fn raw_tag(key: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(key.get(..4)?.try_into().ok()?))
+}
+
+fn bth_charset(
+    bth: &BthMap,
+    fallback_charset: Option<&str>,
+) -> crate::pst::mapi::CharsetResolution {
+    let mut message_codepage = None;
+    let mut internet_cpid = None;
+    for entry in &bth.entries {
+        let Some(tag) = raw_tag(&entry.key) else {
+            continue;
+        };
+        match interpret_property_tag(tag).tag {
+            PR_MESSAGE_CODEPAGE => message_codepage = Some(entry.value.as_slice()),
+            PR_INTERNET_CPID => internet_cpid = Some(entry.value.as_slice()),
+            _ => {}
+        }
+    }
+    resolve_string8_charset(message_codepage, internet_cpid, fallback_charset)
+}
+
+fn shape_status(plausible: usize, suspicious: usize, byte_swapped_selected: usize) -> String {
+    format!(
+            "pq9_tag_shape=plausible:{plausible},suspicious:{suspicious},byte_swapped_selected:{byte_swapped_selected}; pq9_next_blocker={}",
+            pq9_next_blocker(plausible, suspicious)
+        )
 }
 
 fn pq9_next_blocker(plausible: usize, suspicious: usize) -> &'static str {
@@ -408,6 +653,16 @@ mod tests {
         };
 
         let report = PropertyContext::from_bth_with_report(&bth).unwrap();
+        let value_address = bth.entries[0].value.as_ptr();
+        let owned = PropertyContext::from_owned_bth(bth, None).unwrap();
+        assert_eq!(
+            owned.context.value(PR_SUBJECT).unwrap().raw.as_ptr(),
+            value_address
+        );
+        assert_eq!(
+            serde_json::to_value(owned).unwrap(),
+            serde_json::to_value(&report).unwrap()
+        );
         assert_eq!(report.bth_entry_count, 3);
         assert_eq!(report.parsed_property_count, 2);
         assert_eq!(report.selected_property_count, 1);

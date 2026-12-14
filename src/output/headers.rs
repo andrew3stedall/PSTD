@@ -9,6 +9,11 @@ pub fn clean_header_value(value: &str) -> Option<String> {
     if value.contains('\r') || value.contains('\n') {
         return None;
     }
+    // Printable ASCII already satisfies the control filter.
+    if value.as_bytes().iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+        let cleaned = value.trim();
+        return (!cleaned.is_empty()).then(|| cleaned.to_string());
+    }
     let cleaned = value
         .chars()
         .filter(|character| !character.is_control() || *character == '\t')

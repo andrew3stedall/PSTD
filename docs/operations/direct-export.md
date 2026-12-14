@@ -63,12 +63,22 @@ The default worker limit is the available CPU count capped at eight. The
 accepted range is 1–64. Small inputs use fewer workers. Workers share the
 file reader and immutable indexes, take messages in batches of 32, and join in
 source order before resolving embedded children. Platforms without positional
-reads decode serially. With more than one worker, each batch's EML files are
-rendered as soon as it is decoded and passed through a queue of at most 256
-messages to two writer threads, which mostly wait on the filesystem and are in
-addition to the worker limit. NDJSON and external attachments are written
-concurrently after decoding. Decoded records and payloads are still held in memory. Worker
-limits do not impose a fixed memory ceiling.
+reads decode serially. Each worker finishes its batch: it renders the EML files,
+formats the NDJSON rows, hands attachments over for writing and frees the decoded
+records. The formatted rows stay in memory until every message has been decoded,
+because they are written in message order. One copy of each distinct attachment
+also stays in memory, so that later duplicates can be recognised. Peak memory
+therefore grows with the size of the unique attachments.
+
+With more than one worker, files pass through a queue of at most 64 MiB (or one
+larger file) to separate writer threads, in addition to the worker limit. EML
+files waiting in the queue are created before attachment files. Btrfs gets one
+writer thread, because threads creating files there wait for the same index
+locks. Other filesystems get two. NDJSON is written while the last files are
+created. Worker limits do not impose a fixed memory ceiling.
+
+On x86-64 processors with AVX2 but no SHA instructions, body and attachment
+digests are computed eight at a time. Other processors hash one at a time.
 
 ### Measured results
 
@@ -167,6 +177,41 @@ performed alike within that variation.
 
 Exports matched 7977827 byte for byte, after normalizing run IDs, for these
 mailboxes and the public fixtures in both modes with 1, 2, 3, 8 and 16 workers.
+
+### Less CPU work per message (#654)
+
+Decoding reuses verified blocks and parsed indexes within a message instead of
+reading them again, batches are finished inside their worker, digests are
+computed in groups, and NDJSON and EML text is written straight into its buffer.
+Same machine, worker count and mailboxes as above, with medians of 11 interleaved
+runs against 838658d:
+
+| Mailbox | Mode | tmpfs before | After | Btrfs before | After | Peak memory before | After |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 16k messages, ordinary mix | Default | 0.86 s | 0.50 s | 1.20 s | 1.04 s | 290 MB | 221 MB |
+| 16k messages, ordinary mix | `--deduplicate-attachments` | 0.87 s | 0.51 s | 1.06 s | 0.98 s | 287 MB | 224 MB |
+| 16k messages, 39% duplicate | Default | 0.85 s | 0.48 s | 1.29 s | 1.13 s | 270 MB | 206 MB |
+| 16k messages, 39% duplicate | `--deduplicate-attachments` | 0.84 s | 0.48 s | 1.08 s | 0.88 s | 273 MB | 208 MB |
+| 2k messages, 99% duplicate | Default | 0.39 s | 0.26 s | 0.41 s | 0.48 s | 60 MB | 34 MB |
+| 2k messages, 99% duplicate | `--deduplicate-attachments` | 0.32 s | 0.19 s | 0.33 s | 0.24 s | 62 MB | 37 MB |
+
+Peak memory is the Btrfs figure. Other work on the machine moves Btrfs medians
+by 0.1–0.3 s between sessions. The 99% duplicate mailbox in default mode was
+0.03–0.08 s slower on Btrfs in four sessions, while its fastest runs were about
+equal.
+
+With one worker on tmpfs, medians of three runs fell from 2.45 s to 1.30 s
+(ordinary mix), 2.48 s to 1.24 s (39% duplicate) and 0.67 s to 0.45 s (99%
+duplicate). User-space instructions fell by 54–56%.
+
+Decoding the 16,000-message mailboxes takes about 0.4–0.5 s. On this Btrfs disk
+one thread needs 0.6–0.9 s merely to create their 20,600 files with the contents
+already in memory, so less decoding work has little further effect there.
+
+Exports matched 7977827 byte for byte, after normalizing run IDs, for these
+mailboxes, the public fixtures and a PST without messages, in both modes with 1,
+2, 3, 8 and 16 workers. Canonical `extract` archives matched 838658d apart from
+run IDs and timing.
 
 ### Repeat the measurement
 

@@ -22,14 +22,14 @@ use crate::pst::attachment_property_context::{
     attachment_records_from_property_context_subnodes_with_fallback_charset,
     EmbeddedMessageCandidate,
 };
-use crate::pst::attachment_table::attachment_payloads_from_subnode_blocks_with_reader;
+use crate::pst::attachment_table::message_attachment_tables;
 use crate::pst::attachments::{
     attachment_table_rows, records_for_uncovered_table_rows, unavailable_attachment_record,
     AttachmentPayload,
 };
 use crate::pst::bbt::BbtIndex;
 use crate::pst::compatibility::{
-    decoder_backlog_from_triage_records, decoder_backlog_review_summary,
+    attachment_triage_status, decoder_backlog_from_triage_records, decoder_backlog_review_summary,
     decoder_issue_candidates_from_backlog, select_decoder_candidates_for_implementation,
     triage_observed_attachment_layouts, CompatibilityTriageRecord, DecoderBacklogItem,
     DecoderBacklogReviewSummary, DecoderCandidateSelection, DecoderIssueCandidate,
@@ -47,18 +47,15 @@ use crate::pst::message_metadata::{message_from_properties, status_row};
 use crate::pst::message_ownership::MessageOwnershipResolution;
 use crate::pst::message_table::{classify_message_candidate, discover_message_tables};
 use crate::pst::messages::{
-    body_coverage_report, body_payloads_from_properties, unavailable_body_record,
+    body_coverage_report, body_payloads_without_digests, unavailable_body_record,
     unresolved_body_records, BodyPayload,
 };
 use crate::pst::nbt::{NbtEntry, NbtIndex};
 use crate::pst::node_payload::load_node_property_context_with_fallback_charset;
-use crate::pst::payload_bytes::PayloadPool;
+use crate::pst::payload_bytes::{PayloadBytes, PayloadPool};
 use crate::pst::reader::PstByteReader;
 use crate::pst::recipients::message_recipients;
-use crate::pst::subnodes::{
-    load_recursive_subnode_blocks, subnode_decode_plans, subnode_references_from_index,
-    SubnodeReference,
-};
+use crate::pst::subnodes::{subnode_decode_plans, subnode_references_from_index, SubnodeReference};
 use crate::pst::tc_extraction_reporting::finalize_table_probe_collection;
 use crate::pst::tc_probe_collection::record_subnode_payload_probe;
 use crate::pst::tc_reader::TcSource;
@@ -99,15 +96,16 @@ pub struct MetadataExtractionOutput {
     pub status: String,
 }
 
-#[derive(Debug, Clone)]
-struct EmbeddedMessageExtractionOutput {
-    messages: Vec<MessageRecord>,
-    headers: Vec<HeaderProjectionRecord>,
-    recipients: Vec<RecipientRecord>,
-    bodies: Vec<BodyRecord>,
-    body_payloads: Vec<BodyPayload>,
-    attachments: Vec<AttachmentRecord>,
-    attachment_payloads: Vec<AttachmentPayload>,
+/// Messages and everything that belongs to them.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DecodedMessages {
+    pub messages: Vec<MessageRecord>,
+    pub headers: Vec<HeaderProjectionRecord>,
+    pub recipients: Vec<RecipientRecord>,
+    pub bodies: Vec<BodyRecord>,
+    pub body_payloads: Vec<BodyPayload>,
+    pub attachments: Vec<AttachmentRecord>,
+    pub attachment_payloads: Vec<AttachmentPayload>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,97 +121,151 @@ struct FolderDiscoveryOutput {
     status: String,
 }
 
+impl DecodedMessages {
+    /// Hash all payloads decoded without a digest together, then copy each digest to
+    /// the payload's own record and to the message's list of records.
+    fn fill_digests(&mut self) {
+        let mut unhashed: Vec<&PayloadBytes> = self
+            .attachment_payloads
+            .iter()
+            .filter(|payload| payload.record.sha256.is_empty() && !payload.bytes.is_hashed())
+            .map(|payload| &payload.bytes)
+            .collect();
+        unhashed.sort_by_key(|bytes| bytes.allocation());
+        unhashed.dedup_by_key(|bytes| bytes.allocation());
+        let bodies = || {
+            self.body_payloads
+                .iter()
+                .filter(|body| body.record.sha256.is_empty())
+        };
+        let inputs: Vec<&[u8]> = unhashed
+            .iter()
+            .map(|bytes| bytes.as_slice())
+            .chain(bodies().map(|body| body.bytes.as_slice()))
+            .collect();
+        let mut digests = crate::sha256::hex_all(&inputs).into_iter();
+        for (bytes, digest) in unhashed.iter().zip(digests.by_ref()) {
+            bytes.remember_sha256(digest);
+        }
+
+        // Lists hold copies of the payload records in payload order, between records
+        // that already have a digest. A list may have dropped some copies.
+        let mut copies = self
+            .attachments
+            .iter_mut()
+            .filter(|record| record.sha256.is_empty())
+            .peekable();
+        for payload in &mut self.attachment_payloads {
+            if payload.record.sha256.is_empty() {
+                payload.record.sha256 = payload.bytes.sha256().to_string();
+                let key = &payload.record.attachment_key;
+                if let Some(copy) = copies.next_if(|copy| copy.attachment_key == *key) {
+                    copy.sha256.clone_from(&payload.record.sha256);
+                }
+            }
+        }
+        assert!(copies.next().is_none(), "attachment record without payload");
+        let mut copies = self
+            .bodies
+            .iter_mut()
+            .filter(|record| record.sha256.is_empty())
+            .peekable();
+        for body in &mut self.body_payloads {
+            if body.record.sha256.is_empty() {
+                body.record.sha256 = digests.next().expect("one digest per body");
+                let key = &body.record.body_key;
+                if let Some(copy) = copies.next_if(|copy| copy.body_key == *key) {
+                    copy.sha256.clone_from(&body.record.sha256);
+                }
+            }
+        }
+        assert!(copies.next().is_none(), "body record without payload");
+    }
+}
+
+/// Directly decoded messages, with the children embedded in them kept apart.
 #[derive(Default)]
 struct MessageChunk {
-    headers: Vec<HeaderProjectionRecord>,
-    messages: Vec<MessageRecord>,
-    recipients: Vec<RecipientRecord>,
-    bodies: Vec<BodyRecord>,
-    body_payloads: Vec<BodyPayload>,
-    attachments: Vec<AttachmentRecord>,
-    attachment_payloads: Vec<AttachmentPayload>,
-    embedded_message_outputs: Vec<EmbeddedMessageExtractionOutput>,
+    parents: DecodedMessages,
+    children: Vec<DecodedMessages>,
+}
+
+struct CompleteMessages {
+    rows: DecodedMessages,
+    child_count: usize,
+    child_payload_count: usize,
 }
 
 impl MessageChunk {
-    fn append(&mut self, mut other: Self) {
-        self.headers.append(&mut other.headers);
-        self.messages.append(&mut other.messages);
-        self.recipients.append(&mut other.recipients);
-        self.bodies.append(&mut other.bodies);
-        self.body_payloads.append(&mut other.body_payloads);
-        self.attachments.append(&mut other.attachments);
-        self.attachment_payloads
-            .append(&mut other.attachment_payloads);
-        self.embedded_message_outputs
-            .append(&mut other.embedded_message_outputs);
-    }
-
-    fn send_mail(&self, sink: &MailSink) -> PstdResult<()> {
-        sink(DecodedMail {
-            messages: &self.messages,
-            headers: &self.headers,
-            recipients: &self.recipients,
-            bodies: &self.bodies,
-            body_payloads: &self.body_payloads,
-        })?;
-        for child in &self.embedded_message_outputs {
-            sink(DecodedMail {
-                messages: &child.messages,
-                headers: &child.headers,
-                recipients: &child.recipients,
-                bodies: &child.bodies,
-                body_payloads: &child.body_payloads,
-            })?;
+    /// Append children after all parents and render the children that parents hold
+    /// as attachments. A parent and its children are always in the same chunk.
+    fn complete(self) -> CompleteMessages {
+        let Self {
+            parents: mut rows,
+            children,
+        } = self;
+        let child_count = children.iter().map(|child| child.messages.len()).sum();
+        for mut child in children {
+            rows.headers.append(&mut child.headers);
+            rows.messages.append(&mut child.messages);
+            rows.recipients.append(&mut child.recipients);
+            rows.bodies.append(&mut child.bodies);
+            rows.body_payloads.append(&mut child.body_payloads);
+            rows.attachments.append(&mut child.attachments);
+            rows.attachment_payloads
+                .append(&mut child.attachment_payloads);
         }
-        Ok(())
+        rows.fill_digests();
+        let child_payload_count = materialize_embedded_message_payloads(
+            &mut rows.attachments,
+            &mut rows.attachment_payloads,
+            &rows.messages,
+            &rows.recipients,
+            &rows.body_payloads,
+        );
+        CompleteMessages {
+            rows,
+            child_count,
+            child_payload_count,
+        }
     }
 }
 
-/// Messages decoded before their mail is handed on. Small batches also balance
-/// workers when message sizes differ.
+/// Messages decoded before they are handed on. Small batches also balance workers
+/// when message sizes differ.
 const DECODE_BATCH: usize = 32;
 
-/// Decode batches on up to `jobs` threads and pass each one to `sink` as soon as it
-/// is ready. Rows are joined in NBT order, regardless of completion order.
+/// Decode batches on up to `jobs` threads. Each worker passes its batch to `sink`
+/// before taking another, so only unfinished batches are held in memory.
 fn decode_batches(
     entries: &[NbtEntry],
     jobs: usize,
-    sink: &MailSink,
+    sink: &MessageSink,
     decode: impl Fn(&[NbtEntry]) -> MessageChunk + Sync,
-) -> PstdResult<MessageChunk> {
+) -> PstdResult<()> {
     let next = AtomicUsize::new(0);
-    let run = || -> PstdResult<Vec<(usize, MessageChunk)>> {
-        let mut done = Vec::new();
+    let run = || -> PstdResult<()> {
         loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
             let Some(batch) = entries.chunks(DECODE_BATCH).nth(index) else {
-                return Ok(done);
+                return Ok(());
             };
-            let chunk = decode(batch);
-            if let Err(error) = chunk.send_mail(sink) {
+            if let Err(error) = sink(decode(batch).complete().rows) {
                 // Nothing will be published, so stop the other workers early.
                 next.store(entries.len(), Ordering::Relaxed);
                 return Err(error);
             }
-            done.push((index, chunk));
         }
     };
     let workers = jobs.min(entries.len().div_ceil(DECODE_BATCH));
-    let mut chunks = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let others = (1..workers).map(|_| scope.spawn(run)).collect::<Vec<_>>();
-        let mut chunks = run()?;
+        run()?;
         for other in others {
-            chunks.append(&mut other.join().expect("message decoder panicked")?);
+            other.join().expect("message decoder panicked")?;
         }
-        Ok::<_, PstdError>(chunks)
-    })?;
-    chunks.sort_unstable_by_key(|(index, _)| *index);
-    let mut joined = MessageChunk::default();
-    for (_, chunk) in chunks {
-        joined.append(chunk);
-    }
-    Ok(joined)
+        Ok(())
+    })
 }
 
 #[derive(Default)]
@@ -273,27 +325,19 @@ pub fn extract_metadata_with_fallback_charset(
     )
 }
 
-/// Rows of messages that are fully decoded. Nothing later in extraction changes them.
-pub(super) struct DecodedMail<'a> {
-    pub messages: &'a [MessageRecord],
-    pub headers: &'a [HeaderProjectionRecord],
-    pub recipients: &'a [RecipientRecord],
-    pub bodies: &'a [BodyRecord],
-    pub body_payloads: &'a [BodyPayload],
-}
+/// Receives complete messages from any worker, in no particular order.
+pub(super) type MessageSink<'a> = dyn Fn(DecodedMessages) -> PstdResult<()> + Sync + 'a;
 
-/// Receives decoded mail from any worker, in no particular order.
-pub(super) type MailSink<'a> = dyn Fn(DecodedMail) -> PstdResult<()> + Sync + 'a;
-
-/// Direct output consumes only the canonical message and payload collections.
-pub(super) fn extract_file_records(
+/// Decode a mailbox for direct output. Every message goes to `sink` exactly once and
+/// is not kept. Returns the issues found.
+pub(super) fn stream_messages(
     input_path: &str,
     run_id: &str,
     pst_id: &str,
     jobs: usize,
-    sink: &MailSink,
-) -> PstdResult<MetadataExtractionOutput> {
-    extract_metadata_with_limits(
+    sink: &MessageSink,
+) -> PstdResult<Vec<StatusRecord>> {
+    let output = extract_metadata_with_limits(
         input_path,
         run_id,
         pst_id,
@@ -301,7 +345,8 @@ pub(super) fn extract_file_records(
         ParserLimits::default(),
         InputLimits::default().max_candidate_items,
         Some((jobs, sink)),
-    )
+    )?;
+    Ok(output.issues)
 }
 
 fn extract_metadata_with_limits(
@@ -311,7 +356,7 @@ fn extract_metadata_with_limits(
     fallback_charset: Option<&str>,
     limits: ParserLimits,
     max_candidate_items: usize,
-    files: Option<(usize, &MailSink)>,
+    files: Option<(usize, &MessageSink)>,
 ) -> PstdResult<MetadataExtractionOutput> {
     let reader = PstByteReader::open(input_path)?;
     let header = PstHeader::parse(&reader)?;
@@ -477,7 +522,7 @@ fn extract_metadata_with_limits(
     // Each worker owns its rows. Only the canonical path collects archive diagnostics.
     let decode = |entries: &[NbtEntry], stats: &mut DecodeStats| {
         let mut messages = Vec::with_capacity(entries.len());
-        let mut headers = Vec::with_capacity(entries.len());
+        let mut headers = header_projection::HeaderBatch::new(entries.len());
         let mut bodies = Vec::new();
         let mut recipients = Vec::new();
         let mut body_payloads = Vec::new();
@@ -487,7 +532,6 @@ fn extract_metadata_with_limits(
         let evidence = &mut stats.evidence;
         let issues = &mut stats.issues;
         for entry in entries {
-            let message_key = ids::message_key(pst_id, &node_identity(entry));
             let (owner_folder_key, owner_folder_path, ownership_status) =
                 match ownership_report.resolutions.get(&entry.node_id) {
                     Some(MessageOwnershipResolution::Resolved(owner)) => (
@@ -509,47 +553,46 @@ fn extract_metadata_with_limits(
                     )
                 })
                 .unwrap_or_else(|| format!("{}; {}", message_membership_status, ownership_status));
-            match load_node_property_context_with_fallback_charset(
+            let reference = subnode_reference_by_node.get(&entry.node_id).copied();
+            match crate::pst::node_payload::load_message_properties(
                 &reader,
                 &bbt,
                 entry,
                 limits,
                 fallback_charset,
+                reference,
+                archive,
             ) {
-                Ok(loaded) => {
+                Ok((properties, is_heap, reader)) => {
+                    let subnodes =
+                        reference.zip(reader.message_blocks().map(|blocks| blocks.loaded()));
                     stats.pq6_property_loaded_messages += 1;
-                    stats.pq6_selected_property_count +=
-                        loaded.property_report.selected_property_count;
-                    stats.pq6_unknown_property_count +=
-                        loaded.property_report.unknown_property_count;
-                    stats.pq6_decode_error_count += loaded.property_report.decode_error_count;
-                    let selected_charset =
-                        Some(loaded.property_report.charset_resolution.charset.as_str());
+                    stats.pq6_selected_property_count += properties.selected_property_count;
+                    stats.pq6_unknown_property_count += properties.unknown_property_count;
+                    stats.pq6_decode_error_count += properties.decode_error_count;
+                    let selected_charset = Some(properties.charset_resolution.charset.as_str());
 
-                    let mut message = message_from_properties(
+                    let mut message = crate::pst::message_metadata::message_fields(
                         run_id,
                         pst_id,
                         owner_folder_key,
                         owner_folder_path,
                         entry.node_id,
-                        &loaded.properties,
+                        &properties.context,
                     );
-                    headers.push(header_projection::project(
-                        &message.message_key,
-                        &loaded.properties,
-                    ));
+                    headers.project(&message.message_key, &properties.context);
                     if archive {
                         evidence.extend(crate::pst::evidence::property_records(
                             &message.message_key,
                             entry.node_id,
                             entry.data_block_id,
-                            &loaded.properties,
+                            &properties.context,
                         ));
                     }
                     let loaded_body_payloads =
-                        body_payloads_from_properties(&message.message_key, &loaded.properties);
+                        body_payloads_without_digests(&message.message_key, &properties.context);
                     let body_report =
-                        body_coverage_report(&loaded.properties, &loaded_body_payloads);
+                        body_coverage_report(&properties.context, &loaded_body_payloads);
                     let unresolved_body_records =
                         unresolved_body_records(&message.message_key, &body_report);
                     if body_report.supported_body_property_count > 0 {
@@ -568,6 +611,7 @@ fn extract_metadata_with_limits(
                     stats.pq6_body_fallback_records += body_report.fallback_record_count;
 
                     if loaded_body_payloads.is_empty() {
+                        message.extraction_status = properties.metadata_only_status();
                         message.body_status = body_report.status.clone();
                         if unresolved_body_records.is_empty() {
                             bodies.push(unavailable_body_record(
@@ -597,26 +641,17 @@ fn extract_metadata_with_limits(
 
                     // A message whose own property context is not a real heap is
                     // unreadable; its subnodes must not be presented as its content.
-                    let tc_source = loaded
-                        .report
-                        .status
-                        .contains("traversal=heap_bth")
-                        .then_some(TcSource {
-                            reader: &reader,
-                            bbt: &bbt,
-                            limits,
-                        });
-                    let mut message_subnode_probe_status = None;
-                    let mut recipient_probe_completed = false;
+                    let tc_source = is_heap.then_some(TcSource {
+                        reader: &reader,
+                        bbt: &bbt,
+                        limits,
+                    });
+                    let mut already_probed = false;
                     let mut message_property_has_attachments = message.has_attachments;
                     if !message_property_has_attachments {
-                        if let Some(reference) =
-                            subnode_reference_by_node.get(&entry.node_id).copied()
-                        {
+                        if let Some((reference, loaded_subnodes)) = subnodes {
                             stats.subnode_decode_attempts += 1;
                             stats.pq14_message_subnode_probe_attempts += 1;
-                            let loaded_subnodes =
-                                load_recursive_subnode_blocks(&reader, &bbt, reference, 1, limits);
                             if archive {
                                 record_subnode_payload_probe(
                                     &mut stats.table_probe_collector,
@@ -630,29 +665,15 @@ fn extract_metadata_with_limits(
                                 reference.subnode_block_id,
                                 selected_charset,
                             ));
-                            recipient_probe_completed = true;
-                            let (property_context_attachments, attachment_property_report) =
+                            let (property_context_attachments, _) =
                                 attachment_records_from_property_context_subnodes_with_fallback_charset(
                                     &message.message_key,
                                     &loaded_subnodes.payloads,
                                     selected_charset,
                                 );
-                            if !property_context_attachments.is_empty() {
-                                message.has_attachments = true;
-                                message.attachment_count =
-                                    property_context_attachments.len() as u64;
-                                message.attachment_status = format!(
-                                    "{}; property_contexts={}; attachment_records={}; filename_records={}; embedded_messages={}; embedded_message_failures={}; rejected_contexts={}",
-                                    attachment_property_report.status,
-                                    attachment_property_report.property_context_count,
-                                    attachment_property_report.attachment_record_count,
-                                    attachment_property_report.filename_record_count,
-                                    attachment_property_report.embedded_message_count,
-                                    attachment_property_report.embedded_message_failure_count,
-                                    attachment_property_report.rejected_context_count,
-                                );
-                                message_property_has_attachments = true;
-                            }
+                            message_property_has_attachments =
+                                !property_context_attachments.is_empty();
+                            message.has_attachments = message_property_has_attachments;
                             stats.subnode_decoded_blocks +=
                                 loaded_subnodes.report.decoded_block_count;
                             stats.subnode_child_references +=
@@ -667,33 +688,28 @@ fn extract_metadata_with_limits(
                                 loaded_subnodes.report.failed_block_count;
                             stats.pq14_message_subnode_unsupported_layouts +=
                                 loaded_subnodes.layout_report.unsupported_layout_count;
-                            let status = format!(
-                                "pq14_message_subnode_probe; {}; {}",
-                                loaded_subnodes.report.status, loaded_subnodes.layout_report.status
-                            );
                             if archive {
                                 issues.push(StatusRecord::info(
                                     run_id,
                                     "pq14_message_subnode_probe",
                                     format!(
-                                        "Message-level subnode probe for node_{:x}: {status}",
-                                        entry.node_id.0
+                                        "Message-level subnode probe for node_{:x}: pq14_message_subnode_probe; {}; {}",
+                                        entry.node_id.0, loaded_subnodes.report.status, loaded_subnodes.layout_report.status
                                     ),
                                 ));
                             }
-                            message_subnode_probe_status = Some(status);
+                            already_probed = true;
                         }
                     }
 
                     if message_property_has_attachments {
-                        if let Some(reference) =
-                            subnode_reference_by_node.get(&entry.node_id).copied()
-                        {
+                        if let Some((reference, loaded_subnodes)) = subnodes {
                             stats.subnode_decode_attempts += 1;
                             let message_attachment_start = attachments.len();
-                            let loaded_subnodes =
-                                load_recursive_subnode_blocks(&reader, &bbt, reference, 1, limits);
-                            if !recipient_probe_completed {
+                            // A filename probe can discover attachments even when
+                            // PR_HASATTACH is absent. Reuse its verified tree while
+                            // retaining both logical probes in the archive counts.
+                            if !already_probed {
                                 if archive {
                                     record_subnode_payload_probe(
                                         &mut stats.table_probe_collector,
@@ -713,7 +729,7 @@ fn extract_metadata_with_limits(
                                 mut property_context_attachments,
                                 mut embedded_message_candidates,
                                 attachment_property_report,
-                            ) = attachment_payloads_from_property_context_subnodes_with_pool(
+                            ) = crate::pst::attachment_property_context::message_attachment_properties(
                                 &message.message_key,
                                 &loaded_subnodes.payloads,
                                 &reader,
@@ -721,6 +737,7 @@ fn extract_metadata_with_limits(
                                 limits,
                                 selected_charset,
                                 &pool,
+                                archive,
                             );
                             for candidate in embedded_message_candidates.drain(..) {
                                 embedded_message_outputs.push(recover_embedded_message(
@@ -749,31 +766,30 @@ fn extract_metadata_with_limits(
                                 mut loaded_attachments,
                                 mut unavailable_attachment_records,
                                 attachment_report,
-                            ) = attachment_payloads_from_subnode_blocks_with_reader(
+                            ) = message_attachment_tables(
                                 &message.message_key,
                                 &loaded_subnodes.payloads,
                                 &reader,
                                 &bbt,
                                 limits,
                                 selected_charset,
+                                attachment_property_report.filename_record_count > 0,
                             );
                             stats.attachment_table_parse_errors +=
                                 attachment_report.parse_error_count;
-                            if attachment_property_report.filename_record_count > 0
-                                && loaded_attachments.is_empty()
-                            {
-                                unavailable_attachment_records.clear();
-                            }
-                            let triage_report = triage_observed_attachment_layouts(
+                            let triage_status = attachment_triage_status(
                                 &loaded_subnodes.layout_report,
                                 &attachment_report,
                             );
-                            stats.fixture_backed_decoder_hits +=
-                                triage_report.fixture_backed_decoder_count;
-                            stats.compatibility_follow_up_count +=
-                                triage_report.follow_up_issue_count;
-                            let triage_status = triage_report.status.clone();
                             if archive {
+                                let triage_report = triage_observed_attachment_layouts(
+                                    &loaded_subnodes.layout_report,
+                                    &attachment_report,
+                                );
+                                stats.fixture_backed_decoder_hits +=
+                                    triage_report.fixture_backed_decoder_count;
+                                stats.compatibility_follow_up_count +=
+                                    triage_report.follow_up_issue_count;
                                 stats.compatibility_triage.push(
                                     CompatibilityTriageRecord::from_report(
                                         run_id,
@@ -907,9 +923,11 @@ fn extract_metadata_with_limits(
                     } else if message.has_attachments {
                         message.extraction_status =
                             "metadata_body_and_attachment_metadata".to_string();
-                    } else if let Some(status) = message_subnode_probe_status {
-                        message.attachment_status =
-                            format!("attachment_payload_property_absent; {status}");
+                    } else if let Some((_, loaded)) = subnodes {
+                        message.attachment_status = format!(
+                            "attachment_payload_property_absent; pq14_message_subnode_probe; {}; {}",
+                            loaded.report.status, loaded.layout_report.status
+                        );
                     } else {
                         message.attachment_status =
                             "attachment_payload_property_absent".to_string();
@@ -917,10 +935,10 @@ fn extract_metadata_with_limits(
 
                     message.metadata_status = format!(
                         "property_context_loaded; property_count={}; selected_properties={}; unknown_properties={}; decode_errors={}; pq5_status={}",
-                        loaded.property_report.parsed_property_count,
-                        loaded.property_report.selected_property_count,
-                        loaded.property_report.unknown_property_count,
-                        loaded.property_report.decode_error_count,
+                        properties.parsed_property_count,
+                        properties.selected_property_count,
+                        properties.unknown_property_count,
+                        properties.decode_error_count,
                         candidate_status
                     );
                     messages.push(message);
@@ -928,31 +946,30 @@ fn extract_metadata_with_limits(
                 Err(reason) => {
                     stats.pq6_property_unavailable_messages += 1;
                     stats.pq6_body_fallback_records += 1;
-                    messages.push(candidate_message(
+                    let candidate = candidate_message(
                         run_id,
                         pst_id,
                         owner_folder_key,
                         owner_folder_path,
                         entry,
                         &candidate_status,
-                    ));
+                    );
                     if archive {
                         evidence.push(crate::pst::evidence::property_failure_record(
-                            &message_key,
+                            &candidate.message_key,
                             entry.node_id,
                             entry.data_block_id,
                             &format!("property_context_unavailable; {reason}"),
                         ));
                     }
-                    headers.push(header_projection::unavailable(
-                        &message_key,
-                        "node_property_context_unavailable",
-                    ));
+                    headers
+                        .unavailable(&candidate.message_key, "node_property_context_unavailable");
                     bodies.push(unavailable_body_record(
-                        &message_key,
+                        &candidate.message_key,
                         "text",
                         "node_property_context_unavailable",
                     ));
+                    messages.push(candidate);
                     if archive {
                         issues.push(StatusRecord::info(
                             run_id,
@@ -967,46 +984,63 @@ fn extract_metadata_with_limits(
             }
         }
         MessageChunk {
-            headers,
-            messages,
-            recipients,
-            bodies,
-            body_payloads,
-            attachments,
-            attachment_payloads,
-            embedded_message_outputs,
+            parents: DecodedMessages {
+                messages,
+                headers: headers.finish(),
+                recipients,
+                bodies,
+                body_payloads,
+                attachments,
+                attachment_payloads,
+            },
+            children: embedded_message_outputs,
         }
     };
     let entries = &message_table_discovery.message_candidates;
     let entries = &entries[..entries.len().min(max_candidate_items)];
-    // The portable seek-based reader shares a cursor across clones.
-    let chunk = if let Some((jobs, sink)) = files {
-        let jobs = if cfg!(any(unix, windows)) { jobs } else { 1 };
-        decode_batches(entries, jobs, sink, |batch| {
-            decode(batch, &mut DecodeStats::default())
-        })?
-    } else {
-        decode(entries, &mut stats)
-    };
-    let MessageChunk {
-        mut headers,
-        mut messages,
-        mut recipients,
-        mut bodies,
-        mut body_payloads,
-        mut attachments,
-        mut attachment_payloads,
-        embedded_message_outputs,
-    } = chunk;
-    if nbt.entries.is_empty() {
-        messages.push(status_row(
+    // A PST without any node entries still reports why it has no messages.
+    let status_message = nbt.entries.is_empty().then(|| {
+        status_row(
             run_id,
             pst_id,
             &root_folder.folder_key,
             &root_folder.folder_path,
             &metadata_status,
-        ));
+        )
+    });
+    if let Some((jobs, sink)) = files {
+        // The portable seek-based reader shares a cursor across clones.
+        let jobs = if cfg!(any(unix, windows)) { jobs } else { 1 };
+        decode_batches(entries, jobs, sink, |batch| {
+            decode(batch, &mut DecodeStats::default())
+        })?;
+        if let Some(message) = status_message {
+            sink(DecodedMessages {
+                messages: vec![message],
+                ..DecodedMessages::default()
+            })?;
+        }
+        return Ok(MetadataExtractionOutput {
+            issues,
+            ..Default::default()
+        });
     }
+    let mut chunk = decode(entries, &mut stats);
+    chunk.parents.messages.extend(status_message);
+    let CompleteMessages {
+        rows:
+            DecodedMessages {
+                messages,
+                headers,
+                recipients,
+                bodies,
+                body_payloads,
+                attachments,
+                attachment_payloads,
+            },
+        child_count: embedded_message_count,
+        child_payload_count: embedded_message_payload_count,
+    } = chunk.complete();
     issues.append(&mut stats.issues);
 
     let DecodeStats {
@@ -1038,39 +1072,6 @@ fn extract_metadata_with_limits(
         compatibility_triage,
         ..
     } = stats;
-    let embedded_message_count = embedded_message_outputs
-        .iter()
-        .map(|output| output.messages.len())
-        .sum::<usize>();
-    for mut output in embedded_message_outputs {
-        headers.append(&mut output.headers);
-        messages.append(&mut output.messages);
-        recipients.append(&mut output.recipients);
-        bodies.append(&mut output.bodies);
-        body_payloads.append(&mut output.body_payloads);
-        attachments.append(&mut output.attachments);
-        attachment_payloads.append(&mut output.attachment_payloads);
-    }
-    let embedded_message_payload_count = materialize_embedded_message_payloads(
-        &mut attachments,
-        &mut attachment_payloads,
-        &messages,
-        &recipients,
-        &body_payloads,
-    );
-    if !archive {
-        return Ok(MetadataExtractionOutput {
-            messages,
-            headers,
-            recipients,
-            bodies,
-            body_payloads,
-            attachments,
-            attachment_payloads,
-            issues,
-            ..Default::default()
-        });
-    }
     let subnode_plans = subnode_decode_plans(&subnode_report.references, limits);
     let mut evidence = subnode_report
         .references
@@ -1578,7 +1579,7 @@ fn recover_embedded_message(
     limits: ParserLimits,
     pool: &PayloadPool,
     depth: usize,
-) -> EmbeddedMessageExtractionOutput {
+) -> DecodedMessages {
     let selected_charset = Some(
         candidate
             .property_report
@@ -1611,7 +1612,7 @@ fn recover_embedded_message(
     );
 
     let loaded_body_payloads =
-        body_payloads_from_properties(&message.message_key, &candidate.property_report.context);
+        body_payloads_without_digests(&message.message_key, &candidate.property_report.context);
     let body_report =
         body_coverage_report(&candidate.property_report.context, &loaded_body_payloads);
     let unresolved_body_records = unresolved_body_records(&message.message_key, &body_report);
@@ -1747,7 +1748,7 @@ fn recover_embedded_message(
     let mut headers = vec![header];
     headers.extend(nested_headers);
 
-    EmbeddedMessageExtractionOutput {
+    DecodedMessages {
         messages,
         headers,
         recipients,
@@ -2124,40 +2125,51 @@ mod tests {
     }
 
     fn batch_chunk(batch: &[NbtEntry]) -> MessageChunk {
-        MessageChunk {
+        let messages = |suffix: &str| DecodedMessages {
             messages: batch
                 .iter()
                 .map(|entry| {
                     let mut message = candidate_message("run", "pst", "", "", entry, "");
-                    message.message_key = entry.node_id.0.to_string();
+                    message.message_key = format!("{}{suffix}", entry.node_id.0);
                     message
                 })
                 .collect(),
-            ..MessageChunk::default()
+            ..DecodedMessages::default()
+        };
+        MessageChunk {
+            parents: messages(""),
+            children: vec![messages("-child")],
         }
     }
 
     #[test]
-    fn decode_batches_join_in_source_order_and_send_each_message_once() {
+    fn decode_batches_send_each_message_once_with_its_children() {
         for count in [0, 1, DECODE_BATCH, DECODE_BATCH * 9 + 5] {
-            let expected: Vec<_> = (0..count).map(|id| id.to_string()).collect();
+            let mut expected: Vec<_> = (0..count)
+                .flat_map(|id| [format!("{id}"), format!("{id}-child")])
+                .collect();
+            expected.sort();
             for jobs in [1, 8] {
                 let sent = std::sync::Mutex::new(Vec::new());
-                let joined = decode_batches(
+                decode_batches(
                     &batch_entries(count),
                     jobs,
-                    &|mail| {
-                        let keys = mail.messages.iter().map(|m| m.message_key.clone());
+                    &|rows| {
+                        let keys = rows.messages.into_iter().map(|m| m.message_key);
+                        let keys: Vec<_> = keys.collect();
+                        for pair in keys.chunks(keys.len() / 2).collect::<Vec<_>>()[..].windows(2) {
+                            for (parent, child) in pair[0].iter().zip(pair[1]) {
+                                assert_eq!(&format!("{parent}-child"), child);
+                            }
+                        }
                         sent.lock().unwrap().extend(keys);
                         Ok(())
                     },
                     batch_chunk,
                 )
                 .unwrap();
-                let keys: Vec<_> = joined.messages.into_iter().map(|m| m.message_key).collect();
-                assert_eq!(keys, expected);
                 let mut sent = sent.into_inner().unwrap();
-                sent.sort_by_key(|key| key.parse::<usize>().unwrap());
+                sent.sort();
                 assert_eq!(sent, expected);
             }
         }

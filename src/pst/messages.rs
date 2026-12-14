@@ -1,5 +1,3 @@
-use sha2::{Digest, Sha256};
-
 use crate::output::ids;
 use crate::output::metadata::BodyRecord;
 use crate::pst::mapi::{
@@ -36,20 +34,40 @@ pub fn body_payloads_from_properties(
     message_key: &str,
     properties: &PropertyContext,
 ) -> Vec<BodyPayload> {
+    let mut payloads = body_payloads_without_digests(message_key, properties);
+    for payload in &mut payloads {
+        payload.record.sha256 = crate::sha256::hex(&payload.bytes);
+    }
+    payloads
+}
+
+/// Every record's `sha256` stays empty so that many bodies can be hashed together.
+pub(crate) fn body_payloads_without_digests(
+    message_key: &str,
+    properties: &PropertyContext,
+) -> Vec<BodyPayload> {
     let mut payloads = Vec::new();
+    let mut push = |body_type: &str, bytes: Vec<u8>, encoding: Option<&str>| {
+        payloads.push(body_payload_without_digest(
+            message_key,
+            body_type,
+            bytes,
+            encoding,
+        ));
+    };
 
     if let Some(text) = properties.first_string_value(&[PR_BODY, PR_BODY_A]) {
-        payloads.push(text_body_payload(message_key, &text));
+        push("text", text.into_bytes(), Some("utf-8"));
     }
 
     if let Some(html) = binary_property_bytes(properties, PR_HTML) {
-        payloads.push(html_body_payload(message_key, &html));
+        push("html", html, None);
     } else if let Some(html) = properties.first_string_value(&[PR_HTML_STRING, PR_HTML_STRING_A]) {
-        payloads.push(html_string_body_payload(message_key, &html));
+        push("html", html.into_bytes(), Some("utf-8"));
     }
 
     if let Some(rtf) = binary_property_bytes(properties, PR_RTF_COMPRESSED) {
-        payloads.push(body_payload(message_key, "rtf", rtf, None));
+        push("rtf", rtf, None);
     }
 
     if let Some(encrypted_html) = opaque_binary_property_bytes(properties, PR_ENCRYPTED_HTML_BODY) {
@@ -176,7 +194,7 @@ fn encrypted_body_payload(
     bytes: Vec<u8>,
     source_tag: u32,
 ) -> BodyPayload {
-    let mut payload = body_payload(message_key, body_type, bytes, None);
+    let mut payload = body_payload_without_digest(message_key, body_type, bytes, None);
     payload.record.status = format!("encrypted_body_opaque; source_property=0x{source_tag:08x}");
     payload
 }
@@ -187,10 +205,20 @@ pub fn body_payload(
     bytes: Vec<u8>,
     encoding: Option<&str>,
 ) -> BodyPayload {
+    let mut payload = body_payload_without_digest(message_key, body_type, bytes, encoding);
+    payload.record.sha256 = crate::sha256::hex(&payload.bytes);
+    payload
+}
+
+fn body_payload_without_digest(
+    message_key: &str,
+    body_type: &str,
+    bytes: Vec<u8>,
+    encoding: Option<&str>,
+) -> BodyPayload {
     let body_key = ids::body_key(message_key, body_type);
     let extension = body_extension(body_type);
     let archive_path = format!("bodies/{message_key}.{extension}");
-    let sha256 = sha256_hex(&bytes);
 
     BodyPayload {
         record: BodyRecord {
@@ -200,7 +228,7 @@ pub fn body_payload(
             archive_path,
             encoding: encoding.map(ToString::to_string),
             size_bytes: bytes.len() as u64,
-            sha256,
+            sha256: String::new(),
             status: "extracted".to_string(),
         },
         bytes,
@@ -215,7 +243,7 @@ pub fn unavailable_body_record(message_key: &str, body_type: &str, status: &str)
         archive_path: format!("bodies/{message_key}.{}", body_extension(body_type)),
         encoding: None,
         size_bytes: 0,
-        sha256: sha256_hex(&[]),
+        sha256: crate::sha256::EMPTY.to_string(),
         status: status.to_string(),
     }
 }
@@ -314,12 +342,6 @@ fn opaque_binary_property_bytes(properties: &PropertyContext, tag: u32) -> Optio
         }
     }
     Some(bytes)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    crate::hexenc::encode(hasher.finalize())
 }
 
 #[cfg(test)]

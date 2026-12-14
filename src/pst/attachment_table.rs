@@ -180,6 +180,78 @@ pub fn attachment_payloads_from_subnode_blocks_with_fallback_charset(
     )
 }
 
+/// When a property context supplied a filename, the engine discards all
+/// unavailable table records if *no* block supplies data. Both inline and
+/// indirect data require property 0x3701. Check the entire set before
+/// skipping any rows, so mixed sources still retain their original ordinals.
+pub(crate) fn message_attachment_tables(
+    message_key: &str,
+    blocks: &[PayloadBlock],
+    reader: &PstByteReader,
+    bbt: &BbtIndex,
+    limits: ParserLimits,
+    fallback_charset: Option<&str>,
+    has_filename: bool,
+) -> (
+    Vec<AttachmentPayload>,
+    Vec<AttachmentRecord>,
+    AttachmentSubnodeWiringReport,
+) {
+    if has_filename {
+        if let Some(report) = tables_without_data(blocks) {
+            return (Vec::new(), Vec::new(), report);
+        }
+    }
+    let (payloads, mut unavailable, report) = attachment_payloads_from_subnode_blocks_with_reader(
+        message_key,
+        blocks,
+        reader,
+        bbt,
+        limits,
+        fallback_charset,
+    );
+    if has_filename && payloads.is_empty() {
+        unavailable.clear();
+    }
+    (payloads, unavailable, report)
+}
+
+fn tables_without_data(blocks: &[PayloadBlock]) -> Option<AttachmentSubnodeWiringReport> {
+    let mut rows = 0usize;
+    for block in blocks {
+        if block.bytes.starts_with(COMPACT_ATTACHMENT_TABLE_MAGIC)
+            || block
+                .bytes
+                .starts_with(UTF16_COMPACT_ATTACHMENT_TABLE_MAGIC)
+        {
+            return None;
+        }
+        rows = rows.checked_add(TableContext::rows_without_property(
+            &block.bytes,
+            block.block_ref.offset.0,
+            crate::pst::mapi::PR_ATTACH_DATA_BIN >> 16,
+        )?)?;
+    }
+    Some(AttachmentSubnodeWiringReport {
+        subnode_block_count: blocks.len(),
+        parsed_table_count: blocks.len(),
+        parse_error_count: 0,
+        row_count: rows,
+        payload_count: 0,
+        missing_payload_count: rows,
+        parse_error_offsets: Vec::new(),
+        parse_error_reasons: Vec::new(),
+        // Message triage consumes only compact decoder prefixes, excluded above.
+        table_statuses: Vec::new(),
+        status: if blocks.is_empty() {
+            "attachment_subnodes_empty"
+        } else {
+            "attachment_subnode_tables_without_payloads"
+        }
+        .to_string(),
+    })
+}
+
 pub fn attachment_payloads_from_subnode_blocks_with_reader(
     message_key: &str,
     blocks: &[PayloadBlock],
@@ -319,6 +391,21 @@ fn decode_attachment_block(
         .starts_with(UTF16_COMPACT_ATTACHMENT_TABLE_MAGIC)
     {
         return decode_utf16_compact_attachment_table(message_key, &block.bytes, start_ordinal);
+    }
+
+    if let Some(status) = TableContext::empty_table_status(&block.bytes, block.block_ref.offset.0)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok((
+            Vec::new(),
+            Vec::new(),
+            AttachmentTableWiringReport {
+                row_count: 0,
+                payload_count: 0,
+                missing_payload_count: 0,
+                status,
+            },
+        ));
     }
 
     match TableContext::parse_with_report(&block.bytes, block.block_ref.offset.0) {
@@ -839,6 +926,31 @@ mod tests {
         );
         assert_eq!(report.missing_payload_count, 1);
         assert_eq!(report.status, "attachment_table_payloads_unavailable");
+    }
+
+    #[test]
+    fn filename_fallback_counts_complete_rows_and_defers_every_possible_payload() {
+        for width in [0, 1, 3, 4, 12] {
+            for len in 8..=27 {
+                let mut buf = vec![1, 0, 4, 0, width, 0, 0, 0];
+                buf.resize(len, 0);
+                let blocks = [payload_block(1, 0, buf)];
+                let (_, records, full) = attachment_payloads_from_subnode_blocks("msg", &blocks);
+                let fast = super::tables_without_data(&blocks).unwrap();
+                assert_eq!(fast.status, full.status);
+                assert_eq!(fast.missing_payload_count, records.len());
+                assert_eq!(fast.row_count, full.row_count);
+            }
+        }
+        for bytes in [
+            table_buf(),
+            compact_attachment_table_buf(),
+            b"CATW0000".to_vec(),
+            vec![0; 7],
+        ] {
+            let blocks = [payload_block(1, 0, vec![0; 8]), payload_block(2, 0, bytes)];
+            assert!(super::tables_without_data(&blocks).is_none());
+        }
     }
 
     #[test]

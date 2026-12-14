@@ -1,5 +1,3 @@
-use sha2::{Digest, Sha256};
-
 use crate::output::ids;
 use crate::output::metadata::AttachmentRecord;
 use crate::pst::mapi::decode_string8_with_status;
@@ -87,6 +85,18 @@ pub fn attachment_payload(
     metadata: AttachmentMetadata,
     bytes: impl Into<PayloadBytes>,
 ) -> AttachmentPayload {
+    let mut payload = attachment_payload_without_digest(message_key, ordinal, metadata, bytes);
+    payload.record.sha256 = payload.bytes.sha256().to_string();
+    payload
+}
+
+/// The record's `sha256` stays empty so that many payloads can be hashed together.
+pub(crate) fn attachment_payload_without_digest(
+    message_key: &str,
+    ordinal: usize,
+    metadata: AttachmentMetadata,
+    bytes: impl Into<PayloadBytes>,
+) -> AttachmentPayload {
     let bytes = bytes.into();
     let record = attachment_record(message_key, ordinal, metadata, Some(&bytes), "extracted");
 
@@ -135,7 +145,7 @@ fn attachment_record(
     let filename_safe = safe_filename(metadata.filename_original.as_deref(), ordinal);
     let extension = file_extension(&filename_safe);
     let archive_path = format!("attachments/{message_key}/{attachment_key}_{filename_safe}");
-    let sha256 = bytes.map_or_else(|| sha256_hex(&[]), |bytes| bytes.sha256().to_string());
+    let sha256 = bytes.map_or(crate::sha256::EMPTY, |_| "").to_string();
     let size_bytes = bytes.map_or(0, |bytes| bytes.len() as u64);
     let size_status = size_status(
         metadata.declared_size_bytes,
@@ -273,12 +283,6 @@ fn size_status(declared_size_bytes: Option<u64>, actual_size_bytes: Option<u64>)
         (None, Some(_)) => "declared_size_absent".to_string(),
         (None, None) => "payload_unavailable_size_unknown".to_string(),
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    crate::hexenc::encode(hasher.finalize())
 }
 
 #[cfg(test)]

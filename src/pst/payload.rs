@@ -28,6 +28,15 @@ pub fn load_payload_block(
     block_id: BlockId,
     limits: ParserLimits,
 ) -> PstdResult<PayloadBlock> {
+    payload_for_read(reader, bbt, block_id, limits).map(std::borrow::Cow::into_owned)
+}
+
+pub(crate) fn payload_for_read<'a>(
+    reader: &'a PstByteReader,
+    bbt: &BbtIndex,
+    block_id: BlockId,
+    limits: ParserLimits,
+) -> PstdResult<std::borrow::Cow<'a, PayloadBlock>> {
     let block_ref = bbt.lookup(block_id).ok_or_else(|| {
         PstdError::pst_parse(
             None,
@@ -45,6 +54,13 @@ pub fn load_payload_block(
         ));
     }
 
+    // Always look up the requested BID and check this caller's limits first.
+    if let Some(block) = reader
+        .message_blocks()
+        .and_then(|blocks| blocks.get(block_ref))
+    {
+        return Ok(std::borrow::Cow::Borrowed(block));
+    }
     let mut bytes = load_and_verify_block(reader, block_ref)?;
     let internal = block_id.0 & BID_INTERNAL_MASK != 0;
     let crypt_method = reader.crypt_method_or_load(read_crypt_method)?;
@@ -55,12 +71,12 @@ pub fn load_payload_block(
             .map_err(|error| PstdError::pst_parse(Some(block_ref.offset.0), error.to_string()))?
             .to_string()
     };
-    Ok(PayloadBlock {
+    Ok(std::borrow::Cow::Owned(PayloadBlock {
         block_id,
         block_ref,
         bytes,
-        status: status.to_string(),
-    })
+        status,
+    }))
 }
 
 /// Status-safe marker carried by the error for a block whose stored bytes do not

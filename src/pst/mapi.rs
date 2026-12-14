@@ -430,21 +430,45 @@ pub enum MapiValue {
     Unknown(Vec<u8>),
 }
 
+// The dictionary is fixed at build time. Bucket by the low byte of the
+// property ID, then compare the full tag (including its type). Chains contain
+// only selected definitions, never untrusted input. Build in reverse so a
+// duplicated definition still resolves to the first entry in source order.
+struct PropertyIndex {
+    first: [u8; 256],
+    next: [u8; SELECTED_PROPERTIES.len()],
+}
+
+const fn property_bucket(tag: u32) -> usize {
+    ((tag >> 16) & 0xff) as usize
+}
+
+static PROPERTY_INDEX: PropertyIndex = {
+    assert!(SELECTED_PROPERTIES.len() < u8::MAX as usize);
+    let mut index = PropertyIndex {
+        first: [u8::MAX; 256],
+        next: [u8::MAX; SELECTED_PROPERTIES.len()],
+    };
+    let mut i = SELECTED_PROPERTIES.len();
+    while i > 0 {
+        i -= 1;
+        let bucket = property_bucket(SELECTED_PROPERTIES[i].tag);
+        index.next[i] = index.first[bucket];
+        index.first[bucket] = i as u8;
+    }
+    index
+};
+
 pub fn property_def(tag: u32) -> Option<MapiPropertyDef> {
-    // Looked up for every property and table column; the first definition of a tag wins.
-    static BY_TAG: std::sync::OnceLock<std::collections::HashMap<u32, MapiPropertyDef>> =
-        std::sync::OnceLock::new();
-    BY_TAG
-        .get_or_init(|| {
-            let mut by_tag = std::collections::HashMap::with_capacity(SELECTED_PROPERTIES.len());
-            for def in SELECTED_PROPERTIES.iter().copied() {
-                by_tag.entry(def.tag).or_insert(def);
-            }
-            by_tag
-        })
-        .get(&tag)
-        .copied()
-        .or_else(|| string8_property_def(tag))
+    let mut i = PROPERTY_INDEX.first[property_bucket(tag)];
+    while i != u8::MAX {
+        let def = SELECTED_PROPERTIES[i as usize];
+        if def.tag == tag {
+            return Some(def);
+        }
+        i = PROPERTY_INDEX.next[i as usize];
+    }
+    string8_property_def(tag)
 }
 
 pub fn property_value_type_code(tag: u32) -> u16 {
@@ -676,21 +700,40 @@ pub fn decode_value(value_type: MapiValueType, raw: &[u8]) -> PstdResult<MapiVal
     decode_value_with_fallback(value_type, raw, None)
 }
 
-#[allow(clippy::chunks_exact_to_as_chunks)]
+/// Decode complete little-endian units directly into the output string.
+/// PC strings end at NUL. Table cells use their exact length, including NULs.
+pub(crate) fn utf16le_lossy(raw: &[u8], nul_terminated: bool) -> String {
+    let (pairs, _) = raw.as_chunks::<2>();
+    let mut text = String::with_capacity(pairs.len().min(4096));
+    for (index, &[lo, hi]) in pairs.iter().enumerate() {
+        if hi != 0 || !lo.is_ascii() {
+            // The prefix contains only ASCII, so no pending surrogate can
+            // straddle this boundary. Let the standard decoder handle the rest.
+            let units = pairs[index..]
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .take_while(|unit| !nul_terminated || *unit != 0);
+            text.extend(
+                char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
+            );
+            break;
+        }
+        if nul_terminated && lo == 0 {
+            break;
+        }
+        text.push(char::from(lo));
+    }
+    text
+}
+
 pub fn decode_value_with_fallback(
     value_type: MapiValueType,
     raw: &[u8],
     fallback_charset: Option<&str>,
 ) -> PstdResult<MapiValue> {
     match value_type {
-        MapiValueType::String => {
-            let utf16: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-                .take_while(|value| *value != 0)
-                .collect();
-            Ok(MapiValue::String(String::from_utf16_lossy(&utf16)))
-        }
+        MapiValueType::String => Ok(MapiValue::String(utf16le_lossy(raw, true))),
         MapiValueType::String8 => Ok(MapiValue::String(
             decode_string8_with_status(raw, fallback_charset).0,
         )),
@@ -811,6 +854,29 @@ mod tests {
     };
 
     #[test]
+    fn utf16_preserves_lossy_surrogates_bom_and_each_sources_nul_policy() {
+        for units in [
+            [0x41u16, 0, 0x42, 0x43],
+            [0x41, 0xd83d, 0xde80, 0],
+            [0xd83d, 0, 0xde80, 0x41],
+            [0xfeff, 0x4e16, 0x754c, 0xd800],
+            [0x41, 0x80, 0xdc00, 0x42],
+        ] {
+            let mut raw: Vec<u8> = units.iter().copied().flat_map(u16::to_le_bytes).collect();
+            assert_eq!(
+                super::utf16le_lossy(&raw, false),
+                String::from_utf16_lossy(&units)
+            );
+            raw.push(0xff); // An incomplete final PC unit is ignored, as before.
+            let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+            assert_eq!(
+                super::utf16le_lossy(&raw, true),
+                String::from_utf16_lossy(&units[..end])
+            );
+        }
+    }
+
+    #[test]
     fn property_def_returns_the_first_definition_of_every_selected_tag() {
         for def in super::SELECTED_PROPERTIES {
             let first = super::SELECTED_PROPERTIES
@@ -822,6 +888,9 @@ mod tests {
             assert_eq!(found.name, first.name);
         }
         assert!(property_def(0xdead_beef).is_none());
+        // Both share a bucket with PR_SUBJECT. Neither is an alias.
+        assert!(property_def(PR_SUBJECT ^ 0x0100_0000).is_none());
+        assert!(property_def(PR_SUBJECT ^ 0x0000_8000).is_none());
     }
 
     #[test]

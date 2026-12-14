@@ -12,8 +12,8 @@ use std::collections::HashSet;
 
 use crate::error::{PstdError, PstdResult};
 use crate::pst::bth::{BthEntry, BthHeader, BthMap};
-use crate::pst::primitives::BlockId;
-use crate::pst::tc_reader::{heap_allocation, load_data_blocks, TcSource};
+use crate::pst::payload::PayloadBlock;
+use crate::pst::tc_reader::{heap_allocation, load_tree_children, TcSource};
 
 const HEAP_SIGNATURE: u8 = 0xec;
 const HEAP_CLIENT_PROPERTY_CONTEXT: u8 = 0xbc;
@@ -31,9 +31,9 @@ type PcRecord = (u16, u16, u32);
 /// Returns the properties and the number of heap blocks read.
 pub(crate) fn read_property_context_tree(
     source: TcSource<'_>,
-    data_bid: BlockId,
+    root: &PayloadBlock,
 ) -> PstdResult<(BthMap, usize)> {
-    let heap = load_data_blocks(source, data_bid)?;
+    let heap = load_tree_children(source, root)?;
     let first = heap
         .first()
         .ok_or_else(|| parse_error("property context data tree has no blocks"))?;
@@ -167,6 +167,7 @@ mod tests {
     use crate::pst::bbt::{BbtEntry, BbtIndex};
     use crate::pst::limits::ParserLimits;
     use crate::pst::mapi::PR_SUBJECT;
+    use crate::pst::primitives::BlockId;
     use crate::pst::primitives::ByteOffset;
     use crate::pst::property_context::PropertyContext;
     use crate::pst::reader::PstByteReader;
@@ -283,7 +284,12 @@ mod tests {
                 bbt: &fixture.bbt,
                 limits: ParserLimits::default(),
             },
-            BlockId(XBLOCK_BID),
+            &crate::pst::payload::load_payload_block(
+                &fixture.reader,
+                &fixture.bbt,
+                BlockId(XBLOCK_BID),
+                ParserLimits::default(),
+            )?,
         )
     }
 
