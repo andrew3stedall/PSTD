@@ -311,8 +311,10 @@ pub(crate) fn email_content_rows(
                             None => buf.extend_from_slice(b"null"),
                         }
                         buf.extend_from_slice(br#","text":"#);
-                        let text = std::str::from_utf8(&payload.bytes).ok();
-                        serde_json::to_writer(&mut *buf, &text)?;
+                        match std::str::from_utf8(&payload.bytes) {
+                            Ok(text) => super::content_json::string(buf, text)?,
+                            Err(_) => buf.extend_from_slice(b"null"),
+                        }
                         buf.extend_from_slice(br#","rendered_html":"#);
                         serde_json::to_writer(&mut *buf, &rendered_html)?;
                         buf.push(b'}');
@@ -356,14 +358,26 @@ pub(crate) fn email_content_rows(
 
 fn push_base64(out: &mut Vec<u8>, bytes: &[u8]) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    out.reserve(bytes.len().div_ceil(3) * 4);
+    // Each 24-bit group is two 12-bit indices. Filling complete output
+    // groups in place avoids four length checks per input triplet.
+    static PAIRS: [[u8; 2]; 4096] = {
+        let mut pairs = [[0; 2]; 4096];
+        let mut i = 0;
+        while i < pairs.len() {
+            pairs[i] = [TABLE[i >> 6], TABLE[i & 63]];
+            i += 1;
+        }
+        pairs
+    };
     let (chunks, remainder) = bytes.as_chunks::<3>();
-    for chunk in chunks {
-        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize]);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize]);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize]);
-        out.push(TABLE[(n & 0x3f) as usize]);
+    let start = out.len();
+    out.reserve(bytes.len().div_ceil(3) * 4);
+    out.resize(start + chunks.len() * 4, 0);
+    for (dest, &[a, b, c]) in out[start..].as_chunks_mut::<4>().0.iter_mut().zip(chunks) {
+        let n = u32::from_be_bytes([0, a, b, c]) as usize;
+        let [x, y] = PAIRS[n >> 12];
+        let [z, w] = PAIRS[n & 0xfff];
+        *dest = [x, y, z, w];
     }
     match remainder {
         [a] => {
@@ -622,6 +636,21 @@ mod tests {
             let mut buf = Vec::new();
             super::push_base64(&mut buf, bytes);
             assert_eq!(std::str::from_utf8(&buf).unwrap(), base64_encode(bytes));
+        }
+    }
+
+    #[test]
+    fn appended_base64_matches_canonical_for_all_pairs_and_tails() {
+        let mut raw = Vec::new();
+        for i in 0..4096u32 {
+            let block = ((i << 12) | (4095 - i)).to_be_bytes();
+            raw.extend_from_slice(&block[1..]);
+        }
+        for len in [0, 1, 2, 3, 4, 5, raw.len() - 2, raw.len() - 1, raw.len()] {
+            let mut out = b"prefix".to_vec();
+            super::push_base64(&mut out, &raw[..len]);
+            assert_eq!(&out[..6], b"prefix");
+            assert_eq!(&out[6..], super::base64_encode(&raw[..len]).as_bytes());
         }
     }
 
