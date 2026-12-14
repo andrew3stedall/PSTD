@@ -1,10 +1,12 @@
 //! Direct export shares the canonical record and MIME serializers, without TAR staging.
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
-use super::metadata::{extract_file_records, MetadataExtractionOutput};
+use super::metadata::{extract_file_records, DecodedMail, MetadataExtractionOutput};
 use crate::error::{PstdError, PstdResult};
 use crate::output::attachment_store::write_disk_rows;
 use crate::output::ids;
@@ -34,24 +36,126 @@ fn write_content(root: &Path, m: &MetadataExtractionOutput, jobs: usize) -> Pstd
     )
 }
 
-fn emit_message(mail: &Path, index: &MailIndex, msg: &MessageRecord) -> PstdResult<&'static str> {
-    if let Some(status) = ineligible_status(msg) {
-        return Ok(status);
-    }
-    let bytes = match render_eml(msg, index, &[], true) {
-        Ok(bytes) => bytes,
-        Err(error) => return Ok(error.status),
-    };
-    // Only generated IDs can become file names. Reject duplicate names via create_new.
-    if !msg
-        .message_key
+/// Threads creating EML files. They mostly wait on the filesystem.
+const MAIL_WRITERS: usize = 2;
+/// Rendered messages waiting for a writer before decoding pauses.
+const MAIL_QUEUE: usize = 256;
+
+type Statuses = HashMap<String, &'static str>;
+
+fn eml_name(message_key: &str) -> PstdResult<String> {
+    // Only generated IDs can become file names.
+    if !message_key
         .strip_prefix("msg_")
         .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return Err(PstdError::OutputWrite("invalid message ID".into()));
     }
-    File::create_new(mail.join(format!("{}.eml", msg.message_key)))?.write_all(&bytes)?;
-    Ok("emitted_message_file")
+    Ok(format!("{message_key}.eml"))
+}
+
+fn write_eml(path: &Path, bytes: &[u8]) -> PstdResult<()> {
+    match File::create_new(path) {
+        Ok(mut file) => Ok(file.write_all(bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(ambiguous_message()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn ambiguous_message() -> PstdError {
+    PstdError::OutputWrite("ambiguous message ID".into())
+}
+
+/// Render one batch and hand each EML to `write`. Statuses are kept for the report.
+fn render_mail(
+    mail: DecodedMail,
+    statuses: &Mutex<Statuses>,
+    write: impl Fn(String, Vec<u8>) -> PstdResult<()>,
+) -> PstdResult<()> {
+    // External attachments never enter the MIME tree.
+    let index = MailIndex::new(
+        mail.headers,
+        mail.recipients,
+        mail.bodies,
+        mail.body_payloads,
+        &[],
+        &[],
+    );
+    let mut batch = Vec::with_capacity(mail.messages.len());
+    for msg in mail.messages {
+        let status = match ineligible_status(msg) {
+            Some(status) => status,
+            None => match render_eml(msg, &index, &[], true) {
+                Ok(bytes) => {
+                    write(eml_name(&msg.message_key)?, bytes)?;
+                    "emitted_message_file"
+                }
+                Err(error) => error.status,
+            },
+        };
+        batch.push((msg.message_key.clone(), status));
+    }
+    statuses
+        .lock()
+        .expect("message status poisoned")
+        .extend(batch);
+    Ok(())
+}
+
+/// Decode the mailbox and write each EML while later messages are still being read.
+fn extract_with_mail(
+    path: &str,
+    run_id: &str,
+    pst_id: &str,
+    mail: &Path,
+    jobs: usize,
+) -> PstdResult<(MetadataExtractionOutput, Statuses)> {
+    let statuses = Mutex::new(Statuses::new());
+    let records = if jobs == 1 {
+        extract_file_records(path, run_id, pst_id, jobs, &|batch| {
+            render_mail(batch, &statuses, |name, bytes| {
+                write_eml(&mail.join(name), &bytes)
+            })
+        })?
+    } else {
+        let (queue, rendered) = mpsc::sync_channel::<(String, Vec<u8>)>(MAIL_QUEUE);
+        // Writers own the receiver between them, so decoding stops if they all fail.
+        let rendered = Arc::new(Mutex::new(rendered));
+        thread::scope(|scope| {
+            let writers = (0..MAIL_WRITERS)
+                .map(|_| {
+                    let rendered = Arc::clone(&rendered);
+                    scope.spawn(move || -> PstdResult<()> {
+                        loop {
+                            let next = rendered.lock().expect("EML queue poisoned").recv();
+                            let Ok((name, bytes)) = next else {
+                                return Ok(());
+                            };
+                            write_eml(&mail.join(name), &bytes)?;
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            drop(rendered);
+            let records = extract_file_records(path, run_id, pst_id, jobs, &|batch| {
+                render_mail(batch, &statuses, |name, bytes| {
+                    queue
+                        .send((name, bytes))
+                        .map_err(|_| PstdError::OutputWrite("EML writer stopped".into()))
+                })
+            });
+            drop(queue);
+            // A writer's own error explains a stopped queue, so report it first.
+            for writer in writers {
+                writer.join().expect("EML writer panicked")?;
+            }
+            records
+        })?
+    };
+    Ok((
+        records,
+        statuses.into_inner().expect("message status poisoned"),
+    ))
 }
 
 #[derive(Default)]
@@ -61,56 +165,25 @@ struct MailCounts {
     unavailable: usize,
 }
 
-fn write_mail(root: &Path, m: &MetadataExtractionOutput, jobs: usize) -> PstdResult<MailCounts> {
-    let mail = root.join("eml");
-    fs::create_dir(&mail)?;
-    let mut messages: Vec<_> = m
-        .messages
-        .iter()
-        .filter(|msg| msg.item_type != "metadata_status")
-        .collect();
+fn write_statuses(
+    root: &Path,
+    messages: &[MessageRecord],
+    statuses: &Statuses,
+) -> PstdResult<MailCounts> {
+    let mut messages: Vec<_> = messages.iter().collect();
     messages.sort_by_key(|msg| &msg.message_key);
     if messages
         .windows(2)
         .any(|pair| pair[0].message_key == pair[1].message_key)
     {
-        return Err(PstdError::OutputWrite("ambiguous message ID".into()));
+        return Err(ambiguous_message());
     }
-    // External attachments never enter the MIME tree.
-    let index = MailIndex::new(
-        &m.headers,
-        &m.recipients,
-        &m.bodies,
-        &m.body_payloads,
-        &[],
-        &[],
-    );
-    let write_group = |group: &[&MessageRecord]| {
-        group
-            .iter()
-            .map(|msg| emit_message(&mail, &index, msg))
-            .collect::<PstdResult<Vec<_>>>()
-    };
-    let workers = jobs.clamp(1, 4).min(messages.len().div_ceil(128));
-    let statuses = if workers <= 1 {
-        write_group(&messages)?
-    } else {
-        thread::scope(|scope| -> PstdResult<_> {
-            let mut groups = messages.chunks(messages.len().div_ceil(workers));
-            let first = groups.next().unwrap();
-            let others = groups
-                .map(|group| scope.spawn(move || write_group(group)))
-                .collect::<Vec<_>>();
-            let mut ordered = write_group(first)?;
-            for worker in others {
-                ordered.extend(worker.join().expect("EML writer panicked")?);
-            }
-            Ok(ordered)
-        })?
-    };
     let mut out = writer(&root.join("message_status.ndjson"))?;
     let mut counts = MailCounts::default();
-    for (msg, status) in messages.into_iter().zip(statuses) {
+    for msg in messages {
+        let status = *statuses.get(&msg.message_key).ok_or_else(|| {
+            PstdError::OutputWrite(format!("message was not rendered: {}", msg.message_key))
+        })?;
         match status {
             "emitted_message_file" => counts.emitted += 1,
             "skipped_non_mail_item" => counts.skipped += 1,
@@ -151,7 +224,6 @@ pub(crate) fn run(
         .ok_or_else(|| PstdError::InvalidConfig("input path must be UTF-8".into()))?;
     let run_id = ids::run_id(path);
     let pst_id = ids::pst_id(path);
-    let m = extract_file_records(path, &run_id, &pst_id, jobs)?;
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -161,9 +233,11 @@ pub(crate) fn run(
         .prefix(".pstd-")
         .tempdir_in(parent)?;
     let root = staging.path();
-    let content_jobs = (jobs / 4).max(1);
+    let mail = root.join("eml");
+    fs::create_dir(&mail)?;
+    let (m, statuses) = extract_with_mail(path, &run_id, &pst_id, &mail, jobs)?;
     let attachment_jobs = (jobs / 4).max(1);
-    let mail_jobs = jobs.saturating_sub(content_jobs + attachment_jobs).max(1);
+    let content_jobs = jobs.saturating_sub(attachment_jobs + 1).max(1);
     let attachments = || {
         write_disk_rows(
             root,
@@ -177,7 +251,7 @@ pub(crate) fn run(
     let (mail_count, attachment_count) = thread::scope(|scope| -> PstdResult<_> {
         let content = (jobs > 1).then(|| scope.spawn(|| write_content(root, &m, content_jobs)));
         let files = (jobs > 2).then(|| scope.spawn(attachments));
-        let mail_count = write_mail(root, &m, mail_jobs)?;
+        let mail_count = write_statuses(root, &m.messages, &statuses)?;
         let attachment_count = match files {
             Some(t) => t.join().expect("attachment writer panicked")?,
             None => attachments()?,
@@ -234,4 +308,46 @@ pub(crate) fn run(
     // The command exits next. Freeing every decoded record first only delays it.
     std::mem::forget(m);
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/upstream/tika-testPST.pst"
+    );
+
+    #[test]
+    fn eml_write_errors_stop_the_export() {
+        let tmp = tempfile::tempdir().unwrap();
+        for jobs in [1, 8] {
+            let missing = tmp.path().join("missing");
+            let error = extract_with_mail(FIXTURE, "run", "pst", &missing, jobs)
+                .map(drop)
+                .expect_err("a missing directory must fail");
+            assert!(!error.to_string().contains("EML writer stopped"));
+
+            let mail = tmp.path().join(jobs.to_string());
+            fs::create_dir(&mail).unwrap();
+            extract_with_mail(FIXTURE, "run", "pst", &mail, jobs).unwrap();
+            assert!(fs::read_dir(&mail).unwrap().count() > 1);
+            let error = extract_with_mail(FIXTURE, "run", "pst", &mail, jobs)
+                .map(drop)
+                .expect_err("existing message files must fail");
+            assert!(error.to_string().contains("ambiguous message ID"));
+        }
+    }
+
+    #[test]
+    fn only_generated_message_ids_become_file_names() {
+        assert_eq!(
+            eml_name("msg_0123456789abcdef").unwrap(),
+            "msg_0123456789abcdef.eml"
+        );
+        for key in ["", "msg_", "msg_../../etc/passwd", "msg_0123456789abcdeg"] {
+            assert!(eml_name(key).is_err());
+        }
+    }
 }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::eml::materialize_embedded_message_payloads;
 use crate::engine::message_folder_ownership::resolve_folder_ownership;
@@ -134,6 +135,87 @@ struct MessageChunk {
     embedded_message_outputs: Vec<EmbeddedMessageExtractionOutput>,
 }
 
+impl MessageChunk {
+    fn append(&mut self, mut other: Self) {
+        self.headers.append(&mut other.headers);
+        self.messages.append(&mut other.messages);
+        self.recipients.append(&mut other.recipients);
+        self.bodies.append(&mut other.bodies);
+        self.body_payloads.append(&mut other.body_payloads);
+        self.attachments.append(&mut other.attachments);
+        self.attachment_payloads
+            .append(&mut other.attachment_payloads);
+        self.embedded_message_outputs
+            .append(&mut other.embedded_message_outputs);
+    }
+
+    fn send_mail(&self, sink: &MailSink) -> PstdResult<()> {
+        sink(DecodedMail {
+            messages: &self.messages,
+            headers: &self.headers,
+            recipients: &self.recipients,
+            bodies: &self.bodies,
+            body_payloads: &self.body_payloads,
+        })?;
+        for child in &self.embedded_message_outputs {
+            sink(DecodedMail {
+                messages: &child.messages,
+                headers: &child.headers,
+                recipients: &child.recipients,
+                bodies: &child.bodies,
+                body_payloads: &child.body_payloads,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Messages decoded before their mail is handed on. Small batches also balance
+/// workers when message sizes differ.
+const DECODE_BATCH: usize = 32;
+
+/// Decode batches on up to `jobs` threads and pass each one to `sink` as soon as it
+/// is ready. Rows are joined in NBT order, regardless of completion order.
+fn decode_batches(
+    entries: &[NbtEntry],
+    jobs: usize,
+    sink: &MailSink,
+    decode: impl Fn(&[NbtEntry]) -> MessageChunk + Sync,
+) -> PstdResult<MessageChunk> {
+    let next = AtomicUsize::new(0);
+    let run = || -> PstdResult<Vec<(usize, MessageChunk)>> {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(batch) = entries.chunks(DECODE_BATCH).nth(index) else {
+                return Ok(done);
+            };
+            let chunk = decode(batch);
+            if let Err(error) = chunk.send_mail(sink) {
+                // Nothing will be published, so stop the other workers early.
+                next.store(entries.len(), Ordering::Relaxed);
+                return Err(error);
+            }
+            done.push((index, chunk));
+        }
+    };
+    let workers = jobs.min(entries.len().div_ceil(DECODE_BATCH));
+    let mut chunks = std::thread::scope(|scope| {
+        let others = (1..workers).map(|_| scope.spawn(run)).collect::<Vec<_>>();
+        let mut chunks = run()?;
+        for other in others {
+            chunks.append(&mut other.join().expect("message decoder panicked")?);
+        }
+        Ok::<_, PstdError>(chunks)
+    })?;
+    chunks.sort_unstable_by_key(|(index, _)| *index);
+    let mut joined = MessageChunk::default();
+    for (_, chunk) in chunks {
+        joined.append(chunk);
+    }
+    Ok(joined)
+}
+
 #[derive(Default)]
 struct DecodeStats {
     issues: Vec<StatusRecord>,
@@ -191,12 +273,25 @@ pub fn extract_metadata_with_fallback_charset(
     )
 }
 
+/// Rows of messages that are fully decoded. Nothing later in extraction changes them.
+pub(super) struct DecodedMail<'a> {
+    pub messages: &'a [MessageRecord],
+    pub headers: &'a [HeaderProjectionRecord],
+    pub recipients: &'a [RecipientRecord],
+    pub bodies: &'a [BodyRecord],
+    pub body_payloads: &'a [BodyPayload],
+}
+
+/// Receives decoded mail from any worker, in no particular order.
+pub(super) type MailSink<'a> = dyn Fn(DecodedMail) -> PstdResult<()> + Sync + 'a;
+
 /// Direct output consumes only the canonical message and payload collections.
 pub(super) fn extract_file_records(
     input_path: &str,
     run_id: &str,
     pst_id: &str,
     jobs: usize,
+    sink: &MailSink,
 ) -> PstdResult<MetadataExtractionOutput> {
     extract_metadata_with_limits(
         input_path,
@@ -205,7 +300,7 @@ pub(super) fn extract_file_records(
         None,
         ParserLimits::default(),
         InputLimits::default().max_candidate_items,
-        Some(jobs),
+        Some((jobs, sink)),
     )
 }
 
@@ -216,7 +311,7 @@ fn extract_metadata_with_limits(
     fallback_charset: Option<&str>,
     limits: ParserLimits,
     max_candidate_items: usize,
-    file_jobs: Option<usize>,
+    files: Option<(usize, &MailSink)>,
 ) -> PstdResult<MetadataExtractionOutput> {
     let reader = PstByteReader::open(input_path)?;
     let header = PstHeader::parse(&reader)?;
@@ -253,7 +348,7 @@ fn extract_metadata_with_limits(
     }
     let message_references: Vec<MessageReferenceRecord> = Vec::new();
     let mut stats = DecodeStats::default();
-    let archive = file_jobs.is_none();
+    let archive = files.is_none();
     let subnode_report = subnode_references_from_index(&nbt);
     // First reference per node wins, matching the previous per-message linear search.
     let mut subnode_reference_by_node = HashMap::with_capacity(subnode_report.references.len());
@@ -885,42 +980,13 @@ fn extract_metadata_with_limits(
     let entries = &message_table_discovery.message_candidates;
     let entries = &entries[..entries.len().min(max_candidate_items)];
     // The portable seek-based reader shares a cursor across clones.
-    let jobs = if cfg!(any(unix, windows)) {
-        file_jobs
-            .unwrap_or(1)
-            .min(entries.len().div_ceil(32))
-            .max(1)
+    let chunk = if let Some((jobs, sink)) = files {
+        let jobs = if cfg!(any(unix, windows)) { jobs } else { 1 };
+        decode_batches(entries, jobs, sink, |batch| {
+            decode(batch, &mut DecodeStats::default())
+        })?
     } else {
-        1
-    };
-    let chunk = if jobs == 1 {
         decode(entries, &mut stats)
-    } else {
-        std::thread::scope(|scope| {
-            let workers = entries
-                .chunks(entries.len().div_ceil(jobs))
-                .map(|part| scope.spawn(move || decode(part, &mut DecodeStats::default())))
-                .collect::<Vec<_>>();
-            // Join in NBT order, regardless of completion order. Children are appended
-            // after all parents so uniqueness checks span the entire extraction.
-            let mut joined = MessageChunk::default();
-            for worker in workers {
-                let mut part = worker.join().expect("message decoder panicked");
-                joined.headers.append(&mut part.headers);
-                joined.messages.append(&mut part.messages);
-                joined.recipients.append(&mut part.recipients);
-                joined.bodies.append(&mut part.bodies);
-                joined.body_payloads.append(&mut part.body_payloads);
-                joined.attachments.append(&mut part.attachments);
-                joined
-                    .attachment_payloads
-                    .append(&mut part.attachment_payloads);
-                joined
-                    .embedded_message_outputs
-                    .append(&mut part.embedded_message_outputs);
-            }
-            joined
-        })
     };
     let MessageChunk {
         mut headers,
@@ -2044,6 +2110,70 @@ mod tests {
             .filter(|issue| matches!(issue.severity, StatusSeverity::Warning))
             .map(|issue| issue.code.as_str())
             .collect()
+    }
+
+    fn batch_entries(count: usize) -> Vec<NbtEntry> {
+        (0..count)
+            .map(|id| NbtEntry {
+                node_id: crate::pst::primitives::NodeId(id as u64),
+                data_block_id: crate::pst::primitives::BlockId(0),
+                subnode_block_id: None,
+                parent_node_id: None,
+            })
+            .collect()
+    }
+
+    fn batch_chunk(batch: &[NbtEntry]) -> MessageChunk {
+        MessageChunk {
+            messages: batch
+                .iter()
+                .map(|entry| {
+                    let mut message = candidate_message("run", "pst", "", "", entry, "");
+                    message.message_key = entry.node_id.0.to_string();
+                    message
+                })
+                .collect(),
+            ..MessageChunk::default()
+        }
+    }
+
+    #[test]
+    fn decode_batches_join_in_source_order_and_send_each_message_once() {
+        for count in [0, 1, DECODE_BATCH, DECODE_BATCH * 9 + 5] {
+            let expected: Vec<_> = (0..count).map(|id| id.to_string()).collect();
+            for jobs in [1, 8] {
+                let sent = std::sync::Mutex::new(Vec::new());
+                let joined = decode_batches(
+                    &batch_entries(count),
+                    jobs,
+                    &|mail| {
+                        let keys = mail.messages.iter().map(|m| m.message_key.clone());
+                        sent.lock().unwrap().extend(keys);
+                        Ok(())
+                    },
+                    batch_chunk,
+                )
+                .unwrap();
+                let keys: Vec<_> = joined.messages.into_iter().map(|m| m.message_key).collect();
+                assert_eq!(keys, expected);
+                let mut sent = sent.into_inner().unwrap();
+                sent.sort_by_key(|key| key.parse::<usize>().unwrap());
+                assert_eq!(sent, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn decode_batches_return_sink_errors() {
+        for jobs in [1, 8] {
+            let result = decode_batches(
+                &batch_entries(DECODE_BATCH * 9),
+                jobs,
+                &|_| Err(PstdError::OutputWrite("full".into())),
+                batch_chunk,
+            );
+            assert!(result.is_err());
+        }
     }
 
     #[test]

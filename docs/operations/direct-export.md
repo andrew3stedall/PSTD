@@ -61,11 +61,13 @@ paths under `attachments/`.
 
 The default worker limit is the available CPU count capped at eight. The
 accepted range is 1–64. Small inputs use fewer workers. Workers share the
-file reader and immutable indexes and join in source order before resolving
-embedded children. Platforms without positional reads decode serially.
-After decoding, NDJSON, EML and external attachments can be written concurrently.
-The command streams serialized rows and writes individual EML files as they
-are rendered. Decoded records and payloads are still held in memory. Worker
+file reader and immutable indexes, take messages in batches of 32, and join in
+source order before resolving embedded children. Platforms without positional
+reads decode serially. With more than one worker, each batch's EML files are
+rendered as soon as it is decoded and passed through a queue of at most 256
+messages to two writer threads, which mostly wait on the filesystem and are in
+addition to the worker limit. NDJSON and external attachments are written
+concurrently after decoding. Decoded records and payloads are still held in memory. Worker
 limits do not impose a fixed memory ceiling.
 
 ### Measured results
@@ -140,6 +142,31 @@ On the public `tika-testPST.pst` fixture,
 (1 reused) and attachment storage from 40,756 bytes to 28,894 bytes (11,862
 bytes saved, 29.1%). Deduplication remains opt-in so default `export-files`
 paths stay unchanged.
+
+### Writing EML while decoding (#652)
+
+EML files are now created while later messages are still being decoded, so the
+time one Btrfs directory needs for thousands of new files overlaps with decoding
+instead of following it. Attachment-table diagnostics are also counted in one
+pass. Same machine, worker count and mailboxes as above, with medians of 11
+interleaved runs against 7977827:
+
+| Mailbox | Mode | Before | After | Peak memory before | After |
+|---|---|---:|---:|---:|---:|
+| 16k messages, ordinary mix | Default | 2.64 s | 1.28 s | 248 MB | 289 MB |
+| 16k messages, ordinary mix | `--deduplicate-attachments` | 2.61 s | 1.41 s | 248 MB | 287 MB |
+| 16k messages, 39% duplicate | Default | 2.47 s | 1.31 s | 232 MB | 275 MB |
+| 16k messages, 39% duplicate | `--deduplicate-attachments` | 2.09 s | 1.29 s | 232 MB | 279 MB |
+| 2k messages, 99% duplicate | Default | 0.51 s | 0.43 s | 48 MB | 62 MB |
+| 2k messages, 99% duplicate | `--deduplicate-attachments` | 0.36 s | 0.34 s | 47 MB | 61 MB |
+
+Other work on the machine makes individual runs vary by several tenths of a
+second. On tmpfs, where creating files is cheap, medians of five runs improved
+by 8–20% on the 16,000-message mailboxes. One, two and four writer threads
+performed alike within that variation.
+
+Exports matched 7977827 byte for byte, after normalizing run IDs, for these
+mailboxes and the public fixtures in both modes with 1, 2, 3, 8 and 16 workers.
 
 ### Repeat the measurement
 
