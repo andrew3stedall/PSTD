@@ -430,21 +430,45 @@ pub enum MapiValue {
     Unknown(Vec<u8>),
 }
 
+// The dictionary is fixed at build time. Bucket by the low byte of the
+// property ID, then compare the full tag (including its type). Chains contain
+// only selected definitions, never untrusted input. Build in reverse so a
+// duplicated definition still resolves to the first entry in source order.
+struct PropertyIndex {
+    first: [u8; 256],
+    next: [u8; SELECTED_PROPERTIES.len()],
+}
+
+const fn property_bucket(tag: u32) -> usize {
+    ((tag >> 16) & 0xff) as usize
+}
+
+static PROPERTY_INDEX: PropertyIndex = {
+    assert!(SELECTED_PROPERTIES.len() < u8::MAX as usize);
+    let mut index = PropertyIndex {
+        first: [u8::MAX; 256],
+        next: [u8::MAX; SELECTED_PROPERTIES.len()],
+    };
+    let mut i = SELECTED_PROPERTIES.len();
+    while i > 0 {
+        i -= 1;
+        let bucket = property_bucket(SELECTED_PROPERTIES[i].tag);
+        index.next[i] = index.first[bucket];
+        index.first[bucket] = i as u8;
+    }
+    index
+};
+
 pub fn property_def(tag: u32) -> Option<MapiPropertyDef> {
-    // Looked up for every property and table column; the first definition of a tag wins.
-    static BY_TAG: std::sync::OnceLock<std::collections::HashMap<u32, MapiPropertyDef>> =
-        std::sync::OnceLock::new();
-    BY_TAG
-        .get_or_init(|| {
-            let mut by_tag = std::collections::HashMap::with_capacity(SELECTED_PROPERTIES.len());
-            for def in SELECTED_PROPERTIES.iter().copied() {
-                by_tag.entry(def.tag).or_insert(def);
-            }
-            by_tag
-        })
-        .get(&tag)
-        .copied()
-        .or_else(|| string8_property_def(tag))
+    let mut i = PROPERTY_INDEX.first[property_bucket(tag)];
+    while i != u8::MAX {
+        let def = SELECTED_PROPERTIES[i as usize];
+        if def.tag == tag {
+            return Some(def);
+        }
+        i = PROPERTY_INDEX.next[i as usize];
+    }
+    string8_property_def(tag)
 }
 
 pub fn property_value_type_code(tag: u32) -> u16 {
@@ -864,6 +888,9 @@ mod tests {
             assert_eq!(found.name, first.name);
         }
         assert!(property_def(0xdead_beef).is_none());
+        // Both share a bucket with PR_SUBJECT. Neither is an alias.
+        assert!(property_def(PR_SUBJECT ^ 0x0100_0000).is_none());
+        assert!(property_def(PR_SUBJECT ^ 0x0000_8000).is_none());
     }
 
     #[test]

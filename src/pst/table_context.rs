@@ -144,6 +144,28 @@ impl TableContext {
         Ok(Self::parse_with_report(buf, base_offset)?.context)
     }
 
+    /// Count complete rows only when none of the complete descriptors can
+    /// provide a requested property. Zero-width rows consume no bytes.
+    pub(crate) fn rows_without_property(
+        buf: &[u8],
+        base_offset: u64,
+        property_id: u32,
+    ) -> Option<usize> {
+        let header = TableHeader::parse(buf, base_offset).ok()?;
+        let rows = (buf.len() - header.rows_start)
+            .checked_div(header.row_width)
+            .unwrap_or(header.declared_row_count)
+            .min(header.declared_row_count);
+        if rows != 0
+            && header
+                .columns(buf)
+                .any(|column| column.tag >> 16 == property_id)
+        {
+            return None;
+        }
+        Some(rows)
+    }
+
     /// A fallback probe only consumes rows and status. When no complete row
     /// fits, only the first two unknown descriptors contribute to that status.
     /// A zero-width row still counts as a row in the flat format.

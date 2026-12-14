@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write;
+use std::sync::OnceLock;
 
 use crate::pst::bbt::BbtIndex;
 use crate::pst::heap::HeapOnNode;
@@ -96,6 +98,62 @@ pub struct LoadedSubnodeBlocks {
     pub layout_report: SubnodeLayoutReport,
 }
 
+/// The only constructor loads via the normal recursive verifier. This is
+/// an index into its buffers, never authority for a typed subnode reference.
+#[derive(Debug)]
+pub(crate) struct MessageBlocks {
+    loaded: LoadedSubnodeBlocks,
+    index: Option<HashMap<BlockId, usize>>,
+    pub(super) root_leaf: Option<crate::pst::property_source::RootLeaf>,
+}
+
+impl MessageBlocks {
+    pub(crate) fn load(
+        reader: &PstByteReader,
+        bbt: &BbtIndex,
+        reference: &SubnodeReference,
+        limits: ParserLimits,
+    ) -> Self {
+        let loaded = load_recursive_subnode_blocks(reader, bbt, reference, 1, limits);
+        // Avoid allocating a second index for the usual handful of blocks.
+        let index = (loaded.payloads.len() > 16).then(|| {
+            loaded
+                .payloads
+                .iter()
+                .enumerate()
+                .map(|(i, block)| (block.block_id, i))
+                .collect()
+        });
+        let root_leaf = loaded
+            .payloads
+            .first()
+            .filter(|p| {
+                p.block_id == reference.subnode_block_id && reader.bid_width().ok() == Some(8)
+            })
+            .and_then(crate::pst::property_source::RootLeaf::parse);
+        Self {
+            loaded,
+            index,
+            root_leaf,
+        }
+    }
+
+    pub(crate) fn loaded(&self) -> &LoadedSubnodeBlocks {
+        &self.loaded
+    }
+
+    pub(crate) fn get(&self, reference: crate::pst::primitives::BlockRef) -> Option<&PayloadBlock> {
+        let blocks = &self.loaded.payloads;
+        let block = match &self.index {
+            Some(index) => &blocks[*index.get(&reference.block_id)?],
+            None => blocks
+                .iter()
+                .find(|block| block.block_id == reference.block_id)?,
+        };
+        (block.block_ref == reference).then_some(block)
+    }
+}
+
 pub fn subnode_references_from_index(index: &NbtIndex) -> SubnodeReferenceReport {
     subnode_references_from_entries(&index.entries)
 }
@@ -178,12 +236,13 @@ pub fn load_recursive_subnode_blocks(
                 layout_statuses: Vec::new(),
                 status: "subnode_depth_limit_exceeded".to_string(),
             },
-            layout_report: empty_layout_report(),
+            layout_report: summarize_layouts(Vec::new(), SlCounts::default()),
         };
     }
 
     let mut payloads = Vec::new();
     let mut layouts = Vec::new();
+    let mut sl = SlCounts::default();
     let mut failed_block_count = 0usize;
     let mut skipped_child_count = 0usize;
     let mut queue = VecDeque::from([(reference.subnode_block_id, requested_depth)]);
@@ -199,7 +258,7 @@ pub fn load_recursive_subnode_blocks(
         }
         match load_payload_block(reader, bbt, block_id, limits) {
             Ok(payload) => {
-                let layout = classify_subnode_block_layout(&payload);
+                let layout = classify_layout(&payload, &mut sl);
                 if depth < limits.max_subnode_depth {
                     for child_block_id in &layout.child_block_ids {
                         if !seen.contains(child_block_id) {
@@ -216,7 +275,7 @@ pub fn load_recursive_subnode_blocks(
         }
     }
 
-    let layout_report = summarize_layouts(layouts);
+    let layout_report = summarize_layouts(layouts, sl);
     let decoded_bytes = payloads
         .iter()
         .map(|payload| payload.bytes.len() as u64)
@@ -257,14 +316,22 @@ pub fn load_recursive_subnode_blocks(
 }
 
 pub fn classify_subnode_payloads(payloads: &[PayloadBlock]) -> SubnodeLayoutReport {
+    let mut sl = SlCounts::default();
     let layouts = payloads
         .iter()
-        .map(classify_subnode_block_layout)
+        .map(|payload| classify_layout(payload, &mut sl))
         .collect::<Vec<_>>();
-    summarize_layouts(layouts)
+    summarize_layouts(layouts, sl)
 }
 
-fn summarize_layouts(layouts: Vec<SubnodeBlockLayout>) -> SubnodeLayoutReport {
+#[derive(Default)]
+struct SlCounts {
+    entries: usize,
+    data: usize,
+    sub: usize,
+}
+
+fn summarize_layouts(layouts: Vec<SubnodeBlockLayout>, sl: SlCounts) -> SubnodeLayoutReport {
     let table_layout_count = layouts
         .iter()
         .filter(|layout| layout.layout_kind == "table_context")
@@ -299,36 +366,14 @@ fn summarize_layouts(layouts: Vec<SubnodeBlockLayout>) -> SubnodeLayoutReport {
     } else {
         "subnode_layouts_unsupported"
     };
-    // Only flat table layouts emit subnode_table_* markers. Ordinary heaps
-    // and SLBLOCKs need just three counters, not a marker index per message.
-    let totals = (table_layout_count != 0).then(|| {
-        let mut totals = MarkerTotals::new(&LAYOUT_COUNTER_KEYS, MarkerStyle::EqualsTrimmed);
-        for layout in &layouts {
-            totals.add(&layout.status);
-        }
-        totals
-    });
-    let layout_total = |key: &str| match &totals {
-        Some(totals) => totals.total(key),
-        None if key.starts_with("subnode_slblock_") => layouts
-            .iter()
-            .filter(|layout| layout.layout_kind == "unicode_slblock")
-            .map(|layout| status_counter(&layout.status, key))
-            .sum(),
-        None => 0,
-    };
-    let first_table_layout_status = layouts
-        .iter()
-        .find(|layout| layout.layout_kind == "table_context")
-        .map(|layout| layout.status.as_str())
-        .unwrap_or("");
     let first_unsupported_layout_status = layouts
         .iter()
         .find(|layout| layout.layout_kind == "unsupported")
         .map(|layout| layout.status.as_str())
         .unwrap_or("");
-    let status = format!(
-        "{base_status}; subnode_heap_contexts={heap_layout_count}; subnode_heap_table_contexts={}; subnode_heap_property_contexts={}; subnode_heap_bth_contexts={}; subnode_slblock_entries={}; subnode_slblock_data_references={}; subnode_slblock_sub_references={}; subnode_unsupported_payload_block_id={}; subnode_unsupported_payload_byte_len={}; subnode_unsupported_payload_prefix_hex={}; subnode_table_declared_columns={}; subnode_table_columns={}; subnode_table_declared_rows={}; subnode_table_rows={}; subnode_table_row_width={}; subnode_table_values={}; subnode_table_omitted_values={}; subnode_table_selected_columns={}; subnode_table_plausible_columns={}; subnode_table_unknown_columns={}; subnode_table_selected_values={}; subnode_table_plausible_values={}; subnode_table_unknown_values={}; subnode_table_byte_swapped_selected_columns={}; subnode_table_byte_swapped_plausible_columns={}; subnode_table_low_word_known_type_columns={}; subnode_table_high_word_known_type_columns={}; subnode_table_byte_swapped_selected_values={}; subnode_table_byte_swapped_plausible_values={}; subnode_table_low_word_known_type_values={}; subnode_table_high_word_known_type_values={}; subnode_table_first_unknown_tag={}; subnode_table_second_unknown_tag={}; subnode_table_first_unknown_tag_low_word={}; subnode_table_first_unknown_tag_high_word={}; subnode_table_second_unknown_tag_low_word={}; subnode_table_second_unknown_tag_high_word={}; subnode_table_first_unknown_offset={}; subnode_table_first_unknown_width={}; subnode_table_second_unknown_offset={}; subnode_table_second_unknown_width={}; subnode_table_payload_byte_len={}; subnode_table_payload_prefix_byte_len={}; subnode_table_payload_prefix_truncated={}; subnode_table_payload_prefix_hex={}",
+    let mut status = String::with_capacity(2048);
+    write!(status,
+        "{base_status}; subnode_heap_contexts={heap_layout_count}; subnode_heap_table_contexts={}; subnode_heap_property_contexts={}; subnode_heap_bth_contexts={}; subnode_slblock_entries={}; subnode_slblock_data_references={}; subnode_slblock_sub_references={}; subnode_unsupported_payload_block_id={}; subnode_unsupported_payload_byte_len={}; subnode_unsupported_payload_prefix_hex={}",
         layouts
             .iter()
             .filter(|layout| layout.layout_kind == "heap_table_context")
@@ -341,12 +386,44 @@ fn summarize_layouts(layouts: Vec<SubnodeBlockLayout>) -> SubnodeLayoutReport {
             .iter()
             .filter(|layout| layout.layout_kind == "heap_bth")
             .count(),
-        layout_total("subnode_slblock_entries"),
-        layout_total("subnode_slblock_data_references"),
-        layout_total("subnode_slblock_sub_references"),
+        sl.entries, sl.data, sl.sub,
         status_counter(first_unsupported_layout_status, "subnode_payload_block_id"),
         status_counter(first_unsupported_layout_status, "subnode_payload_byte_len"),
         status_value(first_unsupported_layout_status, "subnode_payload_prefix_hex"),
+    ).expect("writing to String");
+    // The large all-zero suffix is identical for every layout without a
+    // flat table. Produce it with the same formatter as the non-empty case.
+    if table_layout_count == 0 {
+        static EMPTY_TABLE_STATUS: OnceLock<String> = OnceLock::new();
+        status.push_str(EMPTY_TABLE_STATUS.get_or_init(|| table_status_suffix(&[])));
+    } else {
+        status.push_str(&table_status_suffix(&layouts));
+    }
+    SubnodeLayoutReport {
+        block_count: layouts.len(),
+        table_layout_count,
+        child_reference_layout_count,
+        unsupported_layout_count,
+        child_reference_count,
+        layouts,
+        status,
+    }
+}
+
+fn table_status_suffix(layouts: &[SubnodeBlockLayout]) -> String {
+    let mut totals = MarkerTotals::new(&LAYOUT_COUNTER_KEYS, MarkerStyle::EqualsTrimmed);
+    let mut first = None;
+    for layout in layouts
+        .iter()
+        .filter(|layout| layout.layout_kind == "table_context")
+    {
+        first.get_or_insert(layout.status.as_str());
+        totals.add(&layout.status);
+    }
+    let first_table_layout_status = first.unwrap_or("");
+    let layout_total = |key: &str| totals.total(key);
+    format!(
+        "; subnode_table_declared_columns={}; subnode_table_columns={}; subnode_table_declared_rows={}; subnode_table_rows={}; subnode_table_row_width={}; subnode_table_values={}; subnode_table_omitted_values={}; subnode_table_selected_columns={}; subnode_table_plausible_columns={}; subnode_table_unknown_columns={}; subnode_table_selected_values={}; subnode_table_plausible_values={}; subnode_table_unknown_values={}; subnode_table_byte_swapped_selected_columns={}; subnode_table_byte_swapped_plausible_columns={}; subnode_table_low_word_known_type_columns={}; subnode_table_high_word_known_type_columns={}; subnode_table_byte_swapped_selected_values={}; subnode_table_byte_swapped_plausible_values={}; subnode_table_low_word_known_type_values={}; subnode_table_high_word_known_type_values={}; subnode_table_first_unknown_tag={}; subnode_table_second_unknown_tag={}; subnode_table_first_unknown_tag_low_word={}; subnode_table_first_unknown_tag_high_word={}; subnode_table_second_unknown_tag_low_word={}; subnode_table_second_unknown_tag_high_word={}; subnode_table_first_unknown_offset={}; subnode_table_first_unknown_width={}; subnode_table_second_unknown_offset={}; subnode_table_second_unknown_width={}; subnode_table_payload_byte_len={}; subnode_table_payload_prefix_byte_len={}; subnode_table_payload_prefix_truncated={}; subnode_table_payload_prefix_hex={}",
         layout_total("subnode_table_declared_columns"),
         layout_total("subnode_table_columns"),
         layout_total("subnode_table_declared_rows"),
@@ -382,16 +459,7 @@ fn summarize_layouts(layouts: Vec<SubnodeBlockLayout>) -> SubnodeLayoutReport {
         status_counter(first_table_layout_status, "subnode_table_payload_prefix_byte_len"),
         status_counter(first_table_layout_status, "subnode_table_payload_prefix_truncated"),
         status_value(first_table_layout_status, "subnode_table_payload_prefix_hex"),
-    );
-    SubnodeLayoutReport {
-        block_count: layouts.len(),
-        table_layout_count,
-        child_reference_layout_count,
-        unsupported_layout_count,
-        child_reference_count,
-        layouts,
-        status,
-    }
+    )
 }
 
 pub fn unicode_subnode_entries(payload: &PayloadBlock) -> Option<Vec<UnicodeSubnodeEntry>> {
@@ -459,6 +527,10 @@ pub fn loaded_subnode_subtree(
 }
 
 fn classify_subnode_block_layout(payload: &PayloadBlock) -> SubnodeBlockLayout {
+    classify_layout(payload, &mut SlCounts::default())
+}
+
+fn classify_layout(payload: &PayloadBlock, sl: &mut SlCounts) -> SubnodeBlockLayout {
     if payload.bytes.len() < 8 {
         return SubnodeBlockLayout {
             block_id: payload.block_id,
@@ -474,7 +546,7 @@ fn classify_subnode_block_layout(payload: &PayloadBlock) -> SubnodeBlockLayout {
         return classify_synthetic_child_reference_layout(payload);
     }
     if is_unicode_slblock(&payload.bytes) {
-        return classify_unicode_slblock_layout(payload);
+        return classify_unicode_slblock_layout(payload, sl);
     }
     if payload.bytes.get(2) == Some(&HEAP_SIGNATURE) {
         return classify_heap_layout(payload);
@@ -623,7 +695,10 @@ fn is_unicode_slblock(bytes: &[u8]) -> bool {
         && bytes[4..8] == [0, 0, 0, 0]
 }
 
-fn classify_unicode_slblock_layout(payload: &PayloadBlock) -> SubnodeBlockLayout {
+fn classify_unicode_slblock_layout(
+    payload: &PayloadBlock,
+    sl: &mut SlCounts,
+) -> SubnodeBlockLayout {
     let declared_entry_count = u16::from_le_bytes([payload.bytes[2], payload.bytes[3]]) as usize;
     let available_entry_count = payload
         .bytes
@@ -649,6 +724,9 @@ fn classify_unicode_slblock_layout(payload: &PayloadBlock) -> SubnodeBlockLayout
         }
     }
 
+    sl.entries += parsed_entry_count;
+    sl.data += data_reference_count;
+    sl.sub += sub_reference_count;
     let status = if parsed_entry_count == declared_entry_count {
         "subnode_layout_unicode_slblock_classified"
     } else {
@@ -702,23 +780,7 @@ fn classify_synthetic_child_reference_layout(payload: &PayloadBlock) -> SubnodeB
     }
 }
 
-fn empty_layout_report() -> SubnodeLayoutReport {
-    SubnodeLayoutReport {
-        block_count: 0,
-        table_layout_count: 0,
-        child_reference_layout_count: 0,
-        unsupported_layout_count: 0,
-        child_reference_count: 0,
-        layouts: Vec::new(),
-        status: "subnode_layouts_empty; subnode_heap_contexts=0; subnode_heap_table_contexts=0; subnode_heap_property_contexts=0; subnode_heap_bth_contexts=0; subnode_slblock_entries=0; subnode_slblock_data_references=0; subnode_slblock_sub_references=0; subnode_unsupported_payload_block_id=0; subnode_unsupported_payload_byte_len=0; subnode_unsupported_payload_prefix_hex=; subnode_table_declared_columns=0; subnode_table_columns=0; subnode_table_declared_rows=0; subnode_table_rows=0; subnode_table_row_width=0; subnode_table_values=0; subnode_table_omitted_values=0; subnode_table_selected_columns=0; subnode_table_plausible_columns=0; subnode_table_unknown_columns=0; subnode_table_selected_values=0; subnode_table_plausible_values=0; subnode_table_unknown_values=0; subnode_table_byte_swapped_selected_columns=0; subnode_table_byte_swapped_plausible_columns=0; subnode_table_low_word_known_type_columns=0; subnode_table_high_word_known_type_columns=0; subnode_table_byte_swapped_selected_values=0; subnode_table_byte_swapped_plausible_values=0; subnode_table_low_word_known_type_values=0; subnode_table_high_word_known_type_values=0; subnode_table_first_unknown_tag=0; subnode_table_second_unknown_tag=0; subnode_table_first_unknown_tag_low_word=0; subnode_table_first_unknown_tag_high_word=0; subnode_table_second_unknown_tag_low_word=0; subnode_table_second_unknown_tag_high_word=0; subnode_table_first_unknown_offset=0; subnode_table_first_unknown_width=0; subnode_table_second_unknown_offset=0; subnode_table_second_unknown_width=0; subnode_table_payload_byte_len=0; subnode_table_payload_prefix_byte_len=0; subnode_table_payload_prefix_truncated=0; subnode_table_payload_prefix_hex=".to_string(),
-    }
-}
-
-/// Every counter key summed over subnode layout statuses.
-const LAYOUT_COUNTER_KEYS: [&str; 34] = [
-    "subnode_slblock_entries",
-    "subnode_slblock_data_references",
-    "subnode_slblock_sub_references",
+const LAYOUT_COUNTER_KEYS: [&str; 31] = [
     "subnode_table_declared_columns",
     "subnode_table_columns",
     "subnode_table_declared_rows",
@@ -866,6 +928,14 @@ mod tests {
         ];
         let summary = classify_subnode_payloads(&payloads);
         assert_eq!(summary.table_layout_count, 0);
+        let empty = classify_subnode_payloads(&[]);
+        assert_eq!(
+            summary.status.split_once("; subnode_table_").unwrap().1,
+            empty.status.split_once("; subnode_table_").unwrap().1
+        );
+        assert!(summary.status.ends_with(
+            "subnode_table_payload_prefix_truncated=0; subnode_table_payload_prefix_hex="
+        ));
         for (key, expected) in [
             ("subnode_slblock_entries", 2),
             ("subnode_slblock_data_references", 2),

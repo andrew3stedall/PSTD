@@ -22,14 +22,14 @@ use crate::pst::attachment_property_context::{
     attachment_records_from_property_context_subnodes_with_fallback_charset,
     EmbeddedMessageCandidate,
 };
-use crate::pst::attachment_table::attachment_payloads_from_subnode_blocks_with_reader;
+use crate::pst::attachment_table::message_attachment_tables;
 use crate::pst::attachments::{
     attachment_table_rows, records_for_uncovered_table_rows, unavailable_attachment_record,
     AttachmentPayload,
 };
 use crate::pst::bbt::BbtIndex;
 use crate::pst::compatibility::{
-    decoder_backlog_from_triage_records, decoder_backlog_review_summary,
+    attachment_triage_status, decoder_backlog_from_triage_records, decoder_backlog_review_summary,
     decoder_issue_candidates_from_backlog, select_decoder_candidates_for_implementation,
     triage_observed_attachment_layouts, CompatibilityTriageRecord, DecoderBacklogItem,
     DecoderBacklogReviewSummary, DecoderCandidateSelection, DecoderIssueCandidate,
@@ -55,10 +55,7 @@ use crate::pst::node_payload::load_node_property_context_with_fallback_charset;
 use crate::pst::payload_bytes::PayloadPool;
 use crate::pst::reader::PstByteReader;
 use crate::pst::recipients::message_recipients;
-use crate::pst::subnodes::{
-    load_recursive_subnode_blocks, subnode_decode_plans, subnode_references_from_index,
-    SubnodeReference,
-};
+use crate::pst::subnodes::{subnode_decode_plans, subnode_references_from_index, SubnodeReference};
 use crate::pst::tc_extraction_reporting::finalize_table_probe_collection;
 use crate::pst::tc_probe_collection::record_subnode_payload_probe;
 use crate::pst::tc_reader::TcSource;
@@ -472,7 +469,6 @@ fn extract_metadata_with_limits(
         let evidence = &mut stats.evidence;
         let issues = &mut stats.issues;
         for entry in entries {
-            let message_key = ids::message_key(pst_id, &node_identity(entry));
             let (owner_folder_key, owner_folder_path, ownership_status) =
                 match ownership_report.resolutions.get(&entry.node_id) {
                     Some(MessageOwnershipResolution::Resolved(owner)) => (
@@ -494,21 +490,26 @@ fn extract_metadata_with_limits(
                     )
                 })
                 .unwrap_or_else(|| format!("{}; {}", message_membership_status, ownership_status));
+            let reference = subnode_reference_by_node.get(&entry.node_id).copied();
             match crate::pst::node_payload::load_message_properties(
                 &reader,
                 &bbt,
                 entry,
                 limits,
                 fallback_charset,
+                reference,
+                archive,
             ) {
-                Ok((properties, is_heap)) => {
+                Ok((properties, is_heap, reader)) => {
+                    let subnodes =
+                        reference.zip(reader.message_blocks().map(|blocks| blocks.loaded()));
                     stats.pq6_property_loaded_messages += 1;
                     stats.pq6_selected_property_count += properties.selected_property_count;
                     stats.pq6_unknown_property_count += properties.unknown_property_count;
                     stats.pq6_decode_error_count += properties.decode_error_count;
                     let selected_charset = Some(properties.charset_resolution.charset.as_str());
 
-                    let mut message = message_from_properties(
+                    let mut message = crate::pst::message_metadata::message_fields(
                         run_id,
                         pst_id,
                         owner_folder_key,
@@ -550,6 +551,7 @@ fn extract_metadata_with_limits(
                     stats.pq6_body_fallback_records += body_report.fallback_record_count;
 
                     if loaded_body_payloads.is_empty() {
+                        message.extraction_status = properties.metadata_only_status();
                         message.body_status = body_report.status.clone();
                         if unresolved_body_records.is_empty() {
                             bodies.push(unavailable_body_record(
@@ -584,17 +586,12 @@ fn extract_metadata_with_limits(
                         bbt: &bbt,
                         limits,
                     });
-                    let mut message_subnode_probe_status = None;
-                    let mut probed_subnodes = None;
+                    let mut already_probed = false;
                     let mut message_property_has_attachments = message.has_attachments;
                     if !message_property_has_attachments {
-                        if let Some(reference) =
-                            subnode_reference_by_node.get(&entry.node_id).copied()
-                        {
+                        if let Some((reference, loaded_subnodes)) = subnodes {
                             stats.subnode_decode_attempts += 1;
                             stats.pq14_message_subnode_probe_attempts += 1;
-                            let loaded_subnodes =
-                                load_recursive_subnode_blocks(&reader, &bbt, reference, 1, limits);
                             if archive {
                                 record_subnode_payload_probe(
                                     &mut stats.table_probe_collector,
@@ -608,28 +605,15 @@ fn extract_metadata_with_limits(
                                 reference.subnode_block_id,
                                 selected_charset,
                             ));
-                            let (property_context_attachments, attachment_property_report) =
+                            let (property_context_attachments, _) =
                                 attachment_records_from_property_context_subnodes_with_fallback_charset(
                                     &message.message_key,
                                     &loaded_subnodes.payloads,
                                     selected_charset,
                                 );
-                            if !property_context_attachments.is_empty() {
-                                message.has_attachments = true;
-                                message.attachment_count =
-                                    property_context_attachments.len() as u64;
-                                message.attachment_status = format!(
-                                    "{}; property_contexts={}; attachment_records={}; filename_records={}; embedded_messages={}; embedded_message_failures={}; rejected_contexts={}",
-                                    attachment_property_report.status,
-                                    attachment_property_report.property_context_count,
-                                    attachment_property_report.attachment_record_count,
-                                    attachment_property_report.filename_record_count,
-                                    attachment_property_report.embedded_message_count,
-                                    attachment_property_report.embedded_message_failure_count,
-                                    attachment_property_report.rejected_context_count,
-                                );
-                                message_property_has_attachments = true;
-                            }
+                            message_property_has_attachments =
+                                !property_context_attachments.is_empty();
+                            message.has_attachments = message_property_has_attachments;
                             stats.subnode_decoded_blocks +=
                                 loaded_subnodes.report.decoded_block_count;
                             stats.subnode_child_references +=
@@ -644,38 +628,27 @@ fn extract_metadata_with_limits(
                                 loaded_subnodes.report.failed_block_count;
                             stats.pq14_message_subnode_unsupported_layouts +=
                                 loaded_subnodes.layout_report.unsupported_layout_count;
-                            let status = format!(
-                                "pq14_message_subnode_probe; {}; {}",
-                                loaded_subnodes.report.status, loaded_subnodes.layout_report.status
-                            );
                             if archive {
                                 issues.push(StatusRecord::info(
                                     run_id,
                                     "pq14_message_subnode_probe",
                                     format!(
-                                        "Message-level subnode probe for node_{:x}: {status}",
-                                        entry.node_id.0
+                                        "Message-level subnode probe for node_{:x}: pq14_message_subnode_probe; {}; {}",
+                                        entry.node_id.0, loaded_subnodes.report.status, loaded_subnodes.layout_report.status
                                     ),
                                 ));
                             }
-                            message_subnode_probe_status = Some(status);
-                            probed_subnodes = Some(loaded_subnodes);
+                            already_probed = true;
                         }
                     }
 
                     if message_property_has_attachments {
-                        if let Some(reference) =
-                            subnode_reference_by_node.get(&entry.node_id).copied()
-                        {
+                        if let Some((reference, loaded_subnodes)) = subnodes {
                             stats.subnode_decode_attempts += 1;
                             let message_attachment_start = attachments.len();
                             // A filename probe can discover attachments even when
                             // PR_HASATTACH is absent. Reuse its verified tree while
                             // retaining both logical probes in the archive counts.
-                            let already_probed = probed_subnodes.is_some();
-                            let loaded_subnodes = probed_subnodes.unwrap_or_else(|| {
-                                load_recursive_subnode_blocks(&reader, &bbt, reference, 1, limits)
-                            });
                             if !already_probed {
                                 if archive {
                                     record_subnode_payload_probe(
@@ -696,7 +669,7 @@ fn extract_metadata_with_limits(
                                 mut property_context_attachments,
                                 mut embedded_message_candidates,
                                 attachment_property_report,
-                            ) = attachment_payloads_from_property_context_subnodes_with_pool(
+                            ) = crate::pst::attachment_property_context::message_attachment_properties(
                                 &message.message_key,
                                 &loaded_subnodes.payloads,
                                 &reader,
@@ -704,6 +677,7 @@ fn extract_metadata_with_limits(
                                 limits,
                                 selected_charset,
                                 &pool,
+                                archive,
                             );
                             for candidate in embedded_message_candidates.drain(..) {
                                 embedded_message_outputs.push(recover_embedded_message(
@@ -732,31 +706,30 @@ fn extract_metadata_with_limits(
                                 mut loaded_attachments,
                                 mut unavailable_attachment_records,
                                 attachment_report,
-                            ) = attachment_payloads_from_subnode_blocks_with_reader(
+                            ) = message_attachment_tables(
                                 &message.message_key,
                                 &loaded_subnodes.payloads,
                                 &reader,
                                 &bbt,
                                 limits,
                                 selected_charset,
+                                attachment_property_report.filename_record_count > 0,
                             );
                             stats.attachment_table_parse_errors +=
                                 attachment_report.parse_error_count;
-                            if attachment_property_report.filename_record_count > 0
-                                && loaded_attachments.is_empty()
-                            {
-                                unavailable_attachment_records.clear();
-                            }
-                            let triage_report = triage_observed_attachment_layouts(
+                            let triage_status = attachment_triage_status(
                                 &loaded_subnodes.layout_report,
                                 &attachment_report,
                             );
-                            stats.fixture_backed_decoder_hits +=
-                                triage_report.fixture_backed_decoder_count;
-                            stats.compatibility_follow_up_count +=
-                                triage_report.follow_up_issue_count;
-                            let triage_status = triage_report.status.clone();
                             if archive {
+                                let triage_report = triage_observed_attachment_layouts(
+                                    &loaded_subnodes.layout_report,
+                                    &attachment_report,
+                                );
+                                stats.fixture_backed_decoder_hits +=
+                                    triage_report.fixture_backed_decoder_count;
+                                stats.compatibility_follow_up_count +=
+                                    triage_report.follow_up_issue_count;
                                 stats.compatibility_triage.push(
                                     CompatibilityTriageRecord::from_report(
                                         run_id,
@@ -890,9 +863,11 @@ fn extract_metadata_with_limits(
                     } else if message.has_attachments {
                         message.extraction_status =
                             "metadata_body_and_attachment_metadata".to_string();
-                    } else if let Some(status) = message_subnode_probe_status {
-                        message.attachment_status =
-                            format!("attachment_payload_property_absent; {status}");
+                    } else if let Some((_, loaded)) = subnodes {
+                        message.attachment_status = format!(
+                            "attachment_payload_property_absent; pq14_message_subnode_probe; {}; {}",
+                            loaded.report.status, loaded.layout_report.status
+                        );
                     } else {
                         message.attachment_status =
                             "attachment_payload_property_absent".to_string();
@@ -911,31 +886,32 @@ fn extract_metadata_with_limits(
                 Err(reason) => {
                     stats.pq6_property_unavailable_messages += 1;
                     stats.pq6_body_fallback_records += 1;
-                    messages.push(candidate_message(
+                    let candidate = candidate_message(
                         run_id,
                         pst_id,
                         owner_folder_key,
                         owner_folder_path,
                         entry,
                         &candidate_status,
-                    ));
+                    );
                     if archive {
                         evidence.push(crate::pst::evidence::property_failure_record(
-                            &message_key,
+                            &candidate.message_key,
                             entry.node_id,
                             entry.data_block_id,
                             &format!("property_context_unavailable; {reason}"),
                         ));
                     }
                     headers.push(header_projection::unavailable(
-                        &message_key,
+                        &candidate.message_key,
                         "node_property_context_unavailable",
                     ));
                     bodies.push(unavailable_body_record(
-                        &message_key,
+                        &candidate.message_key,
                         "text",
                         "node_property_context_unavailable",
                     ));
+                    messages.push(candidate);
                     if archive {
                         issues.push(StatusRecord::info(
                             run_id,

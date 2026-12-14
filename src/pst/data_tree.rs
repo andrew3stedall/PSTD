@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::error::{PstdError, PstdResult};
 use crate::pst::bbt::BbtIndex;
 use crate::pst::limits::ParserLimits;
-use crate::pst::payload::load_payload_block;
+use crate::pst::payload::{load_payload_block, payload_for_read};
 use crate::pst::primitives::BlockId;
 use crate::pst::reader::PstByteReader;
 
@@ -56,7 +56,7 @@ pub fn load_attachment_data_payload(
         });
     }
 
-    let root = load_payload_block(reader, bbt, root_bid, limits)?;
+    let root = payload_for_read(reader, bbt, root_bid, limits)?;
     let (header, child_count, declared_total_bytes) = parse_xblock_header(&root.bytes, root_bid)?;
     if child_count == 0 {
         return Err(PstdError::pst_parse(
@@ -200,7 +200,7 @@ fn append_attachment_data(
         ));
     }
 
-    let payload = load_payload_block(reader, bbt, block_id, limits)?;
+    let payload = payload_for_read(reader, bbt, block_id, limits)?;
     if block_id.0 & BID_INTERNAL_MASK != 0 {
         let (header, child_count, nested_total) = parse_xblock_header(&payload.bytes, block_id)?;
         if parent_header == XBLOCK_DIRECT_HEADER && header != XBLOCK_DIRECT_HEADER {

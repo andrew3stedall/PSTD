@@ -13,6 +13,22 @@ pub use legacy::{
     ObservedLayoutTriageReport,
 };
 
+pub(crate) fn attachment_triage_status(
+    layout_report: &SubnodeLayoutReport,
+    attachment_report: &AttachmentSubnodeWiringReport,
+) -> &'static str {
+    if layout_report.block_count == 0 && attachment_report.subnode_block_count == 0 {
+        "observed_layouts_empty"
+    } else if layout_report.unsupported_layout_count > 0 || attachment_report.parse_error_count > 0
+    {
+        "observed_layouts_need_parser_triage"
+    } else if attachment_report.missing_payload_count > 0 {
+        "observed_layouts_need_payload_triage"
+    } else {
+        "observed_layouts_supported"
+    }
+}
+
 pub fn triage_observed_attachment_layouts(
     layout_report: &SubnodeLayoutReport,
     attachment_report: &AttachmentSubnodeWiringReport,
@@ -124,15 +140,7 @@ pub fn triage_observed_attachment_layouts(
         .filter(|case| case.severity != "supported")
         .count();
 
-    let status = if layout_report.block_count == 0 && attachment_report.subnode_block_count == 0 {
-        "observed_layouts_empty"
-    } else if unsupported_layout_count > 0 {
-        "observed_layouts_need_parser_triage"
-    } else if partial_layout_count > 0 {
-        "observed_layouts_need_payload_triage"
-    } else {
-        "observed_layouts_supported"
-    };
+    let status = attachment_triage_status(layout_report, attachment_report);
 
     ObservedLayoutTriageReport {
         observed_layout_count: layout_report.block_count,

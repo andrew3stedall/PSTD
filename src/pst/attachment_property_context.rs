@@ -228,6 +228,33 @@ pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
     Vec<EmbeddedMessageCandidate>,
     AttachmentPropertyContextReport,
 ) {
+    message_attachment_properties(
+        message_key,
+        blocks,
+        reader,
+        bbt,
+        limits,
+        fallback_charset,
+        pool,
+        true,
+    )
+}
+
+pub(crate) fn message_attachment_properties(
+    message_key: &str,
+    blocks: &[PayloadBlock],
+    reader: &PstByteReader,
+    bbt: &BbtIndex,
+    limits: ParserLimits,
+    fallback_charset: Option<&str>,
+    pool: &PayloadPool,
+    archive: bool,
+) -> (
+    Vec<AttachmentPayload>,
+    Vec<AttachmentRecord>,
+    Vec<EmbeddedMessageCandidate>,
+    AttachmentPropertyContextReport,
+) {
     let mut payloads = Vec::new();
     let mut records = Vec::new();
     let mut embedded_messages = Vec::new();
@@ -249,54 +276,62 @@ pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
         }
         property_context_count += 1;
 
-        let Ok(mut bth) =
-            BthMap::parse_property_context_from_heap(&heap, &block.bytes, block.block_ref.offset.0)
+        let Ok(mut heap_properties) =
+            crate::pst::bth::HeapProperties::parse(&heap, &block.bytes, block.block_ref.offset.0)
         else {
             rejected_context_count += 1;
             continue;
         };
-        crate::pst::property_source::resolve_values(
-            &mut bth,
-            crate::pst::property_source::owning_subnode_root(block, blocks),
-            reader,
-            bbt,
-            limits,
-        );
-        let Ok(mut report) = PropertyContext::from_owned_bth(bth, fallback_charset) else {
+        if heap_properties
+            .entries
+            .iter()
+            .any(|entry| entry.unresolved_hnid.is_some())
+        {
+            crate::pst::property_source::resolve_heap_values(
+                &mut heap_properties,
+                crate::pst::property_source::owning_subnode_root(block, blocks),
+                reader,
+                bbt,
+                limits,
+            );
+        }
+        let Ok(mut properties) = crate::pst::property_context::attachment_properties(
+            heap_properties,
+            fallback_charset,
+            archive,
+        ) else {
             rejected_context_count += 1;
             continue;
         };
-        if positive_integer32_property(&report.context, PR_ATTACH_METHOD)
+        if positive_integer32_property(&properties, PR_ATTACH_METHOD)
             == Some(ATTACH_METHOD_EMBEDDED_MESSAGE)
         {
-            embedded_contexts.push((block, report.context));
+            embedded_contexts.push((block, properties));
             continue;
         }
 
         let ordinal = payloads.len() + records.len();
-        let Some(metadata) = validated_attachment_metadata(&report.context) else {
+        let Some(metadata) = validated_attachment_metadata(&properties) else {
             rejected_context_count += 1;
             continue;
         };
 
         // BIN values decoded from a PC are already resolved. Do not reinterpret
         // a genuine four-byte payload as another HNID (table rows use a separate path).
-        let resolved_binary =
-            report
-                .context
-                .values
-                .get_mut(&PR_ATTACH_DATA_BIN)
-                .and_then(|value| match value.decoded.as_mut() {
-                    Some(MapiValue::Binary(bytes)) => Some(std::mem::take(bytes)),
-                    _ => None,
-                });
+        let resolved_binary = properties
+            .values
+            .get_mut(&PR_ATTACH_DATA_BIN)
+            .and_then(|value| match value.decoded.as_mut() {
+                Some(MapiValue::Binary(bytes)) => Some(std::mem::take(bytes)),
+                _ => None,
+            });
         let resolved = if let Some(bytes) = resolved_binary {
             Ok((
                 bytes,
                 "attachment_payload_extracted_property_context".to_string(),
             ))
         } else {
-            resolve_attachment_payload(&report.context, blocks, reader, bbt, limits)
+            resolve_attachment_payload(&properties, blocks, reader, bbt, limits)
         };
         match resolved {
             Ok((bytes, source_status)) => {
@@ -311,7 +346,7 @@ pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
                     message_key,
                     ordinal,
                     metadata,
-                    &reference_status(&report.context, blocks),
+                    &reference_status(&properties, blocks),
                 );
                 record.extraction_status = format!(
                     "{}; data_tree_error={}",

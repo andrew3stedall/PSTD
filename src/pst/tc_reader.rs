@@ -15,7 +15,7 @@ use crate::error::{PstdError, PstdResult};
 use crate::pst::bbt::BbtIndex;
 use crate::pst::data_tree::load_attachment_data_payload;
 use crate::pst::limits::ParserLimits;
-use crate::pst::payload::load_payload_block;
+use crate::pst::payload::{payload_for_read, PayloadBlock};
 use crate::pst::primitives::BlockId;
 use crate::pst::property_source::find_subnode_entry;
 use crate::pst::reader::PstByteReader;
@@ -282,11 +282,45 @@ fn append_data_blocks(
             bid.0
         )));
     }
-    let payload = load_payload_block(source.reader, source.bbt, bid, source.limits)?;
+    let payload = payload_for_read(source.reader, source.bbt, bid, source.limits)?;
     if bid.0 & BID_INTERNAL_MASK == 0 {
-        blocks.push(payload.bytes);
+        blocks.push(match payload {
+            Cow::Owned(block) => block.bytes,
+            Cow::Borrowed(block) => block.bytes.clone(),
+        });
         return Ok(());
     }
+    append_children(source, &payload, bid_width, depth, seen, blocks)
+}
+
+/// The PC probe already verified the root and identified an internal BID.
+/// Seed the same duplicate guard and validate the same XBLOCK structure.
+pub(super) fn load_tree_children(
+    source: TcSource<'_>,
+    root: &PayloadBlock,
+) -> PstdResult<Vec<Vec<u8>>> {
+    let mut blocks = Vec::new();
+    let mut seen = HashSet::from([root.block_id]);
+    append_children(
+        source,
+        root,
+        source.reader.bid_width()?,
+        0,
+        &mut seen,
+        &mut blocks,
+    )?;
+    Ok(blocks)
+}
+
+fn append_children(
+    source: TcSource<'_>,
+    payload: &PayloadBlock,
+    bid_width: usize,
+    depth: usize,
+    seen: &mut HashSet<BlockId>,
+    blocks: &mut Vec<Vec<u8>>,
+) -> PstdResult<()> {
+    let bid = payload.block_id;
     let bytes = &payload.bytes;
     if bytes.len() < XBLOCK_HEADER_BYTES || bytes[0] != XBLOCK_TYPE || !matches!(bytes[1], 1 | 2) {
         return Err(parse_error(format!(
