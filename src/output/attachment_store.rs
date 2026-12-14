@@ -49,8 +49,10 @@ pub(crate) struct StorageCounts {
     pub bytes_saved: u64,
 }
 
+const SHARED_DIR: &str = "attachments/sha256/";
+
 fn shared_path(hash: &str) -> String {
-    format!("attachments/sha256/{hash}")
+    format!("{SHARED_DIR}{hash}")
 }
 
 /// Attachments sort by message, ordinal and ID in the manifest.
@@ -75,6 +77,9 @@ pub(crate) struct AttachmentStore {
     /// Bytes behind each shared file. Only bytes whose digest was verified are added.
     stored: Mutex<HashMap<String, PayloadBytes>>,
     files: AtomicUsize,
+    /// The first record of each batch that cannot be mapped. Reporting the smallest key
+    /// at the end keeps the error independent of the order batches arrive in.
+    rejected: Mutex<Vec<(RowKey, PstdError)>>,
 }
 
 impl AttachmentStore {
@@ -85,11 +90,13 @@ impl AttachmentStore {
             shared_rows: Mutex::default(),
             stored: Mutex::default(),
             files: AtomicUsize::new(0),
+            rejected: Mutex::default(),
         }
     }
 
     /// Add every attachment of some messages. `write` receives a path relative to the
-    /// extraction root, at most once per path, and only for verified bytes.
+    /// extraction root, at most once per path, and only for verified bytes. Ambiguous
+    /// records write nothing for their batch and make [`Self::finish`] fail.
     pub fn add(
         &self,
         records: &[AttachmentRecord],
@@ -103,7 +110,7 @@ impl AttachmentStore {
         let mut used_paths = BTreeSet::new();
         let mut used_ids = BTreeSet::new();
         // Validate all ambiguous mappings before writing any attachment bytes.
-        for record in &index.records {
+        let mut check = |record: &AttachmentRecord| -> PstdResult<()> {
             let path = safe_relative_path(&record.archive_path)?;
             if !used_paths.insert(path) {
                 return Err(PstdError::OutputWrite(format!(
@@ -111,23 +118,29 @@ impl AttachmentStore {
                     record.archive_path
                 )));
             }
-            if !used_ids.insert(record.attachment_key.as_str()) {
+            if !used_ids.insert(record.attachment_key.clone()) {
                 return Err(duplicate_id(&record.attachment_key));
             }
             index.payload(&record.attachment_key).map_err(|reason| {
                 PstdError::OutputWrite(format!("{reason}: {}", record.attachment_key))
             })?;
+            Ok(())
+        };
+        for record in &index.records {
+            if let Err(error) = check(record) {
+                self.rejected
+                    .lock()
+                    .expect("rejected attachments poisoned")
+                    .push((row_key(record), error));
+                return Ok(());
+            }
         }
         let mut rows = RowBatch::new(index.records.len());
         for record in &index.records {
             let payload = index.payload(&record.attachment_key).map_err(|reason| {
                 PstdError::OutputWrite(format!("{reason}: {}", record.attachment_key))
             })?;
-            let key = (
-                record.message_key.clone(),
-                record.ordinal,
-                record.attachment_key.clone(),
-            );
+            let key = row_key(record);
             let (path, status) = match payload {
                 None => (None, "attachment_payload_unavailable"),
                 Some(payload)
@@ -198,6 +211,13 @@ impl AttachmentStore {
     /// Write the manifest. The first row for each shared file, in key order, is
     /// reported as the one that emitted it.
     pub fn finish(self, manifest: impl Write) -> PstdResult<StorageCounts> {
+        let rejected = self
+            .rejected
+            .into_inner()
+            .expect("rejected attachments poisoned");
+        if let Some((_, error)) = rejected.into_iter().min_by(|a, b| a.0.cmp(&b.0)) {
+            return Err(error);
+        }
         let mut counts = StorageCounts {
             files: self.files.into_inner(),
             ..StorageCounts::default()
@@ -241,19 +261,32 @@ impl AttachmentStore {
     }
 }
 
+fn row_key(record: &AttachmentRecord) -> RowKey {
+    (
+        record.message_key.clone(),
+        record.ordinal,
+        record.attachment_key.clone(),
+    )
+}
+
 const EMITTED: &str = "attachment_file_emitted";
 
 fn duplicate_id(id: &str) -> PstdError {
     PstdError::OutputWrite(format!("duplicate attachment ID in records: {id}"))
 }
 
-/// Create one attachment file beneath `root`, with its directories.
+/// Create one attachment file beneath `root`, with its directories. A shared file is
+/// claimed once, so one that already exists did not come from this store.
 pub(crate) fn write_attachment_file(root: &Path, relative: &str, bytes: &[u8]) -> PstdResult<()> {
     let path = root.join(relative);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, bytes)?;
+    if relative.starts_with(SHARED_DIR) {
+        fs::File::create_new(path)?.write_all(bytes)?;
+    } else {
+        fs::write(path, bytes)?;
+    }
     Ok(())
 }
 
@@ -647,5 +680,37 @@ mod tests {
             store.add(&records, &[], |_, _| Ok(())).unwrap();
         }
         assert!(store.finish(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn the_first_ambiguous_record_is_reported_in_any_arrival_order() {
+        let records = |message: &str| {
+            let payload =
+                attachment_payload(message, 0, AttachmentMetadata::default(), b"x".to_vec());
+            let mut again = payload.record.clone();
+            again.archive_path.push_str(".copy");
+            [payload.record, again]
+        };
+        let batches = [records("a"), records("b"), records("c")];
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let store = super::AttachmentStore::new(true);
+            for i in order {
+                store.add(&batches[i], &[], |_, _| unreachable!()).unwrap();
+            }
+            let mut manifest = Vec::new();
+            let error = store.finish(&mut manifest).map(drop).unwrap_err();
+            assert!(error.to_string().contains("duplicate attachment ID"));
+            assert!(error.to_string().contains(&batches[0][0].attachment_key));
+            assert!(manifest.is_empty());
+        }
+    }
+
+    #[test]
+    fn shared_files_never_replace_an_existing_file() {
+        let root = tempdir().unwrap();
+        let path = super::shared_path("digest");
+        super::write_attachment_file(root.path(), &path, b"first").unwrap();
+        assert!(super::write_attachment_file(root.path(), &path, b"second").is_err());
+        assert_eq!(std::fs::read(root.path().join(path)).unwrap(), b"first");
     }
 }

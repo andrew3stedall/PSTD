@@ -65,8 +65,10 @@ file reader and immutable indexes, take messages in batches of 32, and join in
 source order before resolving embedded children. Platforms without positional
 reads decode serially. Each worker finishes its batch: it renders the EML files,
 formats the NDJSON rows, hands attachments over for writing and frees the decoded
-records. Only the formatted rows stay in memory until every message has been
-decoded, because they are written in message order.
+records. The formatted rows stay in memory until every message has been decoded,
+because they are written in message order. One copy of each distinct attachment
+also stays in memory, so that later duplicates can be recognised. Peak memory
+therefore grows with the size of the unique attachments.
 
 With more than one worker, files pass through a queue of at most 64 MiB (or one
 larger file) to separate writer threads, in addition to the worker limit. EML
