@@ -3,12 +3,12 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
+use super::file_queue::{FileQueue, QueuedFile};
 use super::metadata::{stream_messages, DecodedMessages};
 use crate::error::{PstdError, PstdResult, StatusRecord};
-use crate::output::attachment_store::{write_attachment_file, AttachmentStore};
+use crate::output::attachment_store::{write_attachment_file, AttachmentStore, StorageCounts};
 use crate::output::ids;
 use crate::output::mailbox::{ineligible_status, render_eml, MailIndex, MailboxDecision};
 use crate::output::reconstruction::email_content_rows;
@@ -18,9 +18,19 @@ use crate::pst::limits::InputLimits;
 use crate::pst::payload_bytes::PayloadBytes;
 
 /// Threads creating EML and attachment files. They mostly wait on the filesystem.
-const FILE_WRITERS: usize = 2;
-/// Files waiting for a writer before decoding pauses.
-const FILE_QUEUE: usize = 256;
+fn file_writers(root: &Path) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        // Btrfs makes threads creating files wait for the same tree locks. One thread
+        // finishes sooner than several do together.
+        const BTRFS_MAGIC: u32 = 0x9123_683e;
+        if rustix::fs::statfs(root).is_ok_and(|fs| fs.f_type as u32 == BTRFS_MAGIC) {
+            return 1;
+        }
+    }
+    let _ = root;
+    2
+}
 
 /// A file for a writer thread, named relative to the export directory.
 enum OutputFile {
@@ -28,7 +38,14 @@ enum OutputFile {
     Attachment(String, PayloadBytes),
 }
 
-impl OutputFile {
+impl QueuedFile for OutputFile {
+    fn size(&self) -> usize {
+        match self {
+            Self::Eml(_, bytes) => bytes.len(),
+            Self::Attachment(_, bytes) => bytes.len(),
+        }
+    }
+
     fn write(self, root: &Path) -> PstdResult<()> {
         match self {
             Self::Eml(path, bytes) => write_eml(&root.join(path), &bytes),
@@ -146,52 +163,85 @@ impl Collected {
     }
 }
 
-/// Decode the mailbox. Files are written while later messages are still being read.
-fn stream_files(
+/// What the summary reports.
+struct Written {
+    issues: Vec<StatusRecord>,
+    messages: usize,
+    emitted: usize,
+    skipped: usize,
+    unavailable: usize,
+    attachments: StorageCounts,
+}
+
+impl Collected {
+    /// Write the collected rows in order.
+    fn finish(self, root: &Path, issues: Vec<StatusRecord>, jobs: usize) -> PstdResult<Written> {
+        let content = self.content.into_batches();
+        let write_content = || write_rows(&root.join("email_content.ndjson"), &content);
+        let (messages, attachments) = thread::scope(|scope| -> PstdResult<_> {
+            let content = (jobs > 1).then(|| scope.spawn(write_content));
+            let statuses = self.statuses.into_batches();
+            write_rows(&root.join("message_status.ndjson"), &statuses)?;
+            let manifest = File::create_new(root.join("attachments.jsonl"))?;
+            let attachments = self.attachments.finish(manifest)?;
+            let messages = match content {
+                Some(thread) => thread.join().expect("content writer panicked")?,
+                None => write_content()?,
+            };
+            Ok((messages, attachments))
+        })?;
+        // The command exits next. Freeing the rows first only delays it.
+        std::mem::forget(content);
+        Ok(Written {
+            issues,
+            messages,
+            emitted: self.emitted.into_inner(),
+            skipped: self.skipped.into_inner(),
+            unavailable: self.unavailable.into_inner(),
+            attachments,
+        })
+    }
+}
+
+/// Decode the mailbox and write everything but the summary. Files are created while
+/// later messages are still being read, and rows while the last files are created.
+fn write_all(
     path: &str,
     run_id: &str,
     pst_id: &str,
     root: &Path,
-    collected: &Collected,
+    deduplicate: bool,
     jobs: usize,
-) -> PstdResult<Vec<StatusRecord>> {
+) -> PstdResult<Written> {
+    let collected = Collected::new(deduplicate);
     if jobs == 1 {
-        return stream_messages(path, run_id, pst_id, jobs, &|batch| {
-            collected.add(batch, |file| file.write(root))
-        });
-    }
-    let (queue, files) = mpsc::sync_channel::<OutputFile>(FILE_QUEUE);
-    // Writers own the receiver between them, so decoding stops if they all fail.
-    let files = Arc::new(Mutex::new(files));
-    thread::scope(|scope| {
-        let writers = (0..FILE_WRITERS)
-            .map(|_| {
-                let files = Arc::clone(&files);
-                scope.spawn(move || -> PstdResult<()> {
-                    loop {
-                        let next = files.lock().expect("file queue poisoned").recv();
-                        let Ok(file) = next else {
-                            return Ok(());
-                        };
-                        file.write(root)?;
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-        drop(files);
         let issues = stream_messages(path, run_id, pst_id, jobs, &|batch| {
-            collected.add(batch, |file| {
-                queue
-                    .send(file)
-                    .map_err(|_| PstdError::OutputWrite("file writer stopped".into()))
-            })
+            collected.add(batch, |file| file.write(root))
+        })?;
+        return collected.finish(root, issues, jobs);
+    }
+    let queue = FileQueue::new();
+    thread::scope(|scope| {
+        let stop = queue.stop_on_drop();
+        let writers = (0..file_writers(root))
+            .map(|_| scope.spawn(|| queue.write_all(root)))
+            .collect::<Vec<_>>();
+        let written = stream_messages(path, run_id, pst_id, jobs, &|batch| {
+            collected.add(batch, |file| queue.push(file))
+        })
+        .and_then(|issues| {
+            queue.close();
+            collected.finish(root, issues, jobs)
         });
-        drop(queue);
+        match &written {
+            Ok(_) => std::mem::forget(stop),
+            Err(_) => drop(stop),
+        }
         // A writer's own error explains a stopped queue, so report it first.
         for writer in writers {
             writer.join().expect("file writer panicked")?;
         }
-        issues
+        written
     })
 }
 
@@ -239,31 +289,14 @@ pub(crate) fn run(
         .tempdir_in(parent)?;
     let root = staging.path();
     fs::create_dir(root.join("eml"))?;
-    let collected = Collected::new(deduplicate);
-    let issues = stream_files(path, &run_id, &pst_id, root, &collected, jobs)?;
-    let Collected {
-        content,
-        statuses,
-        attachments,
+    let Written {
+        issues,
+        messages,
         emitted,
         skipped,
         unavailable,
-    } = collected;
-    let content = content.into_batches();
-    let write_content = || write_rows(&root.join("email_content.ndjson"), &content);
-    let (messages, attachment_count) = thread::scope(|scope| -> PstdResult<_> {
-        let content = (jobs > 1).then(|| scope.spawn(write_content));
-        write_rows(
-            &root.join("message_status.ndjson"),
-            &statuses.into_batches(),
-        )?;
-        let attachments = attachments.finish(File::create_new(root.join("attachments.jsonl"))?)?;
-        let messages = match content {
-            Some(thread) => thread.join().expect("content writer panicked")?,
-            None => write_content()?,
-        };
-        Ok((messages, attachments))
-    })?;
+        attachments,
+    } = write_all(path, &run_id, &pst_id, root, deduplicate, jobs)?;
     let limits: Vec<_> = issues
         .iter()
         .filter(|x| x.code.ends_with("_limit_reached"))
@@ -273,14 +306,14 @@ pub(crate) fn run(
         "run_id": run_id,
         "pst_id": pst_id,
         "messages": messages,
-        "eml_files": emitted.into_inner(),
-        "skipped_messages": skipped.into_inner(),
-        "unavailable_messages": unavailable.into_inner(),
-        "attachment_files": attachment_count.files,
+        "eml_files": emitted,
+        "skipped_messages": skipped,
+        "unavailable_messages": unavailable,
+        "attachment_files": attachments.files,
         "deduplicate_attachments": deduplicate,
-        "attachment_files_reused": attachment_count.reused,
-        "attachment_bytes_saved": attachment_count.bytes_saved,
-        "attachment_records": attachment_count.records,
+        "attachment_files_reused": attachments.reused,
+        "attachment_bytes_saved": attachments.bytes_saved,
+        "attachment_records": attachments.records,
         "limits": limits,
     });
     fs::write(
@@ -306,8 +339,6 @@ pub(crate) fn run(
         fs::rename(root, output)?;
     }
     let _ = staging.keep();
-    // The command exits next. Freeing the rows first only delays it.
-    std::mem::forget(content);
     Ok(summary)
 }
 
@@ -320,8 +351,8 @@ mod tests {
         "/tests/fixtures/upstream/tika-testPST.pst"
     );
 
-    fn stream(root: &Path, jobs: usize) -> PstdResult<Vec<StatusRecord>> {
-        stream_files(FIXTURE, "run", "pst", root, &Collected::new(false), jobs)
+    fn write(root: &Path, jobs: usize) -> PstdResult<Written> {
+        write_all(FIXTURE, "run", "pst", root, false, jobs)
     }
 
     #[test]
@@ -329,15 +360,22 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         for jobs in [1, 8] {
             let root = tmp.path().join(jobs.to_string());
-            let error = stream(&root, jobs)
+            let error = write(&root, jobs)
                 .map(drop)
                 .expect_err("a missing directory must fail");
             assert!(!error.to_string().contains("file writer stopped"));
 
             fs::create_dir_all(root.join("eml")).unwrap();
-            stream(&root, jobs).unwrap();
+            write(&root, jobs).unwrap();
             assert!(fs::read_dir(root.join("eml")).unwrap().count() > 1);
-            let error = stream(&root, jobs)
+            for rows in [
+                "email_content.ndjson",
+                "message_status.ndjson",
+                "attachments.jsonl",
+            ] {
+                fs::remove_file(root.join(rows)).unwrap();
+            }
+            let error = write(&root, jobs)
                 .map(drop)
                 .expect_err("existing message files must fail");
             assert!(error.to_string().contains("ambiguous message ID"));
