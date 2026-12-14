@@ -50,7 +50,7 @@ impl<K: Ord> SortedRows<K> {
     }
 
     /// Rows in key order.
-    pub fn sorted<'a>(batches: &'a [RowBatch<K>]) -> Vec<(&'a K, &'a [u8])> {
+    pub fn sorted(batches: &[RowBatch<K>]) -> Vec<(&K, &[u8])> {
         let mut rows = Vec::with_capacity(batches.iter().map(|batch| batch.rows.len()).sum());
         for batch in batches {
             let mut start = 0;

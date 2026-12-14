@@ -150,7 +150,7 @@ mod tests {
 
     impl QueuedFile for Fake<'_> {
         fn goes_first(&self) -> bool {
-            self.size % 2 == 0
+            self.size > 1
         }
 
         fn size(&self) -> usize {

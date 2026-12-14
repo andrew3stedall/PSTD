@@ -63,12 +63,20 @@ The default worker limit is the available CPU count capped at eight. The
 accepted range is 1–64. Small inputs use fewer workers. Workers share the
 file reader and immutable indexes, take messages in batches of 32, and join in
 source order before resolving embedded children. Platforms without positional
-reads decode serially. With more than one worker, each batch's EML files are
-rendered as soon as it is decoded and passed through a queue of at most 256
-messages to two writer threads, which mostly wait on the filesystem and are in
-addition to the worker limit. NDJSON and external attachments are written
-concurrently after decoding. Decoded records and payloads are still held in memory. Worker
-limits do not impose a fixed memory ceiling.
+reads decode serially. Each worker finishes its batch: it renders the EML files,
+formats the NDJSON rows, hands attachments over for writing and frees the decoded
+records. Only the formatted rows stay in memory until every message has been
+decoded, because they are written in message order.
+
+With more than one worker, files pass through a queue of at most 64 MiB (or one
+larger file) to separate writer threads, in addition to the worker limit. EML
+files waiting in the queue are created before attachment files. Btrfs gets one
+writer thread, because threads creating files there wait for the same index
+locks. Other filesystems get two. NDJSON is written while the last files are
+created. Worker limits do not impose a fixed memory ceiling.
+
+On x86-64 processors with AVX2 but no SHA instructions, body and attachment
+digests are computed eight at a time. Other processors hash one at a time.
 
 ### Measured results
 
@@ -167,6 +175,40 @@ performed alike within that variation.
 
 Exports matched 7977827 byte for byte, after normalizing run IDs, for these
 mailboxes and the public fixtures in both modes with 1, 2, 3, 8 and 16 workers.
+
+### Less CPU work per message (#654)
+
+Decoding reuses verified blocks and parsed indexes within a message instead of
+reading them again, batches are finished inside their worker, and digests are
+computed in groups. Same machine, worker count and mailboxes as above, with
+medians of 11 interleaved runs against 838658d:
+
+| Mailbox | Mode | tmpfs before | After | Btrfs before | After | Peak memory before | After |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 16k messages, ordinary mix | Default | 0.86 s | 0.55 s | 1.29 s | 1.21 s | 289 MB | 222 MB |
+| 16k messages, ordinary mix | `--deduplicate-attachments` | 0.87 s | 0.55 s | 1.30 s | 0.99 s | 290 MB | 224 MB |
+| 16k messages, 39% duplicate | Default | 0.86 s | 0.51 s | 1.37 s | 1.30 s | 274 MB | 208 MB |
+| 16k messages, 39% duplicate | `--deduplicate-attachments` | 0.97 s | 0.53 s | 1.36 s | 0.99 s | 274 MB | 210 MB |
+| 2k messages, 99% duplicate | Default | 0.40 s | 0.25 s | 0.44 s | 0.52 s | 62 MB | 34 MB |
+| 2k messages, 99% duplicate | `--deduplicate-attachments` | 0.32 s | 0.21 s | 0.34 s | 0.25 s | 62 MB | 37 MB |
+
+Peak memory is the Btrfs figure. Other work on the machine moves Btrfs medians
+by 0.1–0.3 s between sessions. In two other sessions the 99% duplicate mailbox
+in default mode took 0.46 s against 0.40–0.43 s before, so it is level or
+slightly slower there.
+
+With one worker on tmpfs, medians of three runs fell from 2.74 s to 1.63 s
+(ordinary mix), 2.64 s to 1.54 s (39% duplicate) and 0.71 s to 0.49 s (99%
+duplicate). User-space instructions fell by 43–48%.
+
+Decoding the 16,000-message mailboxes takes about 0.5 s. On this Btrfs disk one
+thread needs 0.6–0.9 s merely to create their 20,600 files with the contents
+already in memory, so less decoding work has little further effect there.
+
+Exports matched 7977827 byte for byte, after normalizing run IDs, for these
+mailboxes, the public fixtures and a PST without messages, in both modes with 1,
+2, 3, 8 and 16 workers. Canonical `extract` archives matched 838658d apart from
+run IDs and timing.
 
 ### Repeat the measurement
 

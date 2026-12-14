@@ -536,7 +536,7 @@ mod tests {
                 bytes.to_vec(),
             )
         };
-        let mut payloads = vec![
+        let mut payloads = [
             make("a", "first.txt", b"same"),
             make("b", "second.bin", b"same"),
             make("c", "first.txt", b"diff"),
