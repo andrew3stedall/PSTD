@@ -181,10 +181,10 @@ mailboxes and the public fixtures in both modes with 1, 2, 3, 8 and 16 workers.
 ### Less CPU work per message (#654)
 
 Decoding reuses verified blocks and parsed indexes within a message instead of
-reading reading them again, batches are finished inside their worker, digests are
-computed in groups, and NDJSON and EML text is written straight into its buffer. are finished inside their worker, and digests are
-computed in groups. Same machine, worker count and mailboxes as above, with
-medians of 11 interleaved runs against 838658d:
+reading them again, batches are finished inside their worker, digests are
+computed in groups, and NDJSON and EML text is written straight into its buffer.
+Same machine, worker count and mailboxes as above, with medians of 11 interleaved
+runs against 838658d:
 
 | Mailbox | Mode | tmpfs before | After | Btrfs before | After | Peak memory before | After |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -204,8 +204,8 @@ With one worker on tmpfs, medians of three runs fell from 2.45 s to 1.30 s
 (ordinary mix), 2.48 s to 1.24 s (39% duplicate) and 0.67 s to 0.45 s (99%
 duplicate). User-space instructions fell by 54–56%.
 
-Decoding the 16,000-message mailboxes takes about 0.4–0.5 s. On this Btrfs disk one
-thread needs 0.6–0.9 s merely to create their 20,600 files with the contents
+Decoding the 16,000-message mailboxes takes about 0.4–0.5 s. On this Btrfs disk
+one thread needs 0.6–0.9 s merely to create their 20,600 files with the contents
 already in memory, so less decoding work has little further effect there.
 
 Exports matched 7977827 byte for byte, after normalizing run IDs, for these
