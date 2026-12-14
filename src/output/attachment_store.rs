@@ -1,5 +1,6 @@
 //! Retrieval of disk-materialized attachment bytes by stable attachment ID.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
@@ -26,9 +27,20 @@ pub fn write_disk_attachments(
 ) -> PstdResult<(Vec<u8>, usize)> {
     let root = extraction_root.as_ref();
     let mut manifest = Vec::new();
-    let count = write_disk_rows(root, records, payloads, &mut manifest)?;
+    let count = write_disk_rows(root, records, payloads, &mut manifest, false)?;
     fs::write(root.join("attachments.jsonl"), &manifest)?;
-    Ok((manifest, count))
+    Ok((manifest, count.files))
+}
+
+#[derive(Default)]
+pub(crate) struct StorageCounts {
+    pub files: usize,
+    pub reused: usize,
+    pub bytes_saved: u64,
+}
+
+fn shared_path(hash: &str) -> String {
+    format!("attachments/sha256/{hash}")
 }
 
 /// Stream the manifest for staged exports without retaining another mailbox-sized buffer.
@@ -37,7 +49,8 @@ pub(crate) fn write_disk_rows(
     records: &[AttachmentRecord],
     payloads: &[AttachmentPayload],
     mut manifest: impl Write,
-) -> PstdResult<usize> {
+    deduplicate: bool,
+) -> PstdResult<StorageCounts> {
     let index = crate::output::attachment_index::AttachmentIndex::new(records, payloads);
     let mut used_paths = std::collections::BTreeSet::new();
     let mut used_ids = std::collections::BTreeSet::new();
@@ -60,21 +73,47 @@ pub(crate) fn write_disk_rows(
             PstdError::OutputWrite(format!("{reason}: {}", record.attachment_key))
         })?;
     }
-    let mut materialized_count = 0usize;
+    let mut counts = StorageCounts::default();
+    // Only index bytes after validation and a successful write in this run.
+    let mut stored = HashMap::<&str, &[u8]>::new();
     for record in &index.records {
-        let relative_path = safe_relative_path(&record.archive_path)?;
         let payload = index.payload(&record.attachment_key).map_err(|reason| {
             PstdError::OutputWrite(format!("{reason}: {}", record.attachment_key))
         })?;
         let (materialized_path, status) = match payload {
-            Some(payload) if payload_matches_record(payload, record) => {
-                let path = root.join(&relative_path);
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
+            Some(payload) if payload_identity_matches(payload, record) => {
+                let prior = stored.get(record.sha256.as_str()).copied();
+                if prior == Some(payload.bytes.as_slice()) {
+                    // Exact equality with a verified payload also validates this hash.
+                    counts.reused += 1;
+                    counts.bytes_saved += record.size_bytes;
+                    (Some(shared_path(&record.sha256)), "attachment_file_reused")
+                } else if sha256_hex(&payload.bytes) != record.sha256 {
+                    (None, "attachment_payload_integrity_failed")
+                } else if prior.is_some() {
+                    return Err(PstdError::OutputWrite(
+                        "different attachment bytes share a verified SHA-256".into(),
+                    ));
+                } else {
+                    let relative = if deduplicate {
+                        if stored.is_empty() {
+                            fs::create_dir_all(root.join("attachments/sha256"))?;
+                        }
+                        let path = shared_path(&record.sha256);
+                        fs::File::create_new(root.join(&path))?.write_all(&payload.bytes)?;
+                        stored.insert(&record.sha256, &payload.bytes);
+                        path
+                    } else {
+                        let path = root.join(&record.archive_path);
+                        if let Some(parent) = path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(path, &payload.bytes)?;
+                        record.archive_path.clone()
+                    };
+                    counts.files += 1;
+                    (Some(relative), "attachment_file_emitted")
                 }
-                fs::write(&path, &payload.bytes)?;
-                materialized_count += 1;
-                (Some(record.archive_path.clone()), "attachment_file_emitted")
             }
             Some(_) => (None, "attachment_payload_integrity_failed"),
             None => (None, "attachment_payload_unavailable"),
@@ -100,7 +139,7 @@ pub(crate) fn write_disk_rows(
         manifest.write_all(b"\n")?;
     }
     manifest.flush()?;
-    Ok(materialized_count)
+    Ok(counts)
 }
 
 /// Retrieve an attachment from a disk-materialized extraction by its stable
@@ -153,15 +192,29 @@ pub fn retrieve_attachment_by_id(
                     "attachment manifest contains duplicate attachment ID: {attachment_id}"
                 )));
             }
-            found = Some(record);
+            // Canonical archives omit materialized_path. An explicit null in a
+            // disk manifest means no payload, even if a stale logical path exists.
+            let row: serde_json::Value = serde_json::from_str(&line)?;
+            let location = match row.get("materialized_path") {
+                None => Some(record.archive_path.clone()),
+                Some(value) => value.as_str().map(str::to_owned),
+            };
+            found = Some((record, location));
         }
     }
-    let record = found.ok_or_else(|| {
+    let (record, location) = found.ok_or_else(|| {
         PstdError::SourceOpen(format!(
             "attachment ID not found in manifest: {attachment_id}"
         ))
     })?;
-    let relative_path = safe_relative_path(&record.archive_path)?;
+    let location =
+        location.ok_or_else(|| PstdError::SourceOpen("attachment is not materialized".into()))?;
+    if location != record.archive_path && location != shared_path(&record.sha256) {
+        return Err(PstdError::OutputWrite(
+            "unexpected attachment location".into(),
+        ));
+    }
+    let relative_path = safe_relative_path(&location)?;
     let path = root.join(relative_path);
     let bytes = fs::read(&path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -205,12 +258,13 @@ fn safe_relative_path(path: &str) -> PstdResult<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-fn payload_matches_record(payload: &AttachmentPayload, record: &AttachmentRecord) -> bool {
+fn payload_identity_matches(payload: &AttachmentPayload, record: &AttachmentRecord) -> bool {
     payload.record.message_key == record.message_key
         && payload.record.attachment_key == record.attachment_key
         && payload.record.archive_path == record.archive_path
         && payload.bytes.len() as u64 == record.size_bytes
-        && sha256_hex(&payload.bytes) == record.sha256
+        && payload.record.sha256 == record.sha256
+        && payload.record.size_bytes == record.size_bytes
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -252,5 +306,79 @@ mod tests {
             retrieve_attachment_by_id(directory.path(), &payload.record.attachment_key).unwrap();
         assert_eq!(retrieved.record.message_key, "msg_1");
         assert_eq!(retrieved.bytes, b"pdf bytes");
+    }
+
+    #[test]
+    fn shared_bytes_keep_distinct_ids_names_and_owners() {
+        let root = tempdir().unwrap();
+        let make = |message: &str, filename: &str, bytes: &[u8]| {
+            attachment_payload(
+                message,
+                0,
+                AttachmentMetadata {
+                    filename_original: Some(filename.to_string()),
+                    ..Default::default()
+                },
+                bytes.to_vec(),
+            )
+        };
+        let mut payloads = vec![
+            make("a", "first.txt", b"same"),
+            make("b", "second.bin", b"same"),
+            make("c", "first.txt", b"diff"),
+            make("d", "empty", b""),
+            make("e", "empty", b""),
+            make("f", "bad", b"same"),
+        ];
+        let mut records: Vec<_> = payloads.iter().map(|p| p.record.clone()).collect();
+        records.push(make("g", "missing", b"same").record);
+        // Keep the declared digest and size of the verified file but corrupt its bytes.
+        payloads[5].bytes[0] ^= 1;
+        let mut manifest = Vec::new();
+        let counts =
+            super::write_disk_rows(root.path(), &records, &payloads, &mut manifest, true).unwrap();
+        assert_eq!((counts.files, counts.reused, counts.bytes_saved), (3, 2, 4));
+        let rows: Vec<serde_json::Value> = std::str::from_utf8(&manifest)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[0]["materialized_path"], rows[1]["materialized_path"]);
+        assert_ne!(rows[0]["materialized_path"], rows[2]["materialized_path"]);
+        assert_eq!(rows[1]["materialization_status"], "attachment_file_reused");
+        assert_eq!(
+            rows[5]["materialization_status"],
+            "attachment_payload_integrity_failed"
+        );
+        assert_eq!(
+            rows[6]["materialization_status"],
+            "attachment_payload_unavailable"
+        );
+        let path = root.path().join("attachments.jsonl");
+        std::fs::write(&path, &manifest).unwrap();
+        for payload in &payloads[..5] {
+            let got =
+                retrieve_attachment_by_id(root.path(), &payload.record.attachment_key).unwrap();
+            assert_eq!(got.bytes, payload.bytes);
+            assert_eq!(got.record.message_key, payload.record.message_key);
+            assert_eq!(
+                got.record.filename_original,
+                payload.record.filename_original
+            );
+        }
+        for i in [5, 6] {
+            assert!(rows[i]["materialized_path"].is_null());
+            let stale = root.path().join(&records[i].archive_path);
+            std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+            std::fs::write(stale, b"same").unwrap();
+            assert!(retrieve_attachment_by_id(root.path(), &records[i].attachment_key).is_err());
+        }
+        let shared = root
+            .path()
+            .join(rows[0]["materialized_path"].as_str().unwrap());
+        std::fs::write(shared, b"oops").unwrap();
+        for record in &records[..2] {
+            assert!(retrieve_attachment_by_id(root.path(), &record.attachment_key).is_err());
+        }
     }
 }

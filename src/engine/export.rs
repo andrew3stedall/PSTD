@@ -135,7 +135,12 @@ fn write_mail(root: &Path, m: &MetadataExtractionOutput, jobs: usize) -> PstdRes
     Ok(counts)
 }
 
-pub(crate) fn run(input: &Path, output: &Path, jobs: usize) -> PstdResult<serde_json::Value> {
+pub(crate) fn run(
+    input: &Path,
+    output: &Path,
+    jobs: usize,
+    deduplicate: bool,
+) -> PstdResult<serde_json::Value> {
     if output.symlink_metadata().is_ok() {
         return Err(PstdError::InvalidConfig(
             "output must be a new directory".into(),
@@ -166,6 +171,7 @@ pub(crate) fn run(input: &Path, output: &Path, jobs: usize) -> PstdResult<serde_
             &m.attachments,
             &m.attachment_payloads,
             writer(&root.join("attachments.jsonl"))?,
+            deduplicate,
         )
     };
     let (mail_count, attachment_count) = thread::scope(|scope| -> PstdResult<_> {
@@ -195,7 +201,10 @@ pub(crate) fn run(input: &Path, output: &Path, jobs: usize) -> PstdResult<serde_
         "eml_files": mail_count.emitted,
         "skipped_messages": mail_count.skipped,
         "unavailable_messages": mail_count.unavailable,
-        "attachment_files": attachment_count,
+        "attachment_files": attachment_count.files,
+        "deduplicate_attachments": deduplicate,
+        "attachment_files_reused": attachment_count.reused,
+        "attachment_bytes_saved": attachment_count.bytes_saved,
         "attachment_records": m.attachments.len(),
         "limits": limits,
     });
