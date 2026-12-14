@@ -47,9 +47,10 @@ fn resolve_value(
     limits: ParserLimits,
 ) -> Option<Vec<u8>> {
     let hnid = hnid?;
+    // A heap ID cannot serve as a subnode reference.
     if hnid & 0x1f == 0 {
         return None;
-    } // Invalid heap ID, not a subnode.
+    }
     let bid = find_data_bid(root?, hnid, reader, bbt, limits)?;
     Some(
         load_attachment_data_payload(reader, bbt, bid, None, limits)
@@ -73,7 +74,7 @@ pub(crate) fn owning_subnode_root(
         let Some(entries) = bytes.get(8..8 + count * 24) else {
             continue;
         };
-        for entry in entries.chunks_exact(24) {
+        for entry in entries.as_chunks::<24>().0 {
             if entry[8..16] == block.block_id.0.to_le_bytes() {
                 // A zero sub-BID is still an owner for ambiguity checks.
                 if owner.is_some() {
@@ -115,8 +116,9 @@ impl RootLeaf {
         if count == 0 {
             return None;
         }
-        let mut entries = Vec::with_capacity(count.min((bytes.len() - 8) / 24));
-        for entry in bytes.get(8..8 + count * 24)?.chunks_exact(24) {
+        let records = bytes.get(8..8 + count * 24)?.as_chunks::<24>().0;
+        let mut entries = Vec::with_capacity(records.len());
+        for entry in records {
             let word =
                 |i: usize| u64::from_le_bytes(entry[i..i + 8].try_into().expect("8 byte field"));
             entries.push((word(0), BlockId(word(8)), BlockId(word(16))));
@@ -329,6 +331,26 @@ mod tests {
             b"other"
         );
         bbt.entries[0].size -= 1;
+        assert_eq!(find_subnode_entry(root, 0x31f, &scoped, &bbt, limits), None);
+    }
+
+    #[test]
+    fn truncated_leaf_can_supply_layout_evidence_but_never_a_typed_reference() {
+        let mut entries = leaf(&[(0x31f, 0x200)]);
+        entries[2] = 2;
+        let (file, bbt) = fixture(&[(0x102, entries), (0x200, b"data".to_vec())]);
+        let reader = PstByteReader::open(file.path()).unwrap();
+        let root = BlockId(0x102);
+        let limits = ParserLimits::default();
+        let reference = crate::pst::subnodes::SubnodeReference {
+            node_id: crate::pst::primitives::NodeId(1),
+            subnode_block_id: root,
+            status: String::new(),
+        };
+        let scoped = reader.for_message(&bbt, Some(&reference), limits);
+        let blocks = scoped.message_blocks().unwrap();
+        assert_eq!(blocks.loaded().payloads.len(), 2);
+        assert!(blocks.root_leaf.is_none());
         assert_eq!(find_subnode_entry(root, 0x31f, &scoped, &bbt, limits), None);
     }
 

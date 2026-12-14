@@ -402,6 +402,50 @@ mod tests {
     }
 
     #[test]
+    fn attachment_projection_moves_binary_and_preserves_embedded_family_evidence() {
+        use super::{HeapKey, HeapProperties, HeapProperty};
+        use crate::pst::mapi::{MapiValue, PR_ATTACH_DATA_BIN, PR_ATTACH_METHOD};
+        use crate::pst::property_context::attachment_properties;
+        for (method, archive) in [(1i32, false), (1, true), (5, false)] {
+            let bytes = vec![0xab; 1024];
+            let allocation = bytes.as_ptr();
+            let heap = HeapProperties {
+                header: super::BthHeader {
+                    key_size: 4,
+                    value_size: 6,
+                    entry_count: 2,
+                    root_allocation: 0,
+                },
+                entries: vec![
+                    HeapProperty {
+                        key: HeapKey::Tag(PR_ATTACH_METHOD),
+                        value: std::borrow::Cow::Owned(method.to_le_bytes().to_vec()),
+                        unresolved_hnid: None,
+                    },
+                    HeapProperty {
+                        key: HeapKey::Tag(PR_ATTACH_DATA_BIN),
+                        value: std::borrow::Cow::Owned(bytes),
+                        unresolved_hnid: None,
+                    },
+                ],
+            };
+            let context = attachment_properties(heap, None, archive).unwrap();
+            let value = context.value(PR_ATTACH_DATA_BIN).unwrap();
+            let Some(MapiValue::Binary(decoded)) = &value.decoded else {
+                panic!("binary value missing")
+            };
+            if archive || method == 5 {
+                assert_eq!(&value.raw, decoded);
+                assert!(!value.name.is_empty());
+            } else {
+                assert!(value.raw.is_empty());
+                assert!(value.name.is_empty());
+                assert_eq!(decoded.as_ptr(), allocation);
+            }
+        }
+    }
+
+    #[test]
     fn parses_legacy_flat_bth_entries() {
         let mut body = Vec::new();
         body.push(4);
