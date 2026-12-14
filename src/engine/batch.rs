@@ -236,7 +236,7 @@ fn execute_batch_items(config: &BatchConfig, pst_paths: &[PathBuf]) -> Vec<Batch
             let result = run_batch_item(config, pst_path, &item_output);
             let failed = result.status == "failed";
             results.push(result);
-            if failed {
+            if failed && !config.continue_on_error {
                 break;
             }
         }

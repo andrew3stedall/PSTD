@@ -1,6 +1,20 @@
 # Unreleased
 
-_Last reviewed: 14 December 2026._
+_Last reviewed: 15 December 2026._
+
+## Damaged and incomplete files stop with an error (#656)
+
+`pstd export-files` and `pstd extract` now exit with an error when the node or block
+index of a PST cannot be read, or when the file ends before it. They used to report
+a finished run without any messages. `extract` stops even with
+`--continue-on-error`, because nothing else in the file can be found. `pstd batch`
+reports such a file as failed, exits with code 1 and continues with the next file.
+
+`pstd batch` with one worker also stopped after any failed file although
+`--continue-on-error` is the default. It now continues, as it already did with more
+workers.
+
+An index that is only partly damaged is still used for what can be read.
 
 ## Less CPU work in extraction (#654)
 
@@ -9,10 +23,6 @@ _Last reviewed: 14 December 2026._
 tmpfs, and in 0.9–1.1 s instead of 1.1–1.3 s on Btrfs, where creating the files
 is now the limit. Output bytes, paths and order are unchanged. See
 [the export guide](../operations/direct-export.md).
-
-Fixed an error introduced by the change to write EML files while decoding: a PST
-without any indexed nodes failed with `message was not rendered` instead of
-exporting its status row.
 
 ## EML files written while decoding (#652)
 
