@@ -8,6 +8,7 @@
 //!
 //! The reader fails closed: a table whose heap, row index, row matrix or
 //! column layout disagree yields an error and no rows.
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::error::{PstdError, PstdResult};
@@ -183,6 +184,17 @@ impl TcTable {
         row: &TcRow,
         tag: u32,
     ) -> PstdResult<Option<Vec<u8>>> {
+        Ok(self.cell_bytes(source, row, tag)?.map(Cow::into_owned))
+    }
+
+    // Strings can decode heap allocations in place. Subnode payloads still
+    // own their data and pass through the full tree and integrity checks.
+    fn cell_bytes(
+        &self,
+        source: TcSource<'_>,
+        row: &TcRow,
+        tag: u32,
+    ) -> PstdResult<Option<Cow<'_, [u8]>>> {
         let Some(cell) = self.cell(row, tag) else {
             return Ok(None);
         };
@@ -191,10 +203,10 @@ impl TcTable {
                 .map_err(|_| parse_error("variable-size table cell is not a 4-byte reference"))?,
         );
         if hnid == 0 {
-            return Ok(Some(Vec::new()));
+            return Ok(Some(Cow::Borrowed(&[])));
         }
         if hnid & 0x1f == 0 {
-            return Ok(Some(heap_allocation(&self.heap, hnid)?.to_vec()));
+            return Ok(Some(Cow::Borrowed(heap_allocation(&self.heap, hnid)?)));
         }
         let (data_bid, _) = self
             .subnode_root
@@ -204,7 +216,7 @@ impl TcTable {
             .ok_or_else(|| parse_error(format!("table cell subnode 0x{hnid:x} not found")))?;
         let payload =
             load_attachment_data_payload(source.reader, source.bbt, data_bid, None, source.limits)?;
-        Ok(Some(payload.bytes))
+        Ok(Some(Cow::Owned(payload.bytes)))
     }
 
     /// A string cell by property id, whichever string type the column uses.
@@ -217,17 +229,14 @@ impl TcTable {
         decode_string8: impl Fn(&[u8]) -> String,
     ) -> PstdResult<Option<String>> {
         let base = u32::from(property_id) << 16;
-        if let Some(raw) = self.bytes(source, row, base | PTYP_STRING)? {
+        if let Some(raw) = self.cell_bytes(source, row, base | PTYP_STRING)? {
             if raw.len() % 2 != 0 {
                 return Err(parse_error("UTF-16 table cell has an odd length"));
             }
-            let units: Vec<u16> = (0..raw.len() / 2)
-                .map(|index| u16::from_le_bytes([raw[2 * index], raw[2 * index + 1]]))
-                .collect();
-            return Ok(Some(String::from_utf16_lossy(&units)));
+            return Ok(Some(crate::pst::mapi::utf16le_lossy(&raw, false)));
         }
         Ok(self
-            .bytes(source, row, base | PTYP_STRING8)?
+            .cell_bytes(source, row, base | PTYP_STRING8)?
             .map(|raw| decode_string8(&raw)))
     }
 }
@@ -250,17 +259,9 @@ fn u32_at(bytes: &[u8], offset: usize) -> PstdResult<u32> {
         .ok_or_else(|| parse_error("table heap field outside its block"))
 }
 
-fn is_ansi(source: TcSource<'_>) -> PstdResult<bool> {
-    let version = source.reader.read_at(10, 2)?;
-    Ok(matches!(
-        u16::from_le_bytes([version[0], version[1]]),
-        14 | 15
-    ))
-}
-
 /// Load the leaf data blocks of a data tree, one buffer per block, in order.
 pub(crate) fn load_data_blocks(source: TcSource<'_>, root: BlockId) -> PstdResult<Vec<Vec<u8>>> {
-    let bid_width = if is_ansi(source)? { 4 } else { 8 };
+    let bid_width = source.reader.bid_width()?;
     let mut blocks = Vec::new();
     let mut seen = HashSet::new();
     append_data_blocks(source, root, bid_width, 0, &mut seen, &mut blocks)?;
@@ -586,6 +587,19 @@ mod tests {
         );
         let fixture = Fixture::new(&[(0x10, heap)]);
         let table = read_table(fixture.source(), BlockId(0x10), None).unwrap();
+
+        assert!(matches!(
+            table
+                .cell_bytes(fixture.source(), &table.rows[0], TAG_NAME)
+                .unwrap(),
+            Some(std::borrow::Cow::Borrowed(_))
+        ));
+        assert_eq!(
+            table
+                .bytes(fixture.source(), &table.rows[0], TAG_NAME)
+                .unwrap(),
+            Some(utf16("Ada"))
+        );
 
         // Row-matrix order, not key order.
         assert_eq!(table.rows[0].row_id, 9);

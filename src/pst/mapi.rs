@@ -676,21 +676,40 @@ pub fn decode_value(value_type: MapiValueType, raw: &[u8]) -> PstdResult<MapiVal
     decode_value_with_fallback(value_type, raw, None)
 }
 
-#[allow(clippy::chunks_exact_to_as_chunks)]
+/// Decode complete little-endian units directly into the output string.
+/// PC strings end at NUL. Table cells use their exact length, including NULs.
+pub(crate) fn utf16le_lossy(raw: &[u8], nul_terminated: bool) -> String {
+    let (pairs, _) = raw.as_chunks::<2>();
+    let mut text = String::with_capacity(pairs.len().min(4096));
+    for (index, &[lo, hi]) in pairs.iter().enumerate() {
+        if hi != 0 || !lo.is_ascii() {
+            // The prefix contains only ASCII, so no pending surrogate can
+            // straddle this boundary. Let the standard decoder handle the rest.
+            let units = pairs[index..]
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .take_while(|unit| !nul_terminated || *unit != 0);
+            text.extend(
+                char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
+            );
+            break;
+        }
+        if nul_terminated && lo == 0 {
+            break;
+        }
+        text.push(char::from(lo));
+    }
+    text
+}
+
 pub fn decode_value_with_fallback(
     value_type: MapiValueType,
     raw: &[u8],
     fallback_charset: Option<&str>,
 ) -> PstdResult<MapiValue> {
     match value_type {
-        MapiValueType::String => {
-            let utf16: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-                .take_while(|value| *value != 0)
-                .collect();
-            Ok(MapiValue::String(String::from_utf16_lossy(&utf16)))
-        }
+        MapiValueType::String => Ok(MapiValue::String(utf16le_lossy(raw, true))),
         MapiValueType::String8 => Ok(MapiValue::String(
             decode_string8_with_status(raw, fallback_charset).0,
         )),
@@ -809,6 +828,29 @@ mod tests {
         MapiValue, MapiValueType, PR_ATTACH_DATA_OBJ, PR_BODY_A, PR_INTERNET_CPID,
         PR_MESSAGE_CODEPAGE, PR_SUBJECT, PR_SUBJECT_A,
     };
+
+    #[test]
+    fn utf16_preserves_lossy_surrogates_bom_and_each_sources_nul_policy() {
+        for units in [
+            [0x41u16, 0, 0x42, 0x43],
+            [0x41, 0xd83d, 0xde80, 0],
+            [0xd83d, 0, 0xde80, 0x41],
+            [0xfeff, 0x4e16, 0x754c, 0xd800],
+            [0x41, 0x80, 0xdc00, 0x42],
+        ] {
+            let mut raw: Vec<u8> = units.iter().copied().flat_map(u16::to_le_bytes).collect();
+            assert_eq!(
+                super::utf16le_lossy(&raw, false),
+                String::from_utf16_lossy(&units)
+            );
+            raw.push(0xff); // An incomplete final PC unit is ignored, as before.
+            let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+            assert_eq!(
+                super::utf16le_lossy(&raw, true),
+                String::from_utf16_lossy(&units[..end])
+            );
+        }
+    }
 
     #[test]
     fn property_def_returns_the_first_definition_of_every_selected_tag() {

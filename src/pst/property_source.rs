@@ -92,12 +92,7 @@ pub(crate) fn find_subnode_entry(
     bbt: &BbtIndex,
     limits: ParserLimits,
 ) -> Option<(BlockId, Option<BlockId>)> {
-    let version = reader.read_at(10, 2).ok()?;
-    let width = if matches!(u16::from_le_bytes(version.try_into().ok()?), 14 | 15) {
-        4
-    } else {
-        8
-    };
+    let width = reader.bid_width().ok()?;
     let header = if width == 4 { 4 } else { 8 };
     let mut pending = vec![(root, 0)];
     let mut seen = HashSet::new();

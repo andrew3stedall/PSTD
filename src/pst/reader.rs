@@ -25,6 +25,7 @@ pub struct PstByteReader {
     file_size: u64,
     limits: InputLimits,
     crypt_method: OnceLock<u8>,
+    bid_width: OnceLock<usize>,
     unicode_block_trailers: OnceLock<bool>,
 }
 
@@ -56,6 +57,7 @@ impl PstByteReader {
             file_size,
             limits: *limits,
             crypt_method: OnceLock::new(),
+            bid_width: OnceLock::new(),
             unicode_block_trailers: OnceLock::new(),
         })
     }
@@ -100,6 +102,20 @@ impl PstByteReader {
         let mut buf = vec![0; len];
         read_exact_at(&self.file, &mut buf, offset)?;
         Ok(buf)
+    }
+
+    /// Table data trees and subnode lookups both use the full two-byte
+    /// version. Like the BBT, it is fixed for the lifetime of this reader.
+    pub(crate) fn bid_width(&self) -> PstdResult<usize> {
+        if let Some(width) = self.bid_width.get() {
+            return Ok(*width);
+        }
+        let version = self.read_at(crate::pst::header::PST_INDEX_TYPE_OFFSET as u64, 2)?;
+        let width = match u16::from_le_bytes([version[0], version[1]]) {
+            14 | 15 => 4,
+            _ => 8,
+        };
+        Ok(*self.bid_width.get_or_init(|| width))
     }
 
     /// Returns the header crypt method, reading it with `load` only on first use.
@@ -182,6 +198,23 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::PstByteReader;
+
+    #[test]
+    fn bid_width_uses_the_full_version_and_never_caches_failed_reads() {
+        for (version, expected) in [(14u16, 4), (15, 4), (23, 8), (0x010e, 8)] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let mut bytes = vec![0; 10];
+            bytes.extend(version.to_le_bytes());
+            std::fs::write(file.path(), bytes).unwrap();
+            let reader = PstByteReader::open(file.path()).unwrap();
+            assert_eq!(reader.bid_width().unwrap(), expected);
+            assert_eq!(reader.bid_width.get(), Some(&expected));
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let reader = PstByteReader::open(file.path()).unwrap();
+        assert!(reader.bid_width().is_err());
+        assert!(reader.bid_width.get().is_none());
+    }
 
     #[test]
     fn positional_reads_are_independent_and_bounded() {
