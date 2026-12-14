@@ -11,7 +11,7 @@ use pstd::output::headers::{
 use pstd::output::metadata::{AttachmentRecord, BodyRecord, MessageRecord, RecipientRecord};
 use pstd::pst::attachments::{AttachmentMetadata, AttachmentPayload};
 use pstd::pst::messages::BodyPayload;
-use sha2::{Digest, Sha256};
+use pstd::pst::payload_bytes::PayloadBytes;
 
 const LZFU_MAGIC: u32 = 0x7546_5a4c;
 const MELA_MAGIC: u32 = 0x414c_454d;
@@ -296,14 +296,14 @@ fn payload_matches_record(payload: &AttachmentPayload, record: &AttachmentRecord
         && payload.record.attachment_key == record.attachment_key
         && payload.record.archive_path == record.archive_path
         && record.size_bytes == payload.bytes.len() as u64
-        && record.sha256 == sha256_hex(&payload.bytes)
+        && record.sha256 == payload.bytes.sha256()
         && payload.record.size_bytes == payload.bytes.len() as u64
-        && payload.record.sha256 == sha256_hex(&payload.bytes)
+        && payload.record.sha256 == payload.bytes.sha256()
 }
 
 struct PendingExternalAttachment {
     relative_path: PathBuf,
-    bytes: Vec<u8>,
+    bytes: PayloadBytes,
 }
 
 fn plan_external_attachments(
@@ -857,7 +857,7 @@ fn attachments_are_valid(attachments: &[AttachmentPayload]) -> bool {
 
 fn payload_is_valid(attachment: &AttachmentPayload) -> bool {
     attachment.record.size_bytes == attachment.bytes.len() as u64
-        && attachment.record.sha256 == sha256_hex(&attachment.bytes)
+        && attachment.record.sha256 == attachment.bytes.sha256()
 }
 
 fn push_attachment_part(output: &mut String, attachment: &AttachmentPayload) -> Option<()> {
@@ -948,12 +948,6 @@ fn base64_lines(bytes: &[u8]) -> String {
         lines.push_str("\r\n");
     }
     lines
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    pstd::hexenc::encode(hasher.finalize())
 }
 
 fn push_part(output: &mut String, content_type: &str, body: &str) {

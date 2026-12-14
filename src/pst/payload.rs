@@ -134,50 +134,12 @@ fn read_unicode_block_layout(reader: &PstByteReader) -> PstdResult<bool> {
 }
 
 /// MS-PST block CRC: reflected CRC-32 polynomial, initial value zero, no final
-/// complement, computed using a slice-by-8 lookup table.
+/// complement.
 fn block_crc32(bytes: &[u8]) -> u32 {
-    static TABLES: std::sync::OnceLock<Box<[[u32; 256]; 8]>> = std::sync::OnceLock::new();
-    let tables = TABLES.get_or_init(|| {
-        let mut t = Box::new([[0u32; 256]; 8]);
-        for (index, slot) in t[0].iter_mut().enumerate() {
-            let mut value = index as u32;
-            for _ in 0..8 {
-                value = if value & 1 == 1 {
-                    (value >> 1) ^ 0xedb8_8320
-                } else {
-                    value >> 1
-                };
-            }
-            *slot = value;
-        }
-        for i in 0..256 {
-            let mut c = t[0][i];
-            for k in 1..8 {
-                c = t[0][(c & 0xff) as usize] ^ (c >> 8);
-                t[k][i] = c;
-            }
-        }
-        t
-    });
-
-    let mut crc = 0u32;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
-        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        crc = tables[7][(lo & 0xff) as usize]
-            ^ tables[6][((lo >> 8) & 0xff) as usize]
-            ^ tables[5][((lo >> 16) & 0xff) as usize]
-            ^ tables[4][(lo >> 24) as usize]
-            ^ tables[3][(hi & 0xff) as usize]
-            ^ tables[2][((hi >> 8) & 0xff) as usize]
-            ^ tables[1][((hi >> 16) & 0xff) as usize]
-            ^ tables[0][(hi >> 24) as usize];
-    }
-    for &byte in remainder {
-        crc = tables[0][((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
-    }
-    crc
+    // crc32fast complements its state on entry and exit.
+    let mut hasher = crc32fast::Hasher::new_with_initial(!0);
+    hasher.update(bytes);
+    !hasher.finalize()
 }
 
 /// Test support: `data` laid out as a stored Unicode block, padded to the block
@@ -342,6 +304,19 @@ mod tests {
         let file = NamedTempFile::new().unwrap();
         fs::write(file.path(), bytes).unwrap();
         (file, offset as u64)
+    }
+
+    #[test]
+    fn block_crc_matches_the_bitwise_ms_pst_definition() {
+        let data: Vec<u8> = (0..8176u32).map(|i| (i * 31 + i / 7) as u8).collect();
+        for len in [0, 1, 7, 8, 15, 16, 63, 64, 127, 128, 129, 1000, 8176] {
+            let expected = data[..len].iter().fold(0u32, |crc, byte| {
+                (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                    (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1))
+                })
+            });
+            assert_eq!(super::block_crc32(&data[..len]), expected, "length {len}");
+        }
     }
 
     #[test]

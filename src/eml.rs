@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, FixedOffset, Utc};
-use sha2::{Digest, Sha256};
 
 use crate::output::headers::{
     clean_header_value, encode_display_name, encode_mime_parameter, encode_unstructured_value,
@@ -10,6 +9,7 @@ use crate::output::headers::{
 use crate::output::metadata::{AttachmentRecord, MessageRecord, RecipientRecord};
 use crate::pst::attachments::{AttachmentPayload, ATTACH_METHOD_EMBEDDED_MESSAGE};
 use crate::pst::messages::BodyPayload;
+use crate::pst::payload_bytes::PayloadBytes;
 
 const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 const MIXED_BOUNDARY: &str = "pstd-mixed-3e2b1a9c";
@@ -211,10 +211,11 @@ pub fn materialize_embedded_message_payloads(
     }
     let materialized = pending.len();
     for (position, bytes) in pending {
+        let bytes = PayloadBytes::from(bytes);
         let attachment = &mut attachments[position];
         attachment.content_type = Some("message/rfc822".to_string());
         attachment.size_bytes = bytes.len() as u64;
-        attachment.sha256 = sha256_hex(&bytes);
+        attachment.sha256 = bytes.sha256().to_string();
         attachment.size_status = match attachment.declared_size_bytes {
             Some(declared) if declared == attachment.size_bytes => "size_matched".to_string(),
             Some(_) => "size_mismatch".to_string(),
@@ -253,7 +254,7 @@ fn attachment_payloads_are_valid(attachments: &[&AttachmentPayload]) -> bool {
     let mut ordinals = BTreeSet::new();
     attachments.iter().all(|attachment| {
         attachment.record.size_bytes == attachment.bytes.len() as u64
-            && attachment.record.sha256 == sha256_hex(&attachment.bytes)
+            && attachment.record.sha256 == attachment.bytes.sha256()
             && attachment_keys.insert(attachment.record.attachment_key.clone())
             && ordinals.insert(attachment.record.ordinal)
     })
@@ -425,10 +426,4 @@ fn normalize_crlf(value: &str) -> String {
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\n', "\r\n")
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    crate::hexenc::encode(hasher.finalize())
 }

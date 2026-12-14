@@ -171,6 +171,9 @@ pub fn iter_email_content_records<'a>(
     })
 }
 
+/// Messages each worker formats before its rows are written in order.
+const CONTENT_BATCH: usize = 256;
+
 /// Stream canonical `email_content.ndjson` rows directly in sorted `message_key`
 /// order without cloning records or paying `#[serde(flatten)]` intermediate map
 /// allocation overhead. When `jobs > 1`, message chunks are formatted in parallel
@@ -359,27 +362,20 @@ pub(crate) fn write_email_content_ndjson(
         Ok(buf)
     };
 
-    let workers = jobs.clamp(1, 8).min(output_messages.len().div_ceil(256));
-    if workers <= 1 {
-        let bytes = format_chunk(&output_messages)?;
-        out.write_all(&bytes)?;
-    } else {
-        let chunks = thread::scope(|scope| -> PstdResult<Vec<Vec<u8>>> {
-            let mut parts = output_messages.chunks(output_messages.len().div_ceil(workers));
-            let first = parts.next().unwrap();
-            let handles: Vec<_> = parts
-                .map(|part| scope.spawn(move || format_chunk(part)))
-                .collect();
-            let mut ordered = Vec::with_capacity(handles.len() + 1);
-            ordered.push(format_chunk(first)?);
-            for handle in handles {
-                ordered.push(handle.join().expect("content formatter panicked")?);
+    // Rounds bound the buffered rows to one batch per worker.
+    for round in output_messages.chunks(CONTENT_BATCH * jobs.max(1)) {
+        thread::scope(|scope| -> PstdResult<()> {
+            let mut batches = round.chunks(CONTENT_BATCH);
+            let first = batches.next().unwrap_or_default();
+            let others = batches
+                .map(|batch| scope.spawn(move || format_chunk(batch)))
+                .collect::<Vec<_>>();
+            out.write_all(&format_chunk(first)?)?;
+            for other in others {
+                out.write_all(&other.join().expect("content formatter panicked")?)?;
             }
-            Ok(ordered)
+            Ok(())
         })?;
-        for chunk in chunks {
-            out.write_all(&chunk)?;
-        }
     }
     out.flush()?;
     Ok(())
@@ -535,7 +531,7 @@ pub fn reconstruct_email(
         };
         if payload.record.message_key != content.message.message_key
             || payload.bytes.len() as u64 != record.size_bytes
-            || sha256_hex(&payload.bytes) != record.sha256
+            || payload.bytes.sha256() != record.sha256
         {
             return Err(format!(
                 "attachment payload integrity failed: {}",

@@ -96,39 +96,46 @@ excluded. See [public fixture results](public-pst-progress-log.md#direct-file-ex
 
 ### Deduplication measurements (#650)
 
-During `export-files`, decoded attachment bytes pass through a 64-shard
-exact-match blob pool (`AttachmentBlobPool`): duplicates match by an O(1)
-length-and-sample fingerprint plus byte equality (`memcmp`), skipping redundant
-SHA-256 hashing and sharing a single `Arc<Vec<u8>>` across occurrences. In
-`write_shared_disk_rows`, duplicate checks reduce to O(1) `Arc::ptr_eq`
-(falling back to exact byte equality to guard against hash collisions), manifest
-rows stream directly without `serde_json::Value` DOM allocation, unique files
-write in parallel within the `--jobs` budget, Unicode block trailers are read
-and verified in a single `pread` with slice-by-8 CRC32, and
-`email_content.ndjson` formats chunks in parallel without `#[serde(flatten)]`
-buffering.
+Attachment bytes are immutable once decoded and carry a SHA-256 that is computed
+at most once. A payload whose length and sampled words match an earlier one is
+compared byte for byte, and an exact match reuses the earlier allocation and
+digest without hashing. This also applies inside embedded messages and in the
+default mode. The writer still checks every payload's digest against its record.
 
-Measured with full LTO release builds on Linux (12 CPUs, 8 workers, 3
-alternating runs, full output-hash equivalence verified) before and after these
-optimizations:
+Release builds on Linux with 12 available CPUs (no SHA instructions), eight
+workers and a Btrfs destination. Values are medians of 11 interleaved runs on a
+shared machine. "Before" is the first deduplication build, d0b7b77.
 
-| Mailbox | Filesystem | Mode | Before | After | Speedup | Physical files | Reused | Bytes saved |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| 2k heavy-dup (148 MB, 145 MB att) | tmpfs | Default | 2.06 s | 0.42 s | **4.86×** | 2,314 | 0 | 0 |
-| 2k heavy-dup (148 MB, 145 MB att) | tmpfs | `--deduplicate-attachments` | 0.97 s | 0.29 s | **3.31×** (7.04× vs old default) | 53 | 2,261 | 143,574,600 (98.8%) |
-| 2k heavy-dup (148 MB, 145 MB att) | Btrfs | Default | 2.96 s | 0.82 s | **3.62×** | 2,314 | 0 | 0 |
-| 2k heavy-dup (148 MB, 145 MB att) | Btrfs | `--deduplicate-attachments` | 1.11 s | 0.58 s | **1.92×** (5.13× vs old default) | 53 | 2,261 | 143,574,600 (98.8%) |
-| 16k repeated (97 MB, 39.5 MB att) | tmpfs | Default | 1.93 s | 1.56 s | **1.24×** | 4,798 | 0 | 0 |
-| 16k repeated (97 MB, 39.5 MB att) | tmpfs | `--deduplicate-attachments` | 1.86 s | 1.57 s | **1.19×** | 2,897 | 1,901 | 15,307,461 (38.8%) |
-| 16k repeated (97 MB, 39.5 MB att) | Btrfs | `--deduplicate-attachments` | 3.49 s | 2.67 s | **1.30×** | 2,897 | 1,901 | 15,307,461 (38.8%) |
-| 16k ordinary (97 MB, 39.5 MB att) | tmpfs | Default | 1.89 s | 1.57 s | **1.21×** | 4,798 | 0 | 0 |
-| 16k ordinary (97 MB, 39.5 MB att) | tmpfs | `--deduplicate-attachments` | 1.76 s | 1.48 s | **1.19×** | 4,756 | 42 | 0 (empty files) |
+| Mailbox | Mode | Before | After | Peak memory before | After |
+|---|---|---:|---:|---:|---:|
+| 2k messages, 145 MB attachments, 99% duplicate | Default | 1.45 s | 0.43 s | 188 MB | 49 MB |
+| 2k messages, 145 MB attachments, 99% duplicate | `--deduplicate-attachments` | 0.63 s | 0.33 s | 188 MB | 48 MB |
+| 16k messages, 39 MB attachments, 39% duplicate | Default | 2.29 s | 2.38 s | 234 MB | 229 MB |
+| 16k messages, 39 MB attachments, 39% duplicate | `--deduplicate-attachments` | 2.26 s | 2.04 s | 234 MB | 233 MB |
+| 16k messages, ordinary mix | Default | 2.34 s | 2.53 s | 234 MB | 248 MB |
+| 16k messages, ordinary mix | `--deduplicate-attachments` | 2.30 s | 2.31 s | 233 MB | 247 MB |
 
-On the attachment-writing stage alone (`write_attachments`), deduplication
-processing dropped **4.6×** on `repeated.pst` (355 ms → 76.5 ms on tmpfs;
-780 ms → 263 ms on Btrfs) and **3.5×** on `heavy-dup.pst` (51.8 ms → 15.0 ms on
-tmpfs; 51.8 ms → 20.0 ms on Btrfs; **47–63× faster** than the pre-dedup
-942 ms write stage). On the public `tika-testPST.pst` fixture,
+CPU time spent hashing and comparing attachments fell from about 1,600 ms to
+66 ms on the duplicate-heavy mailbox and from about 590 ms to 234 ms on the 39%
+mailbox, where comparisons take 7 ms and the rest is the one digest each unique
+payload needs.
+
+The 16,000-message runs are limited by creating 15,833 EML files in one Btrfs
+directory, which did not scale with threads, so differences of about 0.2 s there
+are within run-to-run variation. Writing to tmpfs, the 39% mailbox went from
+1.39 s to 0.96 s with deduplication and from 1.44 s to 1.04 s without.
+
+| Mailbox | Physical files | Reused | Attachment bytes saved |
+|---|---:|---:|---:|
+| 99% duplicate | 53 | 2,261 | 143,574,600 (98.8%) |
+| 39% duplicate | 2,897 | 1,901 | 15,307,461 (38.8%) |
+| Ordinary mix | 4,756 | 42 | 0 (empty files) |
+
+Every exported file matched the earlier build byte for byte, after normalizing
+run IDs, for these three mailboxes and the four public fixtures in both modes
+with 1, 3, 8 and 16 workers.
+
+On the public `tika-testPST.pst` fixture,
 `--deduplicate-attachments` reduces physical attachment files from 3 to 2
 (1 reused) and attachment storage from 40,756 bytes to 28,894 bytes (11,862
 bytes saved, 29.1%). Deduplication remains opt-in so default `export-files`

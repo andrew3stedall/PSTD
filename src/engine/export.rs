@@ -6,7 +6,7 @@ use std::thread;
 
 use super::metadata::{extract_file_records, MetadataExtractionOutput};
 use crate::error::{PstdError, PstdResult};
-use crate::output::attachment_store::write_shared_disk_rows;
+use crate::output::attachment_store::write_disk_rows;
 use crate::output::ids;
 use crate::output::mailbox::{ineligible_status, render_eml, MailIndex, MailboxDecision};
 use crate::output::metadata::MessageRecord;
@@ -165,10 +165,10 @@ pub(crate) fn run(
     let attachment_jobs = (jobs / 4).max(1);
     let mail_jobs = jobs.saturating_sub(content_jobs + attachment_jobs).max(1);
     let attachments = || {
-        write_shared_disk_rows(
+        write_disk_rows(
             root,
             &m.attachments,
-            &m.shared_attachment_payloads,
+            &m.attachment_payloads,
             writer(&root.join("attachments.jsonl"))?,
             deduplicate,
             attachment_jobs,
@@ -231,5 +231,7 @@ pub(crate) fn run(
         fs::rename(root, output)?;
     }
     let _ = staging.keep();
+    // The command exits next. Freeing every decoded record first only delays it.
+    std::mem::forget(m);
     Ok(summary)
 }

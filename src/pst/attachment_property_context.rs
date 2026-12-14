@@ -1,8 +1,8 @@
 use crate::output::{ids, metadata::AttachmentRecord};
 use crate::pst::attachments::{
-    attachment_metadata_from_properties, unavailable_attachment_record_from_properties,
-    AttachmentBlobPool, AttachmentMetadata, AttachmentPayload, PayloadSink,
-    SharedAttachmentPayload, ATTACH_METHOD_EMBEDDED_MESSAGE,
+    attachment_metadata_from_properties, attachment_payload,
+    unavailable_attachment_record_from_properties, AttachmentMetadata, AttachmentPayload,
+    ATTACH_METHOD_EMBEDDED_MESSAGE,
 };
 use crate::pst::bbt::BbtIndex;
 use crate::pst::bth::BthMap;
@@ -14,6 +14,7 @@ use crate::pst::mapi::{
     PR_ATTACH_LONG_FILENAME, PR_ATTACH_LONG_FILENAME_A, PR_ATTACH_METHOD, PR_ATTACH_SIZE,
 };
 use crate::pst::payload::PayloadBlock;
+use crate::pst::payload_bytes::PayloadPool;
 use crate::pst::property_context::{PropertyContext, PropertyContextParseReport};
 use crate::pst::reader::PstByteReader;
 use crate::pst::subnodes::{loaded_subnode_subtree, unicode_subnode_entries};
@@ -199,63 +200,33 @@ pub fn attachment_payloads_from_property_context_subnodes_with_fallback_charset(
     Vec<EmbeddedMessageCandidate>,
     AttachmentPropertyContextReport,
 ) {
-    let mut sink = PayloadSink::Owned(Vec::new());
-    let (records, embedded_messages, report) = extract_property_context_subnodes_into(
+    attachment_payloads_from_property_context_subnodes_with_pool(
         message_key,
         blocks,
-        (reader, bbt, limits),
+        reader,
+        bbt,
+        limits,
         fallback_charset,
-        &mut sink,
-    );
-    let PayloadSink::Owned(payloads) = sink else {
-        unreachable!();
-    };
-    (payloads, records, embedded_messages, report)
+        &PayloadPool::default(),
+    )
 }
 
-pub(crate) fn shared_attachment_payloads_from_property_context_subnodes(
+/// Share byte-identical payloads with others already decoded into `pool`.
+pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
     message_key: &str,
     blocks: &[PayloadBlock],
     reader: &PstByteReader,
     bbt: &BbtIndex,
     limits: ParserLimits,
     fallback_charset: Option<&str>,
-    pool: &AttachmentBlobPool,
+    pool: &PayloadPool,
 ) -> (
-    Vec<SharedAttachmentPayload>,
+    Vec<AttachmentPayload>,
     Vec<AttachmentRecord>,
     Vec<EmbeddedMessageCandidate>,
     AttachmentPropertyContextReport,
 ) {
-    let mut sink = PayloadSink::Shared {
-        pool,
-        payloads: Vec::new(),
-    };
-    let (records, embedded_messages, report) = extract_property_context_subnodes_into(
-        message_key,
-        blocks,
-        (reader, bbt, limits),
-        fallback_charset,
-        &mut sink,
-    );
-    let PayloadSink::Shared { payloads, .. } = sink else {
-        unreachable!();
-    };
-    (payloads, records, embedded_messages, report)
-}
-
-fn extract_property_context_subnodes_into(
-    message_key: &str,
-    blocks: &[PayloadBlock],
-    source: (&PstByteReader, &BbtIndex, ParserLimits),
-    fallback_charset: Option<&str>,
-    payloads: &mut PayloadSink<'_>,
-) -> (
-    Vec<AttachmentRecord>,
-    Vec<EmbeddedMessageCandidate>,
-    AttachmentPropertyContextReport,
-) {
-    let (reader, bbt, limits) = source;
+    let mut payloads = Vec::new();
     let mut records = Vec::new();
     let mut embedded_messages = Vec::new();
     let mut property_context_count = 0usize;
@@ -336,7 +307,10 @@ fn extract_property_context_subnodes_into(
                     rendering_position: record.rendering_position,
                     mime_sequence: record.mime_sequence,
                 };
-                payloads.push(message_key, ordinal, metadata, bytes, &source_status);
+                let mut payload =
+                    attachment_payload(message_key, ordinal, metadata, pool.share(bytes));
+                payload.record.extraction_status = source_status;
+                payloads.push(payload);
             }
             Err(reason) => {
                 payload_failure_count += 1;
@@ -396,14 +370,18 @@ fn extract_property_context_subnodes_into(
     }
 
     let attachment_record_count = payloads.len() + records.len();
-    let filename_record_count = payloads.filename_record_count()
-        + records
-            .iter()
-            .filter(|record| record.filename_original.is_some())
-            .count();
+    let filename_record_count = payloads
+        .iter()
+        .map(|payload| &payload.record)
+        .chain(records.iter())
+        .filter(|record| record.filename_original.is_some())
+        .count();
     let embedded_message_count = embedded_messages.len();
     let payload_count = payloads.len();
-    let payload_bytes = payloads.total_size_bytes();
+    let payload_bytes = payloads
+        .iter()
+        .map(|payload| payload.record.size_bytes)
+        .sum::<u64>();
     let status = if embedded_message_count > 0 && payload_count > 0 && payload_failure_count == 0 {
         "attachment_property_context_payloads_and_embedded_messages_extracted"
     } else if payload_count > 0 && payload_failure_count == 0 {
@@ -417,6 +395,7 @@ fn extract_property_context_subnodes_into(
     };
 
     (
+        payloads,
         records,
         embedded_messages,
         AttachmentPropertyContextReport {
