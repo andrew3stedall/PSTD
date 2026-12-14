@@ -183,6 +183,7 @@ pub fn load_recursive_subnode_blocks(
     }
 
     let mut payloads = Vec::new();
+    let mut layouts = Vec::new();
     let mut failed_block_count = 0usize;
     let mut skipped_child_count = 0usize;
     let mut queue = VecDeque::from([(reference.subnode_block_id, requested_depth)]);
@@ -208,13 +209,14 @@ pub fn load_recursive_subnode_blocks(
                 } else {
                     skipped_child_count += layout.child_block_ids.len();
                 }
+                layouts.push(layout);
                 payloads.push(payload);
             }
             Err(_) => failed_block_count += 1,
         }
     }
 
-    let layout_report = classify_subnode_payloads(&payloads);
+    let layout_report = summarize_layouts(layouts);
     let decoded_bytes = payloads
         .iter()
         .map(|payload| payload.bytes.len() as u64)
@@ -259,6 +261,10 @@ pub fn classify_subnode_payloads(payloads: &[PayloadBlock]) -> SubnodeLayoutRepo
         .iter()
         .map(classify_subnode_block_layout)
         .collect::<Vec<_>>();
+    summarize_layouts(layouts)
+}
+
+fn summarize_layouts(layouts: Vec<SubnodeBlockLayout>) -> SubnodeLayoutReport {
     let table_layout_count = layouts
         .iter()
         .filter(|layout| layout.layout_kind == "table_context")
@@ -293,10 +299,24 @@ pub fn classify_subnode_payloads(payloads: &[PayloadBlock]) -> SubnodeLayoutRepo
     } else {
         "subnode_layouts_unsupported"
     };
-    let mut layout_totals = MarkerTotals::new(&LAYOUT_COUNTER_KEYS, MarkerStyle::EqualsTrimmed);
-    for layout in &layouts {
-        layout_totals.add(&layout.status);
-    }
+    // Only flat table layouts emit subnode_table_* markers. Ordinary heaps
+    // and SLBLOCKs need just three counters, not a marker index per message.
+    let totals = (table_layout_count != 0).then(|| {
+        let mut totals = MarkerTotals::new(&LAYOUT_COUNTER_KEYS, MarkerStyle::EqualsTrimmed);
+        for layout in &layouts {
+            totals.add(&layout.status);
+        }
+        totals
+    });
+    let layout_total = |key: &str| match &totals {
+        Some(totals) => totals.total(key),
+        None if key.starts_with("subnode_slblock_") => layouts
+            .iter()
+            .filter(|layout| layout.layout_kind == "unicode_slblock")
+            .map(|layout| status_counter(&layout.status, key))
+            .sum(),
+        None => 0,
+    };
     let first_table_layout_status = layouts
         .iter()
         .find(|layout| layout.layout_kind == "table_context")
@@ -321,43 +341,43 @@ pub fn classify_subnode_payloads(payloads: &[PayloadBlock]) -> SubnodeLayoutRepo
             .iter()
             .filter(|layout| layout.layout_kind == "heap_bth")
             .count(),
-        layout_totals.total("subnode_slblock_entries"),
-        layout_totals.total("subnode_slblock_data_references"),
-        layout_totals.total("subnode_slblock_sub_references"),
+        layout_total("subnode_slblock_entries"),
+        layout_total("subnode_slblock_data_references"),
+        layout_total("subnode_slblock_sub_references"),
         status_counter(first_unsupported_layout_status, "subnode_payload_block_id"),
         status_counter(first_unsupported_layout_status, "subnode_payload_byte_len"),
         status_value(first_unsupported_layout_status, "subnode_payload_prefix_hex"),
-        layout_totals.total("subnode_table_declared_columns"),
-        layout_totals.total("subnode_table_columns"),
-        layout_totals.total("subnode_table_declared_rows"),
-        layout_totals.total("subnode_table_rows"),
-        layout_totals.total("subnode_table_row_width"),
-        layout_totals.total("subnode_table_values"),
-        layout_totals.total("subnode_table_omitted_values"),
-        layout_totals.total("subnode_table_selected_columns"),
-        layout_totals.total("subnode_table_plausible_columns"),
-        layout_totals.total("subnode_table_unknown_columns"),
-        layout_totals.total("subnode_table_selected_values"),
-        layout_totals.total("subnode_table_plausible_values"),
-        layout_totals.total("subnode_table_unknown_values"),
-        layout_totals.total("subnode_table_byte_swapped_selected_columns"),
-        layout_totals.total("subnode_table_byte_swapped_plausible_columns"),
-        layout_totals.total("subnode_table_low_word_known_type_columns"),
-        layout_totals.total("subnode_table_high_word_known_type_columns"),
-        layout_totals.total("subnode_table_byte_swapped_selected_values"),
-        layout_totals.total("subnode_table_byte_swapped_plausible_values"),
-        layout_totals.total("subnode_table_low_word_known_type_values"),
-        layout_totals.total("subnode_table_high_word_known_type_values"),
-        layout_totals.total("subnode_table_first_unknown_tag"),
-        layout_totals.total("subnode_table_second_unknown_tag"),
-        layout_totals.total("subnode_table_first_unknown_tag_low_word"),
-        layout_totals.total("subnode_table_first_unknown_tag_high_word"),
-        layout_totals.total("subnode_table_second_unknown_tag_low_word"),
-        layout_totals.total("subnode_table_second_unknown_tag_high_word"),
-        layout_totals.total("subnode_table_first_unknown_offset"),
-        layout_totals.total("subnode_table_first_unknown_width"),
-        layout_totals.total("subnode_table_second_unknown_offset"),
-        layout_totals.total("subnode_table_second_unknown_width"),
+        layout_total("subnode_table_declared_columns"),
+        layout_total("subnode_table_columns"),
+        layout_total("subnode_table_declared_rows"),
+        layout_total("subnode_table_rows"),
+        layout_total("subnode_table_row_width"),
+        layout_total("subnode_table_values"),
+        layout_total("subnode_table_omitted_values"),
+        layout_total("subnode_table_selected_columns"),
+        layout_total("subnode_table_plausible_columns"),
+        layout_total("subnode_table_unknown_columns"),
+        layout_total("subnode_table_selected_values"),
+        layout_total("subnode_table_plausible_values"),
+        layout_total("subnode_table_unknown_values"),
+        layout_total("subnode_table_byte_swapped_selected_columns"),
+        layout_total("subnode_table_byte_swapped_plausible_columns"),
+        layout_total("subnode_table_low_word_known_type_columns"),
+        layout_total("subnode_table_high_word_known_type_columns"),
+        layout_total("subnode_table_byte_swapped_selected_values"),
+        layout_total("subnode_table_byte_swapped_plausible_values"),
+        layout_total("subnode_table_low_word_known_type_values"),
+        layout_total("subnode_table_high_word_known_type_values"),
+        layout_total("subnode_table_first_unknown_tag"),
+        layout_total("subnode_table_second_unknown_tag"),
+        layout_total("subnode_table_first_unknown_tag_low_word"),
+        layout_total("subnode_table_first_unknown_tag_high_word"),
+        layout_total("subnode_table_second_unknown_tag_low_word"),
+        layout_total("subnode_table_second_unknown_tag_high_word"),
+        layout_total("subnode_table_first_unknown_offset"),
+        layout_total("subnode_table_first_unknown_width"),
+        layout_total("subnode_table_second_unknown_offset"),
+        layout_total("subnode_table_second_unknown_width"),
         status_counter(first_table_layout_status, "subnode_table_payload_byte_len"),
         status_counter(first_table_layout_status, "subnode_table_payload_prefix_byte_len"),
         status_counter(first_table_layout_status, "subnode_table_payload_prefix_truncated"),
@@ -816,6 +836,10 @@ mod tests {
         let loaded =
             load_recursive_subnode_blocks(&reader, &bbt, &reference, 1, ParserLimits::default());
 
+        assert_eq!(
+            serde_json::to_value(&loaded.layout_report).unwrap(),
+            serde_json::to_value(classify_subnode_payloads(&loaded.payloads)).unwrap(),
+        );
         assert_eq!(loaded.report.decoded_block_count, 2);
         assert_eq!(loaded.report.recursive_child_decode_count, 1);
         assert_eq!(loaded.layout_report.child_reference_count, 2);
@@ -831,6 +855,25 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn slblock_only_summary_counts_data_and_nested_references() {
+        let payloads = [
+            payload(0x90, unicode_slblock(0x692, 0x92, 0x94)),
+            payload(0x94, unicode_slblock(0x671, 0x96, 0)),
+            payload(0x96, vec![0; 16]),
+        ];
+        let summary = classify_subnode_payloads(&payloads);
+        assert_eq!(summary.table_layout_count, 0);
+        for (key, expected) in [
+            ("subnode_slblock_entries", 2),
+            ("subnode_slblock_data_references", 2),
+            ("subnode_slblock_sub_references", 1),
+            ("subnode_table_columns", 0),
+        ] {
+            assert_eq!(super::status_counter(&summary.status, key), expected);
+        }
     }
 
     #[test]

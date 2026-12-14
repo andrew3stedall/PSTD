@@ -607,7 +607,7 @@ fn extract_metadata_with_limits(
                             limits,
                         });
                     let mut message_subnode_probe_status = None;
-                    let mut recipient_probe_completed = false;
+                    let mut probed_subnodes = None;
                     let mut message_property_has_attachments = message.has_attachments;
                     if !message_property_has_attachments {
                         if let Some(reference) =
@@ -630,7 +630,6 @@ fn extract_metadata_with_limits(
                                 reference.subnode_block_id,
                                 selected_charset,
                             ));
-                            recipient_probe_completed = true;
                             let (property_context_attachments, attachment_property_report) =
                                 attachment_records_from_property_context_subnodes_with_fallback_charset(
                                     &message.message_key,
@@ -682,6 +681,7 @@ fn extract_metadata_with_limits(
                                 ));
                             }
                             message_subnode_probe_status = Some(status);
+                            probed_subnodes = Some(loaded_subnodes);
                         }
                     }
 
@@ -691,9 +691,14 @@ fn extract_metadata_with_limits(
                         {
                             stats.subnode_decode_attempts += 1;
                             let message_attachment_start = attachments.len();
-                            let loaded_subnodes =
-                                load_recursive_subnode_blocks(&reader, &bbt, reference, 1, limits);
-                            if !recipient_probe_completed {
+                            // A filename probe can discover attachments even when
+                            // PR_HASATTACH is absent. Reuse its verified tree while
+                            // retaining both logical probes in the archive counts.
+                            let already_probed = probed_subnodes.is_some();
+                            let loaded_subnodes = probed_subnodes.unwrap_or_else(|| {
+                                load_recursive_subnode_blocks(&reader, &bbt, reference, 1, limits)
+                            });
+                            if !already_probed {
                                 if archive {
                                     record_subnode_payload_probe(
                                         &mut stats.table_probe_collector,
