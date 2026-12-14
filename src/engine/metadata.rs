@@ -55,10 +55,7 @@ use crate::pst::node_payload::load_node_property_context_with_fallback_charset;
 use crate::pst::payload_bytes::PayloadPool;
 use crate::pst::reader::PstByteReader;
 use crate::pst::recipients::message_recipients;
-use crate::pst::subnodes::{
-    load_recursive_subnode_blocks, subnode_decode_plans, subnode_references_from_index,
-    SubnodeReference,
-};
+use crate::pst::subnodes::{subnode_decode_plans, subnode_references_from_index, SubnodeReference};
 use crate::pst::tc_extraction_reporting::finalize_table_probe_collection;
 use crate::pst::tc_probe_collection::record_subnode_payload_probe;
 use crate::pst::tc_reader::TcSource;
@@ -508,14 +505,18 @@ fn extract_metadata_with_limits(
                     )
                 })
                 .unwrap_or_else(|| format!("{}; {}", message_membership_status, ownership_status));
+            let reference = subnode_reference_by_node.get(&entry.node_id).copied();
             match crate::pst::node_payload::load_message_properties(
                 &reader,
                 &bbt,
                 entry,
                 limits,
                 fallback_charset,
+                reference,
             ) {
-                Ok((properties, is_heap)) => {
+                Ok((properties, is_heap, reader)) => {
+                    let subnodes =
+                        reference.zip(reader.message_blocks().map(|blocks| blocks.loaded()));
                     stats.pq6_property_loaded_messages += 1;
                     stats.pq6_selected_property_count += properties.selected_property_count;
                     stats.pq6_unknown_property_count += properties.unknown_property_count;
@@ -599,16 +600,12 @@ fn extract_metadata_with_limits(
                         limits,
                     });
                     let mut message_subnode_probe_status = None;
-                    let mut probed_subnodes = None;
+                    let mut already_probed = false;
                     let mut message_property_has_attachments = message.has_attachments;
                     if !message_property_has_attachments {
-                        if let Some(reference) =
-                            subnode_reference_by_node.get(&entry.node_id).copied()
-                        {
+                        if let Some((reference, loaded_subnodes)) = subnodes {
                             stats.subnode_decode_attempts += 1;
                             stats.pq14_message_subnode_probe_attempts += 1;
-                            let loaded_subnodes =
-                                load_recursive_subnode_blocks(&reader, &bbt, reference, 1, limits);
                             if archive {
                                 record_subnode_payload_probe(
                                     &mut stats.table_probe_collector,
@@ -660,23 +657,17 @@ fn extract_metadata_with_limits(
                                 ));
                             }
                             message_subnode_probe_status = Some(status);
-                            probed_subnodes = Some(loaded_subnodes);
+                            already_probed = true;
                         }
                     }
 
                     if message_property_has_attachments {
-                        if let Some(reference) =
-                            subnode_reference_by_node.get(&entry.node_id).copied()
-                        {
+                        if let Some((reference, loaded_subnodes)) = subnodes {
                             stats.subnode_decode_attempts += 1;
                             let message_attachment_start = attachments.len();
                             // A filename probe can discover attachments even when
                             // PR_HASATTACH is absent. Reuse its verified tree while
                             // retaining both logical probes in the archive counts.
-                            let already_probed = probed_subnodes.is_some();
-                            let loaded_subnodes = probed_subnodes.unwrap_or_else(|| {
-                                load_recursive_subnode_blocks(&reader, &bbt, reference, 1, limits)
-                            });
                             if !already_probed {
                                 if archive {
                                     record_subnode_payload_probe(

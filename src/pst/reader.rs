@@ -1,6 +1,7 @@
+use crate::pst::subnodes::MessageBlocks;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::{PstdError, PstdResult};
 use crate::pst::limits::InputLimits;
@@ -20,6 +21,12 @@ impl PstReaderConfig {
 
 #[derive(Debug)]
 pub struct PstByteReader {
+    source: Arc<PstFile>,
+    message: Option<Box<MessageBlocks>>,
+}
+
+#[derive(Debug)]
+struct PstFile {
     input_path: PathBuf,
     file: File,
     file_size: u64,
@@ -52,36 +59,57 @@ impl PstByteReader {
             ));
         }
         Ok(Self {
-            input_path,
-            file,
-            file_size,
-            limits: *limits,
-            crypt_method: OnceLock::new(),
-            bid_width: OnceLock::new(),
-            unicode_block_trailers: OnceLock::new(),
+            message: None,
+            source: Arc::new(PstFile {
+                input_path,
+                file,
+                file_size,
+                limits: *limits,
+                crypt_method: OnceLock::new(),
+                bid_width: OnceLock::new(),
+                unicode_block_trailers: OnceLock::new(),
+            }),
         })
     }
 
+    /// Share the open file and immutable header state. The verified buffers
+    /// belong to this message only and are dropped with this reader.
+    pub(crate) fn for_message(
+        &self,
+        bbt: &crate::pst::bbt::BbtIndex,
+        reference: Option<&crate::pst::subnodes::SubnodeReference>,
+        limits: crate::pst::limits::ParserLimits,
+    ) -> Self {
+        Self {
+            source: Arc::clone(&self.source),
+            message: reference.map(|r| Box::new(MessageBlocks::load(self, bbt, r, limits))),
+        }
+    }
+
+    pub(crate) fn message_blocks(&self) -> Option<&MessageBlocks> {
+        self.message.as_deref()
+    }
+
     pub fn input_path(&self) -> &Path {
-        &self.input_path
+        &self.source.input_path
     }
 
     pub fn file_size(&self) -> u64 {
-        self.file_size
+        self.source.file_size
     }
 
     pub fn limits(&self) -> InputLimits {
-        self.limits
+        self.source.limits
     }
 
     pub fn read_at(&self, offset: u64, len: usize) -> PstdResult<Vec<u8>> {
         let len_u64 = len as u64;
-        if len_u64 > self.limits.max_single_read_bytes as u64 {
+        if len_u64 > self.source.limits.max_single_read_bytes as u64 {
             return Err(PstdError::pst_read(
                 Some(offset),
                 format!(
                     "requested read of {} bytes exceeds max_single_read_bytes {}",
-                    len, self.limits.max_single_read_bytes
+                    len, self.source.limits.max_single_read_bytes
                 ),
             ));
         }
@@ -89,25 +117,25 @@ impl PstByteReader {
             .checked_add(len_u64)
             .ok_or_else(|| PstdError::pst_read(Some(offset), "offset plus length overflowed"))?;
 
-        if end > self.file_size {
+        if end > self.source.file_size {
             return Err(PstdError::pst_read(
                 Some(offset),
                 format!(
                     "requested {} bytes ending at {}, beyond file size {}",
-                    len, end, self.file_size
+                    len, end, self.source.file_size
                 ),
             ));
         }
 
         let mut buf = vec![0; len];
-        read_exact_at(&self.file, &mut buf, offset)?;
+        read_exact_at(&self.source.file, &mut buf, offset)?;
         Ok(buf)
     }
 
     /// Table data trees and subnode lookups both use the full two-byte
     /// version. Like the BBT, it is fixed for the lifetime of this reader.
     pub(crate) fn bid_width(&self) -> PstdResult<usize> {
-        if let Some(width) = self.bid_width.get() {
+        if let Some(width) = self.source.bid_width.get() {
             return Ok(*width);
         }
         let version = self.read_at(crate::pst::header::PST_INDEX_TYPE_OFFSET as u64, 2)?;
@@ -115,7 +143,7 @@ impl PstByteReader {
             14 | 15 => 4,
             _ => 8,
         };
-        Ok(*self.bid_width.get_or_init(|| width))
+        Ok(*self.source.bid_width.get_or_init(|| width))
     }
 
     /// Returns the header crypt method, reading it with `load` only on first use.
@@ -128,11 +156,11 @@ impl PstByteReader {
         &self,
         load: impl FnOnce(&Self) -> PstdResult<u8>,
     ) -> PstdResult<u8> {
-        if let Some(method) = self.crypt_method.get() {
+        if let Some(method) = self.source.crypt_method.get() {
             return Ok(*method);
         }
         let method = load(self)?;
-        Ok(*self.crypt_method.get_or_init(|| method))
+        Ok(*self.source.crypt_method.get_or_init(|| method))
     }
 
     /// Returns whether the file uses the Unicode block layout (64-byte aligned
@@ -142,16 +170,16 @@ impl PstByteReader {
         &self,
         load: impl FnOnce(&Self) -> PstdResult<bool>,
     ) -> PstdResult<bool> {
-        if let Some(value) = self.unicode_block_trailers.get() {
+        if let Some(value) = self.source.unicode_block_trailers.get() {
             return Ok(*value);
         }
         let value = load(self)?;
-        Ok(*self.unicode_block_trailers.get_or_init(|| value))
+        Ok(*self.source.unicode_block_trailers.get_or_init(|| value))
     }
 
     pub fn read_prefix(&self, len: usize) -> PstdResult<Vec<u8>> {
-        let bounded_by_file = self.file_size.min(len as u64);
-        let bounded_by_limit = bounded_by_file.min(self.limits.max_single_read_bytes as u64);
+        let bounded_by_file = self.source.file_size.min(len as u64);
+        let bounded_by_limit = bounded_by_file.min(self.source.limits.max_single_read_bytes as u64);
         let bounded_len = usize::try_from(bounded_by_limit).map_err(|_| {
             PstdError::pst_read(Some(0), "prefix length does not fit in platform usize")
         })?;
@@ -208,12 +236,12 @@ mod tests {
             std::fs::write(file.path(), bytes).unwrap();
             let reader = PstByteReader::open(file.path()).unwrap();
             assert_eq!(reader.bid_width().unwrap(), expected);
-            assert_eq!(reader.bid_width.get(), Some(&expected));
+            assert_eq!(reader.source.bid_width.get(), Some(&expected));
         }
         let file = tempfile::NamedTempFile::new().unwrap();
         let reader = PstByteReader::open(file.path()).unwrap();
         assert!(reader.bid_width().is_err());
-        assert!(reader.bid_width.get().is_none());
+        assert!(reader.source.bid_width.get().is_none());
     }
 
     #[test]

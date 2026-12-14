@@ -96,6 +96,62 @@ pub struct LoadedSubnodeBlocks {
     pub layout_report: SubnodeLayoutReport,
 }
 
+/// The only constructor loads via the normal recursive verifier. This is
+/// an index into its buffers, never authority for a typed subnode reference.
+#[derive(Debug)]
+pub(crate) struct MessageBlocks {
+    loaded: LoadedSubnodeBlocks,
+    index: Option<HashMap<BlockId, usize>>,
+    pub(super) root_leaf: Option<crate::pst::property_source::RootLeaf>,
+}
+
+impl MessageBlocks {
+    pub(crate) fn load(
+        reader: &PstByteReader,
+        bbt: &BbtIndex,
+        reference: &SubnodeReference,
+        limits: ParserLimits,
+    ) -> Self {
+        let loaded = load_recursive_subnode_blocks(reader, bbt, reference, 1, limits);
+        // Avoid allocating a second index for the usual handful of blocks.
+        let index = (loaded.payloads.len() > 16).then(|| {
+            loaded
+                .payloads
+                .iter()
+                .enumerate()
+                .map(|(i, block)| (block.block_id, i))
+                .collect()
+        });
+        let root_leaf = loaded
+            .payloads
+            .first()
+            .filter(|p| {
+                p.block_id == reference.subnode_block_id && reader.bid_width().ok() == Some(8)
+            })
+            .and_then(crate::pst::property_source::RootLeaf::parse);
+        Self {
+            loaded,
+            index,
+            root_leaf,
+        }
+    }
+
+    pub(crate) fn loaded(&self) -> &LoadedSubnodeBlocks {
+        &self.loaded
+    }
+
+    pub(crate) fn get(&self, reference: crate::pst::primitives::BlockRef) -> Option<&PayloadBlock> {
+        let blocks = &self.loaded.payloads;
+        let block = match &self.index {
+            Some(index) => &blocks[*index.get(&reference.block_id)?],
+            None => blocks
+                .iter()
+                .find(|block| block.block_id == reference.block_id)?,
+        };
+        (block.block_ref == reference).then_some(block)
+    }
+}
+
 pub fn subnode_references_from_index(index: &NbtIndex) -> SubnodeReferenceReport {
     subnode_references_from_entries(&index.entries)
 }

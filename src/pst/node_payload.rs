@@ -10,6 +10,7 @@ use crate::pst::payload::{load_payload_block, PayloadBlock};
 use crate::pst::pc_tree::read_property_context_tree;
 use crate::pst::property_context::{PropertyContext, PropertyContextParseReport};
 use crate::pst::reader::PstByteReader;
+use crate::pst::subnodes::SubnodeReference;
 use crate::pst::tc_reader::TcSource;
 
 /// A BID with this bit set names an XBLOCK/XXBLOCK, not a data block.
@@ -60,8 +61,16 @@ pub fn load_node_property_context_with_fallback_charset(
     limits: ParserLimits,
     fallback_charset: Option<&str>,
 ) -> PstdResult<LoadedNodePayload> {
-    let (payload, property_report, traversal_status) =
-        load_node_parts(reader, bbt, entry, limits, fallback_charset)?;
+    let (payload, bth, traversal_status) = load_node_bth(reader, bbt, entry, limits)?;
+    let property_report = node_properties(
+        reader,
+        bbt,
+        entry,
+        limits,
+        fallback_charset,
+        bth,
+        &traversal_status,
+    )?;
     let properties = property_report
         .context
         .clone()
@@ -90,22 +99,34 @@ pub(crate) fn load_message_properties(
     entry: &NbtEntry,
     limits: ParserLimits,
     fallback_charset: Option<&str>,
-) -> PstdResult<(PropertyContextParseReport, bool)> {
-    let (_, mut report, traversal) = load_node_parts(reader, bbt, entry, limits, fallback_charset)?;
+    reference: Option<&SubnodeReference>,
+) -> PstdResult<(PropertyContextParseReport, bool, PstByteReader)> {
+    let (_, bth, traversal) = load_node_bth(reader, bbt, entry, limits)?;
+    // Only probe subnodes after the primary PC has passed its structural parse.
+    // The probe reference and the PC's own namespace can differ (duplicate NIDs).
+    let reader = reader.for_message(bbt, reference, limits);
+    let mut report = node_properties(
+        &reader,
+        bbt,
+        entry,
+        limits,
+        fallback_charset,
+        bth,
+        &traversal,
+    )?;
     report.context = report.context.with_pq10_traversal_status(&traversal);
-    Ok((report, traversal.starts_with("heap_bth")))
+    Ok((report, traversal.starts_with("heap_bth"), reader))
 }
 
-fn load_node_parts(
+fn load_node_bth(
     reader: &PstByteReader,
     bbt: &BbtIndex,
     entry: &NbtEntry,
     limits: ParserLimits,
-    fallback_charset: Option<&str>,
-) -> PstdResult<(PayloadBlock, PropertyContextParseReport, String)> {
+) -> PstdResult<(PayloadBlock, BthMap, String)> {
     let payload = load_payload_block(reader, bbt, entry.data_block_id, limits)?;
     let payload_base_offset = payload.block_ref.offset.0;
-    let (mut bth, traversal_status) = if is_data_tree_root(entry.data_block_id.0, &payload.bytes) {
+    let (bth, traversal_status) = if is_data_tree_root(entry.data_block_id.0, &payload.bytes) {
         // The heap spans a data tree: read it by structure, never by probing
         // the XBLOCK's own bytes for something that looks like a heap.
         let source = TcSource {
@@ -113,7 +134,7 @@ fn load_node_parts(
             bbt,
             limits,
         };
-        match read_property_context_tree(source, entry.data_block_id) {
+        match read_property_context_tree(source, &payload) {
             Ok((bth, blocks)) => (
                 bth,
                 format!("heap_bth_property_context_data_tree; data_tree_blocks={blocks}"),
@@ -143,6 +164,18 @@ fn load_node_parts(
             ),
         }
     };
+    Ok((payload, bth, traversal_status))
+}
+
+fn node_properties(
+    reader: &PstByteReader,
+    bbt: &BbtIndex,
+    entry: &NbtEntry,
+    limits: ParserLimits,
+    fallback_charset: Option<&str>,
+    mut bth: BthMap,
+    traversal_status: &str,
+) -> PstdResult<PropertyContextParseReport> {
     if traversal_status.starts_with("heap_bth") {
         crate::pst::property_source::resolve_values(
             &mut bth,
@@ -152,8 +185,7 @@ fn load_node_parts(
             limits,
         );
     }
-    let property_report = PropertyContext::from_owned_bth(bth, fallback_charset)?;
-    Ok((payload, property_report, traversal_status))
+    PropertyContext::from_owned_bth(bth, fallback_charset)
 }
 
 fn load_heap_bth_from_candidates(buf: &[u8], base_offset: u64) -> Result<(BthMap, String), String> {
@@ -275,9 +307,15 @@ mod tests {
 
         let loaded =
             load_node_property_context(&reader, &bbt, &entry, ParserLimits::default()).unwrap();
-        let (message, heap) =
-            super::load_message_properties(&reader, &bbt, &entry, ParserLimits::default(), None)
-                .unwrap();
+        let (message, heap, _) = super::load_message_properties(
+            &reader,
+            &bbt,
+            &entry,
+            ParserLimits::default(),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!heap);
         assert_eq!(
             serde_json::to_value(&message.context).unwrap(),
@@ -325,9 +363,15 @@ mod tests {
 
         let loaded =
             load_node_property_context(&reader, &bbt, &entry, ParserLimits::default()).unwrap();
-        let (message, heap) =
-            super::load_message_properties(&reader, &bbt, &entry, ParserLimits::default(), None)
-                .unwrap();
+        let (message, heap, _) = super::load_message_properties(
+            &reader,
+            &bbt,
+            &entry,
+            ParserLimits::default(),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(heap);
         assert_eq!(
             serde_json::to_value(&message.context).unwrap(),

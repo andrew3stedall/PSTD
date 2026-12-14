@@ -5,7 +5,7 @@ use crate::pst::bbt::BbtIndex;
 use crate::pst::bth::BthMap;
 use crate::pst::data_tree::load_attachment_data_payload;
 use crate::pst::limits::ParserLimits;
-use crate::pst::payload::{load_payload_block, PayloadBlock};
+use crate::pst::payload::{payload_for_read, PayloadBlock};
 use crate::pst::primitives::BlockId;
 use crate::pst::reader::PstByteReader;
 
@@ -40,37 +40,27 @@ pub(crate) fn owning_subnode_root(
     block: &PayloadBlock,
     blocks: &[PayloadBlock],
 ) -> Option<BlockId> {
-    let owners: Vec<_> = blocks
-        .iter()
-        .filter_map(|payload| {
-            // Empty sibling nodes may have a zero data BID. They do not invalidate
-            // the owning entry, but must never serve as a value source themselves.
-            let bytes = &payload.bytes;
-            if bytes.len() < 8 || bytes[0..2] != [2, 0] || bytes[4..8] != [0; 4] {
-                return None;
-            }
-            let count = u16::from_le_bytes(bytes[2..4].try_into().ok()?) as usize;
-            if count == 0 || 8 + count * 24 > bytes.len() {
-                return None;
-            }
-            let mut owners = Vec::new();
-            for index in 0..count {
-                let start = 8 + index * 24;
-                let data = u64::from_le_bytes(bytes[start + 8..start + 16].try_into().ok()?);
-                let sub = u64::from_le_bytes(bytes[start + 16..start + 24].try_into().ok()?);
-                if data == block.block_id.0 {
-                    owners.push((sub != 0).then_some(BlockId(sub)));
+    let mut owner = None;
+    for payload in blocks {
+        let bytes = &payload.bytes;
+        if bytes.len() < 8 || bytes[0..2] != [2, 0] || bytes[4..8] != [0; 4] {
+            continue;
+        }
+        let count = u16::from_le_bytes(bytes[2..4].try_into().ok()?) as usize;
+        let Some(entries) = bytes.get(8..8 + count * 24) else {
+            continue;
+        };
+        for entry in entries.chunks_exact(24) {
+            if entry[8..16] == block.block_id.0.to_le_bytes() {
+                // A zero sub-BID is still an owner for ambiguity checks.
+                if owner.is_some() {
+                    return None;
                 }
+                owner = Some(BlockId(u64::from_le_bytes(entry[16..24].try_into().ok()?)));
             }
-            Some(owners)
-        })
-        .flatten()
-        .collect();
-    if owners.len() == 1 {
-        owners[0]
-    } else {
-        None
+        }
     }
+    owner.filter(|bid| bid.0 != 0)
 }
 
 fn find_data_bid(
@@ -83,6 +73,52 @@ fn find_data_bid(
     find_subnode_entry(root, nid, reader, bbt, limits).map(|(data, _)| data)
 }
 
+/// Parsed once for the common single Unicode leaf. The recursive layout
+/// classifier permits partial evidence, whereas typed lookups require a
+/// complete leaf. Keep wide keys, duplicate entries and zero BIDs until lookup.
+#[derive(Debug)]
+pub(super) struct RootLeaf {
+    reference: crate::pst::primitives::BlockRef,
+    entries: Vec<(u64, BlockId, BlockId)>,
+}
+
+impl RootLeaf {
+    pub(super) fn parse(block: &PayloadBlock) -> Option<Self> {
+        let bytes = &block.bytes;
+        if bytes.len() < 8 || bytes[..2] != [2, 0] {
+            return None;
+        }
+        let count = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+        if count == 0 {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(count.min((bytes.len() - 8) / 24));
+        for entry in bytes.get(8..8 + count * 24)?.chunks_exact(24) {
+            let word =
+                |i: usize| u64::from_le_bytes(entry[i..i + 8].try_into().expect("8 byte field"));
+            entries.push((word(0), BlockId(word(8)), BlockId(word(16))));
+        }
+        entries.sort_unstable_by_key(|e| e.0);
+        Some(Self {
+            reference: block.block_ref,
+            entries,
+        })
+    }
+
+    fn lookup(&self, nid: u32) -> Option<(BlockId, Option<BlockId>)> {
+        let key = u64::from(nid);
+        let i = self.entries.partition_point(|entry| entry.0 < key);
+        let &(found, data, sub) = self.entries.get(i)?;
+        if found != key
+            || data.0 == 0
+            || self.entries.get(i + 1).is_some_and(|entry| entry.0 == key)
+        {
+            return None;
+        }
+        Some((data, (sub.0 != 0).then_some(sub)))
+    }
+}
+
 /// Find the one subnode with this NID under `root`: its data block and, when it
 /// has one, its own subnode block.
 pub(crate) fn find_subnode_entry(
@@ -92,6 +128,17 @@ pub(crate) fn find_subnode_entry(
     bbt: &BbtIndex,
     limits: ParserLimits,
 ) -> Option<(BlockId, Option<BlockId>)> {
+    if let Some(leaf) = reader
+        .message_blocks()
+        .and_then(|blocks| blocks.root_leaf.as_ref())
+    {
+        if leaf.reference.block_id == root && bbt.lookup(root)? == leaf.reference {
+            if leaf.reference.size > limits.max_block_bytes {
+                return None;
+            }
+            return leaf.lookup(nid);
+        }
+    }
     let width = reader.bid_width().ok()?;
     let header = if width == 4 { 4 } else { 8 };
     let mut pending = vec![(root, 0)];
@@ -101,7 +148,7 @@ pub(crate) fn find_subnode_entry(
         if depth > limits.max_subnode_depth || !seen.insert(bid) {
             return None;
         }
-        let payload = load_payload_block(reader, bbt, bid, limits).ok()?;
+        let payload = payload_for_read(reader, bbt, bid, limits).ok()?;
         let bytes = &payload.bytes;
         if bytes.len() < header || bytes[0] != 2 || bytes[1] > 1 {
             return None;
@@ -152,6 +199,7 @@ mod tests {
     use super::*;
     use crate::pst::bbt::BbtEntry;
     use crate::pst::bth::{BthEntry, BthHeader};
+    use crate::pst::payload::load_payload_block;
     use crate::pst::primitives::ByteOffset;
 
     fn fixture(blocks: &[(u64, Vec<u8>)]) -> (tempfile::NamedTempFile, BbtIndex) {
@@ -207,6 +255,58 @@ mod tests {
                 unresolved_hnid: Some(hnid),
             }],
         }
+    }
+
+    #[test]
+    fn verified_message_lookup_preserves_namespace_limits_and_full_block_identity() {
+        let mut entries = leaf(&[
+            (0x31f, 0x200),
+            (0x31f, 0x204),
+            (0x33f, 0),
+            (0x35f, 0x204),
+            (0x35f, 0x204),
+        ]);
+        entries[36..40].copy_from_slice(&1u32.to_le_bytes());
+        let (file, mut bbt) = fixture(&[
+            (0x102, entries),
+            (0x200, b"owner".to_vec()),
+            (0x204, b"other".to_vec()),
+        ]);
+        let reader = PstByteReader::open(file.path()).unwrap();
+        let limits = ParserLimits::default();
+        let root = BlockId(0x102);
+        let reference = crate::pst::subnodes::SubnodeReference {
+            node_id: crate::pst::primitives::NodeId(1),
+            subnode_block_id: root,
+            status: String::new(),
+        };
+        let scoped = reader.for_message(&bbt, Some(&reference), limits);
+        assert!(scoped.message_blocks().unwrap().root_leaf.is_some());
+        for nid in [0x31f, 0x33f, 0x35f, 0x37f] {
+            assert_eq!(
+                find_subnode_entry(root, nid, &scoped, &bbt, limits),
+                find_subnode_entry(root, nid, &reader, &bbt, limits)
+            );
+        }
+        let strict = ParserLimits {
+            max_block_bytes: 4,
+            ..limits
+        };
+        assert_eq!(find_subnode_entry(root, 0x31f, &scoped, &bbt, strict), None);
+        assert!(payload_for_read(&scoped, &bbt, BlockId(0x200), strict).is_err());
+        assert!(matches!(
+            payload_for_read(&scoped, &bbt, BlockId(0x200), limits).unwrap(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        bbt.entries[1].offset = bbt.entries[2].offset;
+        assert_eq!(
+            payload_for_read(&scoped, &bbt, BlockId(0x200), limits)
+                .unwrap()
+                .bytes,
+            b"other"
+        );
+        bbt.entries[0].size -= 1;
+        assert_eq!(find_subnode_entry(root, 0x31f, &scoped, &bbt, limits), None);
     }
 
     #[test]
