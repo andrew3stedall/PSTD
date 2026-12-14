@@ -509,22 +509,19 @@ fn extract_metadata_with_limits(
                     )
                 })
                 .unwrap_or_else(|| format!("{}; {}", message_membership_status, ownership_status));
-            match load_node_property_context_with_fallback_charset(
+            match crate::pst::node_payload::load_message_properties(
                 &reader,
                 &bbt,
                 entry,
                 limits,
                 fallback_charset,
             ) {
-                Ok(loaded) => {
+                Ok((properties, is_heap)) => {
                     stats.pq6_property_loaded_messages += 1;
-                    stats.pq6_selected_property_count +=
-                        loaded.property_report.selected_property_count;
-                    stats.pq6_unknown_property_count +=
-                        loaded.property_report.unknown_property_count;
-                    stats.pq6_decode_error_count += loaded.property_report.decode_error_count;
-                    let selected_charset =
-                        Some(loaded.property_report.charset_resolution.charset.as_str());
+                    stats.pq6_selected_property_count += properties.selected_property_count;
+                    stats.pq6_unknown_property_count += properties.unknown_property_count;
+                    stats.pq6_decode_error_count += properties.decode_error_count;
+                    let selected_charset = Some(properties.charset_resolution.charset.as_str());
 
                     let mut message = message_from_properties(
                         run_id,
@@ -532,24 +529,24 @@ fn extract_metadata_with_limits(
                         owner_folder_key,
                         owner_folder_path,
                         entry.node_id,
-                        &loaded.properties,
+                        &properties.context,
                     );
                     headers.push(header_projection::project(
                         &message.message_key,
-                        &loaded.properties,
+                        &properties.context,
                     ));
                     if archive {
                         evidence.extend(crate::pst::evidence::property_records(
                             &message.message_key,
                             entry.node_id,
                             entry.data_block_id,
-                            &loaded.properties,
+                            &properties.context,
                         ));
                     }
                     let loaded_body_payloads =
-                        body_payloads_from_properties(&message.message_key, &loaded.properties);
+                        body_payloads_from_properties(&message.message_key, &properties.context);
                     let body_report =
-                        body_coverage_report(&loaded.properties, &loaded_body_payloads);
+                        body_coverage_report(&properties.context, &loaded_body_payloads);
                     let unresolved_body_records =
                         unresolved_body_records(&message.message_key, &body_report);
                     if body_report.supported_body_property_count > 0 {
@@ -597,15 +594,11 @@ fn extract_metadata_with_limits(
 
                     // A message whose own property context is not a real heap is
                     // unreadable; its subnodes must not be presented as its content.
-                    let tc_source = loaded
-                        .report
-                        .status
-                        .contains("traversal=heap_bth")
-                        .then_some(TcSource {
-                            reader: &reader,
-                            bbt: &bbt,
-                            limits,
-                        });
+                    let tc_source = is_heap.then_some(TcSource {
+                        reader: &reader,
+                        bbt: &bbt,
+                        limits,
+                    });
                     let mut message_subnode_probe_status = None;
                     let mut probed_subnodes = None;
                     let mut message_property_has_attachments = message.has_attachments;
@@ -922,10 +915,10 @@ fn extract_metadata_with_limits(
 
                     message.metadata_status = format!(
                         "property_context_loaded; property_count={}; selected_properties={}; unknown_properties={}; decode_errors={}; pq5_status={}",
-                        loaded.property_report.parsed_property_count,
-                        loaded.property_report.selected_property_count,
-                        loaded.property_report.unknown_property_count,
-                        loaded.property_report.decode_error_count,
+                        properties.parsed_property_count,
+                        properties.selected_property_count,
+                        properties.unknown_property_count,
+                        properties.decode_error_count,
                         candidate_status
                     );
                     messages.push(message);

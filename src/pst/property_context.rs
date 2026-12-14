@@ -67,24 +67,40 @@ impl PropertyContext {
         bth: &BthMap,
         fallback_charset: Option<&str>,
     ) -> PstdResult<PropertyContextParseReport> {
-        let mut message_codepage = None;
-        let mut internet_cpid = None;
-        for entry in &bth.entries {
-            if entry.key.len() < 4 {
-                continue;
-            }
-            let raw_tag =
-                u32::from_le_bytes([entry.key[0], entry.key[1], entry.key[2], entry.key[3]]);
-            let interpreted = interpret_property_tag(raw_tag);
-            match interpreted.tag {
-                PR_MESSAGE_CODEPAGE => message_codepage = Some(entry.value.as_slice()),
-                PR_INTERNET_CPID => internet_cpid = Some(entry.value.as_slice()),
-                _ => {}
-            }
-        }
-        let charset_resolution =
-            resolve_string8_charset(message_codepage, internet_cpid, fallback_charset);
-        let mut values = HashMap::new();
+        let charset = bth_charset(bth, fallback_charset);
+        Self::decode_entries(
+            bth.entries.iter().map(|entry| {
+                (
+                    raw_tag(&entry.key),
+                    entry.unresolved_hnid,
+                    entry.value.clone(),
+                )
+            }),
+            charset,
+        )
+    }
+
+    /// The decoder owns the BTH. Transfer each resolved allocation straight
+    /// into the evidence record, including unresolved references and unknown tags.
+    pub(crate) fn from_owned_bth(
+        bth: BthMap,
+        fallback_charset: Option<&str>,
+    ) -> PstdResult<PropertyContextParseReport> {
+        let charset = bth_charset(&bth, fallback_charset);
+        Self::decode_entries(
+            bth.entries
+                .into_iter()
+                .map(|entry| (raw_tag(&entry.key), entry.unresolved_hnid, entry.value)),
+            charset,
+        )
+    }
+
+    fn decode_entries(
+        entries: impl ExactSizeIterator<Item = (Option<u32>, Option<u32>, Vec<u8>)>,
+        charset_resolution: crate::pst::mapi::CharsetResolution,
+    ) -> PstdResult<PropertyContextParseReport> {
+        let bth_entry_count = entries.len();
+        let mut values = HashMap::with_capacity(bth_entry_count);
         let mut selected_property_count = 0usize;
         let mut unknown_property_count = 0usize;
         let mut unknown_property_tags = Vec::new();
@@ -95,13 +111,11 @@ impl PropertyContext {
         let mut decode_error_count = 0usize;
         let mut charset_conversion_error_count = 0usize;
 
-        for entry in &bth.entries {
-            if entry.key.len() < 4 {
+        for (tag, unresolved_hnid, raw) in entries {
+            let Some(raw_tag) = tag else {
                 skipped_key_count += 1;
                 continue;
-            }
-            let raw_tag =
-                u32::from_le_bytes([entry.key[0], entry.key[1], entry.key[2], entry.key[3]]);
+            };
             let interpreted = interpret_property_tag(raw_tag);
             if interpreted.is_plausible {
                 plausible_property_tag_count += 1;
@@ -109,7 +123,7 @@ impl PropertyContext {
                 suspicious_property_tag_count += 1;
             }
 
-            if entry.unresolved_hnid.is_some() {
+            if unresolved_hnid.is_some() {
                 decode_error_count += 1;
                 if property_def(interpreted.tag).is_some() {
                     selected_property_count += 1;
@@ -124,7 +138,7 @@ impl PropertyContext {
                         name: property_def(interpreted.tag)
                             .map(|def| def.name.to_string())
                             .unwrap_or_else(|| format!("unknown_0x{:08x}", interpreted.tag)),
-                        raw: entry.value.clone(),
+                        raw,
                         decoded: None,
                         status: "property_value_reference_unresolved".to_string(),
                     },
@@ -139,7 +153,7 @@ impl PropertyContext {
                     PropertyValue {
                         tag: interpreted.tag,
                         name: format!("unknown_0x{:08x}", interpreted.tag),
-                        raw: entry.value.clone(),
+                        raw,
                         decoded: None,
                         status: unknown_property_status(raw_tag, interpreted),
                     },
@@ -149,26 +163,18 @@ impl PropertyContext {
             if interpreted.was_byte_swapped {
                 byte_swapped_selected_property_count += 1;
             }
-            let decoded = match decode_value_with_fallback(
-                def.value_type,
-                &entry.value,
-                Some(charset_resolution.charset.as_str()),
-            ) {
-                Ok(value) => {
-                    if def.value_type == MapiValueType::String8
-                        && decode_string8_with_status(
-                            &entry.value,
-                            Some(charset_resolution.charset.as_str()),
-                        )
-                        .1
-                    {
-                        charset_conversion_error_count += 1;
+            let charset = Some(charset_resolution.charset.as_str());
+            let decoded = if def.value_type == MapiValueType::String8 {
+                let (text, conversion_error) = decode_string8_with_status(&raw, charset);
+                charset_conversion_error_count += usize::from(conversion_error);
+                Some(MapiValue::String(text))
+            } else {
+                match decode_value_with_fallback(def.value_type, &raw, charset) {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        decode_error_count += 1;
+                        None
                     }
-                    Some(value)
-                }
-                Err(_) => {
-                    decode_error_count += 1;
-                    None
                 }
             };
             selected_property_count += 1;
@@ -177,7 +183,7 @@ impl PropertyContext {
                 PropertyValue {
                     tag: interpreted.tag,
                     name: def.name.to_string(),
-                    raw: entry.value.clone(),
+                    raw,
                     decoded,
                     status: selected_property_status(raw_tag, interpreted),
                 },
@@ -212,7 +218,7 @@ impl PropertyContext {
 
         Ok(PropertyContextParseReport {
             context: Self { values },
-            bth_entry_count: bth.entries.len(),
+            bth_entry_count,
             parsed_property_count,
             selected_property_count,
             unknown_property_count,
@@ -299,6 +305,29 @@ impl PropertyContext {
             .filter(|value| value.status.starts_with("selected_byte_swapped_tag"))
             .count()
     }
+}
+
+fn raw_tag(key: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(key.get(..4)?.try_into().ok()?))
+}
+
+fn bth_charset(
+    bth: &BthMap,
+    fallback_charset: Option<&str>,
+) -> crate::pst::mapi::CharsetResolution {
+    let mut message_codepage = None;
+    let mut internet_cpid = None;
+    for entry in &bth.entries {
+        let Some(tag) = raw_tag(&entry.key) else {
+            continue;
+        };
+        match interpret_property_tag(tag).tag {
+            PR_MESSAGE_CODEPAGE => message_codepage = Some(entry.value.as_slice()),
+            PR_INTERNET_CPID => internet_cpid = Some(entry.value.as_slice()),
+            _ => {}
+        }
+    }
+    resolve_string8_charset(message_codepage, internet_cpid, fallback_charset)
 }
 
 fn pq9_next_blocker(plausible: usize, suspicious: usize) -> &'static str {
@@ -408,6 +437,16 @@ mod tests {
         };
 
         let report = PropertyContext::from_bth_with_report(&bth).unwrap();
+        let value_address = bth.entries[0].value.as_ptr();
+        let owned = PropertyContext::from_owned_bth(bth, None).unwrap();
+        assert_eq!(
+            owned.context.value(PR_SUBJECT).unwrap().raw.as_ptr(),
+            value_address
+        );
+        assert_eq!(
+            serde_json::to_value(owned).unwrap(),
+            serde_json::to_value(&report).unwrap()
+        );
         assert_eq!(report.bth_entry_count, 3);
         assert_eq!(report.parsed_property_count, 2);
         assert_eq!(report.selected_property_count, 1);

@@ -2,8 +2,7 @@ use crate::error::PstdResult;
 use crate::pst::bbt::BbtIndex;
 use crate::pst::bth::{BthHeader, BthMap};
 use crate::pst::heap::{
-    heap_candidate_offsets_with_limit, heap_signature_offsets_with_limit, HeapOnNode,
-    PQ12_MAX_HEAP_SCAN_OFFSET,
+    heap_candidates, heap_signature_offsets_with_limit, HeapOnNode, PQ12_MAX_HEAP_SCAN_OFFSET,
 };
 use crate::pst::limits::ParserLimits;
 use crate::pst::nbt::NbtEntry;
@@ -61,6 +60,49 @@ pub fn load_node_property_context_with_fallback_charset(
     limits: ParserLimits,
     fallback_charset: Option<&str>,
 ) -> PstdResult<LoadedNodePayload> {
+    let (payload, property_report, traversal_status) =
+        load_node_parts(reader, bbt, entry, limits, fallback_charset)?;
+    let properties = property_report
+        .context
+        .clone()
+        .with_pq10_traversal_status(&traversal_status);
+    let report = NodePayloadReport {
+        node_id: entry.node_id.0,
+        data_block_id: entry.data_block_id.0,
+        payload_size_bytes: payload.bytes.len() as u64,
+        property_count: property_report.parsed_property_count,
+        status: format!("node_property_context_loaded; traversal={traversal_status}"),
+    };
+
+    Ok(LoadedNodePayload {
+        payload,
+        properties,
+        property_report,
+        report,
+    })
+}
+
+/// Only the public node loader needs both the original report and a
+/// traversal-annotated copy. Message extraction consumes the annotated context.
+pub(crate) fn load_message_properties(
+    reader: &PstByteReader,
+    bbt: &BbtIndex,
+    entry: &NbtEntry,
+    limits: ParserLimits,
+    fallback_charset: Option<&str>,
+) -> PstdResult<(PropertyContextParseReport, bool)> {
+    let (_, mut report, traversal) = load_node_parts(reader, bbt, entry, limits, fallback_charset)?;
+    report.context = report.context.with_pq10_traversal_status(&traversal);
+    Ok((report, traversal.starts_with("heap_bth")))
+}
+
+fn load_node_parts(
+    reader: &PstByteReader,
+    bbt: &BbtIndex,
+    entry: &NbtEntry,
+    limits: ParserLimits,
+    fallback_charset: Option<&str>,
+) -> PstdResult<(PayloadBlock, PropertyContextParseReport, String)> {
     let payload = load_payload_block(reader, bbt, entry.data_block_id, limits)?;
     let payload_base_offset = payload.block_ref.offset.0;
     let (mut bth, traversal_status) = if is_data_tree_root(entry.data_block_id.0, &payload.bytes) {
@@ -110,35 +152,18 @@ pub fn load_node_property_context_with_fallback_charset(
             limits,
         );
     }
-    let property_report = PropertyContext::from_bth_with_fallback_charset(&bth, fallback_charset)?;
-    let properties = property_report
-        .context
-        .clone()
-        .with_pq10_traversal_status(&traversal_status);
-    let report = NodePayloadReport {
-        node_id: entry.node_id.0,
-        data_block_id: entry.data_block_id.0,
-        payload_size_bytes: payload.bytes.len() as u64,
-        property_count: property_report.parsed_property_count,
-        status: format!("node_property_context_loaded; traversal={traversal_status}"),
-    };
-
-    Ok(LoadedNodePayload {
-        payload,
-        properties,
-        property_report,
-        report,
-    })
+    let property_report = PropertyContext::from_owned_bth(bth, fallback_charset)?;
+    Ok((payload, property_report, traversal_status))
 }
 
 fn load_heap_bth_from_candidates(buf: &[u8], base_offset: u64) -> Result<(BthMap, String), String> {
-    let candidates = heap_candidate_offsets_with_limit(buf, PQ12_MAX_HEAP_SCAN_OFFSET);
-    if candidates.is_empty() {
+    let mut candidates = heap_candidates(buf, PQ12_MAX_HEAP_SCAN_OFFSET).peekable();
+    if candidates.peek().is_none() {
         return Err(candidate_not_found_reason(buf));
     }
 
     let mut last_error = "candidate_not_parsed".to_string();
-    for candidate_offset in candidates.iter().copied() {
+    for candidate_offset in candidates {
         let candidate_buf = &buf[candidate_offset..];
         let candidate_base_offset = base_offset + candidate_offset as u64;
         match HeapOnNode::parse(candidate_buf, candidate_base_offset) {
@@ -250,6 +275,18 @@ mod tests {
 
         let loaded =
             load_node_property_context(&reader, &bbt, &entry, ParserLimits::default()).unwrap();
+        let (message, heap) =
+            super::load_message_properties(&reader, &bbt, &entry, ParserLimits::default(), None)
+                .unwrap();
+        assert!(!heap);
+        assert_eq!(
+            serde_json::to_value(&message.context).unwrap(),
+            serde_json::to_value(&loaded.properties).unwrap()
+        );
+        assert_eq!(
+            message.parsed_property_count,
+            loaded.property_report.parsed_property_count
+        );
         assert_eq!(loaded.report.node_id, 200);
         assert_eq!(loaded.report.data_block_id, 100);
         assert_eq!(loaded.report.property_count, 1);
@@ -288,6 +325,14 @@ mod tests {
 
         let loaded =
             load_node_property_context(&reader, &bbt, &entry, ParserLimits::default()).unwrap();
+        let (message, heap) =
+            super::load_message_properties(&reader, &bbt, &entry, ParserLimits::default(), None)
+                .unwrap();
+        assert!(heap);
+        assert_eq!(
+            serde_json::to_value(&message.context).unwrap(),
+            serde_json::to_value(&loaded.properties).unwrap()
+        );
         assert_eq!(loaded.report.property_count, 1);
         assert_eq!(
             loaded.properties.string_value(PR_SUBJECT).as_deref(),
