@@ -6,7 +6,7 @@ use std::thread;
 
 use super::metadata::{extract_file_records, MetadataExtractionOutput};
 use crate::error::{PstdError, PstdResult};
-use crate::output::attachment_store::write_disk_attachments;
+use crate::output::attachment_store::write_disk_rows;
 use crate::output::ids;
 use crate::output::mailbox::{ineligible_status, render_eml, MailIndex, MailboxDecision};
 use crate::output::metadata::MessageRecord;
@@ -58,7 +58,14 @@ fn emit_message(mail: &Path, index: &MailIndex, msg: &MessageRecord) -> PstdResu
     Ok("emitted_message_file")
 }
 
-fn write_mail(root: &Path, m: &MetadataExtractionOutput, jobs: usize) -> PstdResult<usize> {
+#[derive(Default)]
+struct MailCounts {
+    emitted: usize,
+    skipped: usize,
+    unavailable: usize,
+}
+
+fn write_mail(root: &Path, m: &MetadataExtractionOutput, jobs: usize) -> PstdResult<MailCounts> {
     let mail = root.join("eml");
     fs::create_dir(&mail)?;
     let mut messages: Vec<_> = m
@@ -106,9 +113,13 @@ fn write_mail(root: &Path, m: &MetadataExtractionOutput, jobs: usize) -> PstdRes
         })?
     };
     let mut out = writer(&root.join("message_status.ndjson"))?;
-    let mut emitted = 0;
+    let mut counts = MailCounts::default();
     for (msg, status) in messages.into_iter().zip(statuses) {
-        emitted += usize::from(status == "emitted_message_file");
+        match status {
+            "emitted_message_file" => counts.emitted += 1,
+            "skipped_non_mail_item" => counts.skipped += 1,
+            _ => counts.unavailable += 1,
+        }
         serde_json::to_writer(
             &mut out,
             &MailboxDecision {
@@ -121,7 +132,7 @@ fn write_mail(root: &Path, m: &MetadataExtractionOutput, jobs: usize) -> PstdRes
         out.write_all(b"\n")?;
     }
     out.flush()?;
-    Ok(emitted)
+    Ok(counts)
 }
 
 pub(crate) fn run(input: &Path, output: &Path, jobs: usize) -> PstdResult<serde_json::Value> {
@@ -149,8 +160,14 @@ pub(crate) fn run(input: &Path, output: &Path, jobs: usize) -> PstdResult<serde_
         .prefix(".pstd-")
         .tempdir_in(parent)?;
     let root = staging.path();
-    let attachments =
-        || write_disk_attachments(root, &m.attachments, &m.attachment_payloads).map(|(_, n)| n);
+    let attachments = || {
+        write_disk_rows(
+            root,
+            &m.attachments,
+            &m.attachment_payloads,
+            writer(&root.join("attachments.jsonl"))?,
+        )
+    };
     let (mail_count, attachment_count) = thread::scope(|scope| -> PstdResult<_> {
         let content = (jobs > 1).then(|| scope.spawn(|| write_content(root, &m)));
         let files = (jobs > 2).then(|| scope.spawn(attachments));
@@ -175,7 +192,9 @@ pub(crate) fn run(input: &Path, output: &Path, jobs: usize) -> PstdResult<serde_
         "run_id": run_id,
         "pst_id": pst_id,
         "messages": m.messages.len(),
-        "eml_files": mail_count,
+        "eml_files": mail_count.emitted,
+        "skipped_messages": mail_count.skipped,
+        "unavailable_messages": mail_count.unavailable,
         "attachment_files": attachment_count,
         "attachment_records": m.attachments.len(),
         "limits": limits,
@@ -202,5 +221,6 @@ pub(crate) fn run(input: &Path, output: &Path, jobs: usize) -> PstdResult<serde_
         }
         fs::rename(root, output)?;
     }
+    let _ = staging.keep();
     Ok(summary)
 }

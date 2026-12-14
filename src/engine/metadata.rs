@@ -254,7 +254,6 @@ fn extract_metadata_with_limits(
     let mut stats = DecodeStats::default();
     let archive = file_jobs.is_none();
     let subnode_report = subnode_references_from_index(&nbt);
-    let subnode_plans = subnode_decode_plans(&subnode_report.references, limits);
     // First reference per node wins, matching the previous per-message linear search.
     let mut subnode_reference_by_node = HashMap::with_capacity(subnode_report.references.len());
     for reference in &subnode_report.references {
@@ -262,12 +261,6 @@ fn extract_metadata_with_limits(
             .entry(reference.node_id)
             .or_insert(reference);
     }
-    let mut evidence = subnode_report
-        .references
-        .iter()
-        .map(crate::pst::evidence::subnode_record)
-        .collect::<Vec<_>>();
-
     let metadata_status = if nbt.entries.is_empty() {
         "metadata_root_only".to_string()
     } else {
@@ -945,7 +938,7 @@ fn extract_metadata_with_limits(
         ));
     }
     issues.append(&mut stats.issues);
-    evidence.append(&mut stats.evidence);
+
     let DecodeStats {
         subnode_decode_attempts,
         subnode_decoded_blocks,
@@ -1008,6 +1001,14 @@ fn extract_metadata_with_limits(
             ..Default::default()
         });
     }
+    let subnode_plans = subnode_decode_plans(&subnode_report.references, limits);
+    let mut evidence = subnode_report
+        .references
+        .iter()
+        .map(crate::pst::evidence::subnode_record)
+        .collect::<Vec<_>>();
+
+    evidence.append(&mut stats.evidence);
     if embedded_message_payload_count > 0 {
         issues.push(StatusRecord::info(
             run_id,

@@ -1,7 +1,7 @@
 //! Retrieval of disk-materialized attachment bytes by stable attachment ID.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -25,6 +25,19 @@ pub fn write_disk_attachments(
     payloads: &[AttachmentPayload],
 ) -> PstdResult<(Vec<u8>, usize)> {
     let root = extraction_root.as_ref();
+    let mut manifest = Vec::new();
+    let count = write_disk_rows(root, records, payloads, &mut manifest)?;
+    fs::write(root.join("attachments.jsonl"), &manifest)?;
+    Ok((manifest, count))
+}
+
+/// Stream the manifest for staged exports without retaining another mailbox-sized buffer.
+pub(crate) fn write_disk_rows(
+    root: &Path,
+    records: &[AttachmentRecord],
+    payloads: &[AttachmentPayload],
+    mut manifest: impl Write,
+) -> PstdResult<usize> {
     let index = crate::output::attachment_index::AttachmentIndex::new(records, payloads);
     let mut used_paths = std::collections::BTreeSet::new();
     let mut used_ids = std::collections::BTreeSet::new();
@@ -48,7 +61,6 @@ pub fn write_disk_attachments(
         })?;
     }
     let mut materialized_count = 0usize;
-    let mut manifest = String::new();
     for record in &index.records {
         let relative_path = safe_relative_path(&record.archive_path)?;
         let payload = index.payload(&record.attachment_key).map_err(|reason| {
@@ -84,11 +96,11 @@ pub fn write_disk_attachments(
             "materialization_status".to_string(),
             serde_json::Value::String(status.to_string()),
         );
-        manifest.push_str(&serde_json::to_string(&value)?);
-        manifest.push('\n');
+        serde_json::to_writer(&mut manifest, &value)?;
+        manifest.write_all(b"\n")?;
     }
-    fs::write(root.join("attachments.jsonl"), manifest.as_bytes())?;
-    Ok((manifest.into_bytes(), materialized_count))
+    manifest.flush()?;
+    Ok(materialized_count)
 }
 
 /// Retrieve an attachment from a disk-materialized extraction by its stable
