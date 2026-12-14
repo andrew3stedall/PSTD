@@ -22,14 +22,14 @@ use crate::pst::attachment_property_context::{
     attachment_records_from_property_context_subnodes_with_fallback_charset,
     EmbeddedMessageCandidate,
 };
-use crate::pst::attachment_table::attachment_payloads_from_subnode_blocks_with_reader;
+use crate::pst::attachment_table::message_attachment_tables;
 use crate::pst::attachments::{
     attachment_table_rows, records_for_uncovered_table_rows, unavailable_attachment_record,
     AttachmentPayload,
 };
 use crate::pst::bbt::BbtIndex;
 use crate::pst::compatibility::{
-    decoder_backlog_from_triage_records, decoder_backlog_review_summary,
+    attachment_triage_status, decoder_backlog_from_triage_records, decoder_backlog_review_summary,
     decoder_issue_candidates_from_backlog, select_decoder_candidates_for_implementation,
     triage_observed_attachment_layouts, CompatibilityTriageRecord, DecoderBacklogItem,
     DecoderBacklogReviewSummary, DecoderCandidateSelection, DecoderIssueCandidate,
@@ -487,7 +487,6 @@ fn extract_metadata_with_limits(
         let evidence = &mut stats.evidence;
         let issues = &mut stats.issues;
         for entry in entries {
-            let message_key = ids::message_key(pst_id, &node_identity(entry));
             let (owner_folder_key, owner_folder_path, ownership_status) =
                 match ownership_report.resolutions.get(&entry.node_id) {
                     Some(MessageOwnershipResolution::Resolved(owner)) => (
@@ -623,28 +622,15 @@ fn extract_metadata_with_limits(
                                 reference.subnode_block_id,
                                 selected_charset,
                             ));
-                            let (property_context_attachments, attachment_property_report) =
+                            let (property_context_attachments, _) =
                                 attachment_records_from_property_context_subnodes_with_fallback_charset(
                                     &message.message_key,
                                     &loaded_subnodes.payloads,
                                     selected_charset,
                                 );
-                            if !property_context_attachments.is_empty() {
-                                message.has_attachments = true;
-                                message.attachment_count =
-                                    property_context_attachments.len() as u64;
-                                message.attachment_status = format!(
-                                    "{}; property_contexts={}; attachment_records={}; filename_records={}; embedded_messages={}; embedded_message_failures={}; rejected_contexts={}",
-                                    attachment_property_report.status,
-                                    attachment_property_report.property_context_count,
-                                    attachment_property_report.attachment_record_count,
-                                    attachment_property_report.filename_record_count,
-                                    attachment_property_report.embedded_message_count,
-                                    attachment_property_report.embedded_message_failure_count,
-                                    attachment_property_report.rejected_context_count,
-                                );
-                                message_property_has_attachments = true;
-                            }
+                            message_property_has_attachments =
+                                !property_context_attachments.is_empty();
+                            message.has_attachments = message_property_has_attachments;
                             stats.subnode_decoded_blocks +=
                                 loaded_subnodes.report.decoded_block_count;
                             stats.subnode_child_references +=
@@ -747,31 +733,30 @@ fn extract_metadata_with_limits(
                                 mut loaded_attachments,
                                 mut unavailable_attachment_records,
                                 attachment_report,
-                            ) = attachment_payloads_from_subnode_blocks_with_reader(
+                            ) = message_attachment_tables(
                                 &message.message_key,
                                 &loaded_subnodes.payloads,
                                 &reader,
                                 &bbt,
                                 limits,
                                 selected_charset,
+                                attachment_property_report.filename_record_count > 0,
                             );
                             stats.attachment_table_parse_errors +=
                                 attachment_report.parse_error_count;
-                            if attachment_property_report.filename_record_count > 0
-                                && loaded_attachments.is_empty()
-                            {
-                                unavailable_attachment_records.clear();
-                            }
-                            let triage_report = triage_observed_attachment_layouts(
+                            let triage_status = attachment_triage_status(
                                 &loaded_subnodes.layout_report,
                                 &attachment_report,
                             );
-                            stats.fixture_backed_decoder_hits +=
-                                triage_report.fixture_backed_decoder_count;
-                            stats.compatibility_follow_up_count +=
-                                triage_report.follow_up_issue_count;
-                            let triage_status = triage_report.status.clone();
                             if archive {
+                                let triage_report = triage_observed_attachment_layouts(
+                                    &loaded_subnodes.layout_report,
+                                    &attachment_report,
+                                );
+                                stats.fixture_backed_decoder_hits +=
+                                    triage_report.fixture_backed_decoder_count;
+                                stats.compatibility_follow_up_count +=
+                                    triage_report.follow_up_issue_count;
                                 stats.compatibility_triage.push(
                                     CompatibilityTriageRecord::from_report(
                                         run_id,
@@ -926,31 +911,32 @@ fn extract_metadata_with_limits(
                 Err(reason) => {
                     stats.pq6_property_unavailable_messages += 1;
                     stats.pq6_body_fallback_records += 1;
-                    messages.push(candidate_message(
+                    let candidate = candidate_message(
                         run_id,
                         pst_id,
                         owner_folder_key,
                         owner_folder_path,
                         entry,
                         &candidate_status,
-                    ));
+                    );
                     if archive {
                         evidence.push(crate::pst::evidence::property_failure_record(
-                            &message_key,
+                            &candidate.message_key,
                             entry.node_id,
                             entry.data_block_id,
                             &format!("property_context_unavailable; {reason}"),
                         ));
                     }
                     headers.push(header_projection::unavailable(
-                        &message_key,
+                        &candidate.message_key,
                         "node_property_context_unavailable",
                     ));
                     bodies.push(unavailable_body_record(
-                        &message_key,
+                        &candidate.message_key,
                         "text",
                         "node_property_context_unavailable",
                     ));
+                    messages.push(candidate);
                     if archive {
                         issues.push(StatusRecord::info(
                             run_id,
