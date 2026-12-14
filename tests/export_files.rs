@@ -112,3 +112,24 @@ fn never_overwrites_or_publishes_failed_exports() {
     assert!(!export(INPUT, &out, "1"));
     assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
 }
+
+#[test]
+fn duplicate_attachment_ids_discard_staged_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("new");
+    let result = Command::new(env!("CARGO_BIN_EXE_pstd"))
+        .args([
+            "export-files",
+            "--input",
+            "tests/fixtures/upstream/java-libpst-dist-list.pst",
+            "--jobs",
+            "4",
+            "--output",
+        ])
+        .arg(&dest)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("duplicate attachment ID"));
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+}

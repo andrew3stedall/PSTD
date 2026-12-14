@@ -246,3 +246,21 @@ four recipients and zero attachments. PQ32–36 summaries were byte-identical.
 The progress summary differed only in bytes written (116,915 to 116,914).
 The serialized duration in `_pstfast/summary.json` was one character shorter.
 This is a performance change with no new fidelity claim.
+
+## Direct file export (#648)
+
+Compared the new command with the external helper using the release binary
+from c0d46cc. EML and attachment bytes matched. Email, status and attachment
+rows matched in order after excluding run IDs.
+
+| Fixture | Email rows | EML files | External attachments |
+|---|---:|---:|---:|
+| sample | 1 | 1 | 0 |
+| tika-testPST | 8 | 4 | 3 |
+| tika-various-body-types | 4 | 4 | 0 |
+
+Both paths rejected java-libpst-dist-list for a duplicate attachment ID.
+The direct command left no published directory. Canonical batch retained
+three complete, one partial and zero failed inputs. The sample progress
+summary retained all counts, with one extra byte of run timing metadata
+(116,914 to 116,915). PQ32–36 summaries were unchanged.
