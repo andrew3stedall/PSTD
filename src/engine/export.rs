@@ -4,7 +4,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::thread;
 
-use super::metadata::{extract_metadata, MetadataExtractionOutput};
+use super::metadata::{extract_file_records, MetadataExtractionOutput};
 use crate::error::{PstdError, PstdResult};
 use crate::output::attachment_store::write_disk_attachments;
 use crate::output::ids;
@@ -106,7 +106,7 @@ pub(crate) fn run(input: &Path, output: &Path, jobs: usize) -> PstdResult<serde_
         .ok_or_else(|| PstdError::InvalidConfig("input path must be UTF-8".into()))?;
     let run_id = ids::run_id(path);
     let pst_id = ids::pst_id(path);
-    let m = extract_metadata(path, &run_id, &pst_id)?;
+    let m = extract_file_records(path, &run_id, &pst_id, jobs)?;
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
