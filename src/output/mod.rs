@@ -4,6 +4,7 @@ pub mod attachment_text;
 pub mod calendar;
 pub mod cid;
 pub mod contact;
+mod content_json;
 pub mod headers;
 pub mod ids;
 pub mod jsonl_writer;

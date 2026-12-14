@@ -207,7 +207,6 @@ pub(crate) fn email_content_rows(
             .or_insert(header);
     }
     let mut rows = RowBatch::new(messages.len());
-    let mut scratch = Vec::with_capacity(1024);
     let mut message_bodies: Vec<&BodyRecord> = Vec::new();
     let mut message_recipients: Vec<&RecipientRecord> = Vec::new();
     let mut message_attachments: Vec<&AttachmentRecord> = Vec::new();
@@ -252,13 +251,15 @@ pub(crate) fn email_content_rows(
 
         rows.push(message.message_key.clone(), |buf| {
             buf.extend_from_slice(br#"{"record_type":"email_content","schema_version":1,"#);
-            scratch.clear();
-            serde_json::to_writer(&mut scratch, message)?;
-            buf.extend_from_slice(&scratch[1..scratch.len() - 1]);
+            message.append_fields(buf)?;
 
             buf.extend_from_slice(br#","header_projection":"#);
             match headers_by_message.get(key) {
-                Some(header) => serde_json::to_writer(&mut *buf, header)?,
+                Some(header) => {
+                    buf.push(b'{');
+                    header.append_fields(buf)?;
+                    buf.push(b'}');
+                }
                 None => buf.extend_from_slice(b"null"),
             }
 
@@ -267,7 +268,9 @@ pub(crate) fn email_content_rows(
                 if idx > 0 {
                     buf.push(b',');
                 }
-                serde_json::to_writer(&mut *buf, recipient)?;
+                buf.push(b'{');
+                recipient.append_fields(buf)?;
+                buf.push(b'}');
             }
 
             buf.extend_from_slice(br#"],"bodies":["#);
@@ -283,9 +286,8 @@ pub(crate) fn email_content_rows(
                 if payload.is_some() && matches!(body.body_type.as_str(), "text" | "html" | "rtf") {
                     reconstructible = true;
                 }
-                serde_json::to_writer(&mut *buf, body)?;
-                debug_assert_eq!(buf.last(), Some(&b'}'));
-                buf.pop();
+                buf.push(b'{');
+                body.append_fields(buf)?;
                 match payload {
                     Some(payload) => {
                         let (decoded_b64, rendered_html) = if payload.record.body_type == "rtf" {
