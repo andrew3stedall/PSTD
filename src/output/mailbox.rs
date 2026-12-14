@@ -775,60 +775,49 @@ pub(crate) fn render_eml(
 
     let mut output = Vec::new();
     let header_record = parts.header;
-    let mut present = BTreeSet::new();
+    let mut present = PresentHeaders::default();
     if let Some(header_record) = header_record.filter(|header| header.authoritative) {
         if let Some(normalized) = header_record.normalized_headers.as_deref() {
-            for line in filtered_header_lines(normalized) {
-                if let Some(name) = line
-                    .split_once(':')
-                    .map(|(name, _)| name.to_ascii_lowercase())
-                {
-                    present.insert(name);
-                }
-                output.extend_from_slice(line.as_bytes());
-                output.extend_from_slice(b"\r\n");
-            }
+            append_stored_headers(&mut output, &mut present, normalized);
         }
     }
-
-    let sender = message
-        .sender_email
-        .as_deref()
-        .or(message.sender_raw_address.as_deref())
-        .and_then(clean_header)
-        .unwrap_or_else(|| "MAILER-DAEMON".to_string());
-    if !present.contains("from") {
+    if !present.from {
+        let sender = message
+            .sender_email
+            .as_deref()
+            .or(message.sender_raw_address.as_deref())
+            .and_then(clean_header)
+            .unwrap_or_else(|| "MAILER-DAEMON".to_string());
         push_header(
             &mut output,
             "From",
             &format_address(message.sender_name.as_deref(), &sender),
         );
     }
-    if !present.contains("to") {
+    if !present.to {
         if let Some(value) = recipient_header(recipients, &message.message_key, "to") {
             push_header(&mut output, "To", &value);
         }
     }
-    if !present.contains("cc") {
+    if !present.cc {
         if let Some(value) = recipient_header(recipients, &message.message_key, "cc") {
             push_header(&mut output, "Cc", &value);
         }
     }
-    if !present.contains("subject") {
+    if !present.subject {
         let subject = message
             .subject
             .as_deref()
-            .and_then(clean_header)
-            .map(|value| encode_unstructured_value(&value))
+            .map(encode_unstructured_value)
             .unwrap_or_default();
         push_header(&mut output, "Subject", &subject);
     }
-    if !present.contains("date") {
+    if !present.date {
         if let Some(date) = message_date(message, header_record) {
             push_header(&mut output, "Date", &date);
         }
     }
-    if !present.contains("message-id") {
+    if !present.message_id {
         if let Some(message_id) = message
             .internet_message_id
             .as_deref()
@@ -927,36 +916,56 @@ pub(crate) fn render_eml(
     Ok(output)
 }
 
-fn filtered_header_lines(normalized: &str) -> Vec<String> {
-    let blocked = [
+#[derive(Default)]
+struct PresentHeaders {
+    from: bool,
+    to: bool,
+    cc: bool,
+    subject: bool,
+    date: bool,
+    message_id: bool,
+}
+
+// Only these six fields suppress a generated header. Folded lines follow
+// their parent, including when a stored MIME header has been suppressed.
+fn append_stored_headers(output: &mut Vec<u8>, present: &mut PresentHeaders, normalized: &str) {
+    const BLOCKED: [&str; 6] = [
         "mime-version",
         "content-type",
         "content-transfer-encoding",
         "content-class",
         "x-mimeole",
         "x-from_",
-    ]
-    .into_iter()
-    .collect::<BTreeSet<_>>();
-    let mut output = Vec::new();
+    ];
     let mut keep = false;
     for line in normalized.lines() {
-        if line.starts_with(' ') || line.starts_with('\t') {
-            if keep {
-                output.push(line.to_string());
+        if !line.starts_with([' ', '\t']) {
+            let Some((name, _)) = line.split_once(':') else {
+                keep = false;
+                continue;
+            };
+            keep = !BLOCKED
+                .iter()
+                .any(|blocked| name.eq_ignore_ascii_case(blocked));
+            if name.eq_ignore_ascii_case("from") {
+                present.from = true;
+            } else if name.eq_ignore_ascii_case("to") {
+                present.to = true;
+            } else if name.eq_ignore_ascii_case("cc") {
+                present.cc = true;
+            } else if name.eq_ignore_ascii_case("subject") {
+                present.subject = true;
+            } else if name.eq_ignore_ascii_case("date") {
+                present.date = true;
+            } else if name.eq_ignore_ascii_case("message-id") {
+                present.message_id = true;
             }
-            continue;
         }
-        let Some((name, _)) = line.split_once(':') else {
-            keep = false;
-            continue;
-        };
-        keep = !blocked.contains(name.to_ascii_lowercase().as_str());
         if keep {
-            output.push(line.to_string());
+            output.extend_from_slice(line.as_bytes());
+            output.extend_from_slice(b"\r\n");
         }
     }
-    output
 }
 
 fn append_text_part(output: &mut Vec<u8>, boundary: &str, media_type: &str, bytes: &[u8]) {
@@ -973,7 +982,7 @@ fn append_text_part(output: &mut Vec<u8>, boundary: &str, media_type: &str, byte
         output.extend_from_slice(base64_encode(bytes).as_bytes());
         output.extend_from_slice(b"\r\n");
     } else {
-        output.extend_from_slice(normalize_crlf_bytes(bytes).as_bytes());
+        append_crlf(output, bytes);
         if !output.ends_with(b"\r\n") {
             output.extend_from_slice(b"\r\n");
         }
@@ -1140,11 +1149,25 @@ fn text_transfer_encoding(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn normalize_crlf_bytes(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\n', "\r\n")
+// Called only for valid UTF-8 selected for 8bit transfer. Preserve runs
+// of ordinary bytes and existing CRLFs, expanding just the lone CRs/LFs.
+fn append_crlf(output: &mut Vec<u8>, bytes: &[u8]) {
+    output.reserve(bytes.len());
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => i += 2,
+            b'\r' | b'\n' => {
+                output.extend_from_slice(&bytes[start..i]);
+                output.extend_from_slice(b"\r\n");
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    output.extend_from_slice(&bytes[start..]);
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -1181,8 +1204,11 @@ fn clean_header(value: &str) -> Option<String> {
 }
 
 fn format_address(name: Option<&str>, address: &str) -> String {
-    match name.and_then(clean_header) {
-        Some(name) => format!("{} <{}>", encode_display_name(&name), address),
+    match name
+        .map(encode_display_name)
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => format!("{name} <{address}>"),
         None => address.to_string(),
     }
 }
@@ -1407,6 +1433,36 @@ pub(crate) mod tests {
         assert_eq!(output.status.skipped_count, 1);
         assert_eq!(output.status.unavailable_count, 1);
         assert_eq!(output.status.status, "mail_records_unavailable");
+    }
+
+    #[test]
+    fn streamed_text_matches_canonical_line_endings() {
+        for a in ["", "x", "é", "\r", "\n", "\r\n"] {
+            for b in ["", "\r", "\n", "\r\n", "\r\n\n", "文本"] {
+                let input = format!("{a}{b}");
+                let expected = input
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .replace('\n', "\r\n");
+                let mut actual = b"header\r\n".to_vec();
+                super::append_crlf(&mut actual, input.as_bytes());
+                assert_eq!(&actual[8..], expected.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn stored_headers_keep_folds_and_ignore_blocked_or_malformed_parents() {
+        let mut fields = super::PresentHeaders::default();
+        let mut out = Vec::new();
+        super::append_stored_headers(&mut out, &mut fields,
+            " FrOm: orphan\nTo: a\n Cc: fold\nContent-TYPE: bad\n\tmore\ninvalid\n drop\nmESSage-ID: b\nSUBJECT: c");
+        assert_eq!(
+            out,
+            b"To: a\r\n Cc: fold\r\nmESSage-ID: b\r\nSUBJECT: c\r\n"
+        );
+        assert!(fields.to && fields.message_id && fields.subject);
+        assert!(!fields.from && !fields.cc && !fields.date);
     }
 
     #[test]
