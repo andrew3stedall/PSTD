@@ -61,11 +61,13 @@ paths under `attachments/`.
 
 The default worker limit is the available CPU count capped at eight. The
 accepted range is 1–64. Small inputs use fewer workers. Workers share the
-file reader and immutable indexes and join in source order before resolving
-embedded children. Platforms without positional reads decode serially.
-After decoding, NDJSON, EML and external attachments can be written concurrently.
-The command streams serialized rows and writes individual EML files as they
-are rendered. Decoded records and payloads are still held in memory. Worker
+file reader and immutable indexes, take messages in batches of 32, and join in
+source order before resolving embedded children. Platforms without positional
+reads decode serially. With more than one worker, each batch's EML files are
+rendered as soon as it is decoded and passed through a queue of at most 256
+messages to two writer threads, which mostly wait on the filesystem and are in
+addition to the worker limit. NDJSON and external attachments are written
+concurrently after decoding. Decoded records and payloads are still held in memory. Worker
 limits do not impose a fixed memory ceiling.
 
 ### Measured results

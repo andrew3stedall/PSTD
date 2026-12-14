@@ -112,81 +112,61 @@ impl TableContext {
             cursor += row_width;
         }
 
-        let selected_column_count = columns
-            .iter()
-            .filter(|column| property_def(column.tag).is_some())
-            .count();
-        let plausible_column_count = columns
-            .iter()
-            .filter(|column| property_def(column.tag).is_none() && has_known_value_type(column.tag))
-            .count();
+        // Every row has the same width, so a column has a value in all rows or in none.
+        // Each pair is (columns, values).
+        let mut selected = (0usize, 0usize);
+        let mut plausible = (0, 0);
+        let mut swapped_selected = (0, 0);
+        let mut swapped_plausible = (0, 0);
+        let mut low_word_known = (0, 0);
+        let mut high_word_known = (0, 0);
+        for column in &columns {
+            let tag = column.tag;
+            let values = if column.offset as usize + column.width as usize <= row_width {
+                rows.len()
+            } else {
+                0
+            };
+            let add = |count: &mut (usize, usize)| {
+                count.0 += 1;
+                count.1 += values;
+            };
+            if property_def(tag).is_some() {
+                add(&mut selected);
+                continue;
+            }
+            if has_known_value_type(tag) {
+                add(&mut plausible);
+                continue;
+            }
+            let swapped = byte_swapped_tag(tag);
+            if property_def(swapped).is_some() {
+                add(&mut swapped_selected);
+            } else if has_known_value_type(swapped) {
+                add(&mut swapped_plausible);
+            }
+            if known_value_type_code((tag & 0xffff) as u16) {
+                add(&mut low_word_known);
+            }
+            if known_value_type_code((tag >> 16) as u16) {
+                add(&mut high_word_known);
+            }
+        }
+        let (selected_column_count, selected_value_count) = selected;
+        let (plausible_column_count, plausible_value_count) = plausible;
+        let (byte_swapped_selected_column_count, byte_swapped_selected_value_count) =
+            swapped_selected;
+        let (byte_swapped_plausible_column_count, byte_swapped_plausible_value_count) =
+            swapped_plausible;
+        let (low_word_known_type_column_count, low_word_known_type_value_count) = low_word_known;
+        let (high_word_known_type_column_count, high_word_known_type_value_count) = high_word_known;
         let unknown_column_count = parsed_column_count
             .saturating_sub(selected_column_count)
             .saturating_sub(plausible_column_count);
-        let selected_value_count = rows
-            .iter()
-            .flat_map(|row| row.values.iter())
-            .filter(|(tag, _)| property_def(*tag).is_some())
-            .count();
-        let plausible_value_count = rows
-            .iter()
-            .flat_map(|row| row.values.iter())
-            .filter(|(tag, _)| property_def(*tag).is_none() && has_known_value_type(*tag))
-            .count();
         let value_count = rows.iter().map(|row| row.values.len()).sum::<usize>();
         let unknown_value_count = value_count
             .saturating_sub(selected_value_count)
             .saturating_sub(plausible_value_count);
-        let byte_swapped_selected_column_count = columns
-            .iter()
-            .filter(|column| is_unknown_tag(column.tag))
-            .filter(|column| property_def(byte_swapped_tag(column.tag)).is_some())
-            .count();
-        let byte_swapped_plausible_column_count = columns
-            .iter()
-            .filter(|column| is_unknown_tag(column.tag))
-            .filter(|column| {
-                let swapped = byte_swapped_tag(column.tag);
-                property_def(swapped).is_none() && has_known_value_type(swapped)
-            })
-            .count();
-        let low_word_known_type_column_count = columns
-            .iter()
-            .filter(|column| is_unknown_tag(column.tag))
-            .filter(|column| known_value_type_code((column.tag & 0xffff) as u16))
-            .count();
-        let high_word_known_type_column_count = columns
-            .iter()
-            .filter(|column| is_unknown_tag(column.tag))
-            .filter(|column| known_value_type_code((column.tag >> 16) as u16))
-            .count();
-        let byte_swapped_selected_value_count = rows
-            .iter()
-            .flat_map(|row| row.values.iter())
-            .filter(|(tag, _)| is_unknown_tag(*tag))
-            .filter(|(tag, _)| property_def(byte_swapped_tag(*tag)).is_some())
-            .count();
-        let byte_swapped_plausible_value_count = rows
-            .iter()
-            .flat_map(|row| row.values.iter())
-            .filter(|(tag, _)| is_unknown_tag(*tag))
-            .filter(|(tag, _)| {
-                let swapped = byte_swapped_tag(*tag);
-                property_def(swapped).is_none() && has_known_value_type(swapped)
-            })
-            .count();
-        let low_word_known_type_value_count = rows
-            .iter()
-            .flat_map(|row| row.values.iter())
-            .filter(|(tag, _)| is_unknown_tag(*tag))
-            .filter(|(tag, _)| known_value_type_code((*tag & 0xffff) as u16))
-            .count();
-        let high_word_known_type_value_count = rows
-            .iter()
-            .flat_map(|row| row.values.iter())
-            .filter(|(tag, _)| is_unknown_tag(*tag))
-            .filter(|(tag, _)| known_value_type_code((*tag >> 16) as u16))
-            .count();
         let unknown_columns = columns
             .iter()
             .filter(|column| is_unknown_tag(column.tag))
