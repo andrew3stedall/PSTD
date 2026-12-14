@@ -14,6 +14,7 @@ use crate::pst::mapi::{
     PR_ATTACH_LONG_FILENAME, PR_ATTACH_LONG_FILENAME_A, PR_ATTACH_METHOD, PR_ATTACH_SIZE,
 };
 use crate::pst::payload::PayloadBlock;
+use crate::pst::payload_bytes::PayloadPool;
 use crate::pst::property_context::{PropertyContext, PropertyContextParseReport};
 use crate::pst::reader::PstByteReader;
 use crate::pst::subnodes::{loaded_subnode_subtree, unicode_subnode_entries};
@@ -199,6 +200,32 @@ pub fn attachment_payloads_from_property_context_subnodes_with_fallback_charset(
     Vec<EmbeddedMessageCandidate>,
     AttachmentPropertyContextReport,
 ) {
+    attachment_payloads_from_property_context_subnodes_with_pool(
+        message_key,
+        blocks,
+        reader,
+        bbt,
+        limits,
+        fallback_charset,
+        &PayloadPool::default(),
+    )
+}
+
+/// Share byte-identical payloads with others already decoded into `pool`.
+pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
+    message_key: &str,
+    blocks: &[PayloadBlock],
+    reader: &PstByteReader,
+    bbt: &BbtIndex,
+    limits: ParserLimits,
+    fallback_charset: Option<&str>,
+    pool: &PayloadPool,
+) -> (
+    Vec<AttachmentPayload>,
+    Vec<AttachmentRecord>,
+    Vec<EmbeddedMessageCandidate>,
+    AttachmentPropertyContextReport,
+) {
     let mut payloads = Vec::new();
     let mut records = Vec::new();
     let mut embedded_messages = Vec::new();
@@ -280,7 +307,8 @@ pub fn attachment_payloads_from_property_context_subnodes_with_fallback_charset(
                     rendering_position: record.rendering_position,
                     mime_sequence: record.mime_sequence,
                 };
-                let mut payload = attachment_payload(message_key, ordinal, metadata, bytes);
+                let mut payload =
+                    attachment_payload(message_key, ordinal, metadata, pool.share(bytes));
                 payload.record.extraction_status = source_status;
                 payloads.push(payload);
             }

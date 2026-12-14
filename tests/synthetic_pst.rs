@@ -539,3 +539,60 @@ fn direct_export_preserves_canonical_rows_across_worker_boundaries() {
         }
     }
 }
+
+#[test]
+fn direct_export_reuses_attachment_files_across_messages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (input, _) = generate_sized(tmp.path(), "dedup.pst", 1200);
+    let dest = tmp.path().join("export");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pstd"))
+        .args(["export-files", "--deduplicate-attachments", "--input"])
+        .arg(input)
+        .arg("--output")
+        .arg(&dest)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let manifest = std::fs::read_to_string(dest.join("attachments.jsonl")).unwrap();
+    let mut paths = HashMap::new();
+    let mut reused = 0;
+    let mut saved = 0;
+    for line in manifest.lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        let Some(path) = row["materialized_path"].as_str() else {
+            continue;
+        };
+        assert_eq!(
+            path,
+            format!("attachments/sha256/{}", row["sha256"].as_str().unwrap())
+        );
+        assert!(dest.join(path).is_file());
+        if let Some(owner) = paths.insert(path.to_owned(), row["message_key"].clone()) {
+            assert_ne!(owner, row["message_key"]);
+            assert_eq!(row["materialization_status"], "attachment_file_reused");
+            let got = pstd::output::attachment_store::retrieve_attachment_by_id(
+                &dest,
+                row["attachment_key"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(got.record.message_key, row["message_key"]);
+            reused += 1;
+            saved += got.bytes.len();
+        }
+    }
+    assert!(reused > 0);
+    assert_eq!(summary["attachment_files"], paths.len());
+    assert_eq!(summary["attachment_files_reused"], reused);
+    assert_eq!(summary["attachment_bytes_saved"], saved);
+    assert_eq!(
+        std::fs::read_dir(dest.join("attachments/sha256"))
+            .unwrap()
+            .count(),
+        paths.len()
+    );
+}

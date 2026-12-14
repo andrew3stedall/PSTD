@@ -143,7 +143,7 @@ fn payload_matches_record(payload: &AttachmentPayload, record: &AttachmentRecord
         && payload.record.attachment_key == record.attachment_key
         && payload.record.archive_path == record.archive_path
         && payload.bytes.len() as u64 == record.size_bytes
-        && sha256_hex(&payload.bytes) == record.sha256
+        && payload.bytes.sha256() == record.sha256
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

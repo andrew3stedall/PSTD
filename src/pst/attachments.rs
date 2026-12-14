@@ -9,6 +9,7 @@ use crate::pst::mapi::{
     PR_ATTACH_LONG_FILENAME, PR_ATTACH_LONG_FILENAME_A, PR_ATTACH_METHOD, PR_ATTACH_MIME_SEQUENCE,
     PR_ATTACH_MIME_TAG, PR_ATTACH_MIME_TAG_A, PR_ATTACH_SIZE, PR_RENDERING_POSITION,
 };
+use crate::pst::payload_bytes::PayloadBytes;
 use crate::pst::primitives::BlockId;
 use crate::pst::property_context::PropertyContext;
 use crate::pst::property_source::find_subnode_entry;
@@ -19,7 +20,7 @@ pub const ATTACH_METHOD_EMBEDDED_MESSAGE: i32 = 5;
 #[derive(Debug, Clone)]
 pub struct AttachmentPayload {
     pub record: AttachmentRecord,
-    pub bytes: Vec<u8>,
+    pub bytes: PayloadBytes,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -84,8 +85,9 @@ pub fn attachment_payload(
     message_key: &str,
     ordinal: usize,
     metadata: AttachmentMetadata,
-    bytes: Vec<u8>,
+    bytes: impl Into<PayloadBytes>,
 ) -> AttachmentPayload {
+    let bytes = bytes.into();
     let record = attachment_record(message_key, ordinal, metadata, Some(&bytes), "extracted");
 
     AttachmentPayload { record, bytes }
@@ -126,16 +128,15 @@ fn attachment_record(
     message_key: &str,
     ordinal: usize,
     metadata: AttachmentMetadata,
-    bytes: Option<&[u8]>,
+    bytes: Option<&PayloadBytes>,
     status: &str,
 ) -> AttachmentRecord {
     let attachment_key = ids::attachment_key(message_key, ordinal);
     let filename_safe = safe_filename(metadata.filename_original.as_deref(), ordinal);
     let extension = file_extension(&filename_safe);
     let archive_path = format!("attachments/{message_key}/{attachment_key}_{filename_safe}");
-    let payload_bytes = bytes.unwrap_or(&[]);
-    let sha256 = sha256_hex(payload_bytes);
-    let size_bytes = payload_bytes.len() as u64;
+    let sha256 = bytes.map_or_else(|| sha256_hex(&[]), |bytes| bytes.sha256().to_string());
+    let size_bytes = bytes.map_or(0, |bytes| bytes.len() as u64);
     let size_status = size_status(
         metadata.declared_size_bytes,
         bytes.map(|value| value.len() as u64),
@@ -530,7 +531,7 @@ mod tests {
         );
         let payload =
             attachment_payload_from_properties("msg_123", 1, &PropertyContext { values }).unwrap();
-        assert_eq!(payload.bytes, [1, 2, 3, 4]);
+        assert_eq!(payload.bytes, &[1, 2, 3, 4]);
     }
 
     #[test]

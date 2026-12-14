@@ -709,7 +709,7 @@ fn append_separate_attachments(
             Some(message.message_key.clone()),
             message.folder_path.clone(),
             "attachment_file",
-            payload.bytes.clone(),
+            payload.bytes.to_vec(),
             "attachment_file_emitted",
         ));
         *emitted_attachment_count += 1;

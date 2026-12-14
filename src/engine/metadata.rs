@@ -17,7 +17,7 @@ use crate::output::mime::build_mime_parts;
 use crate::output::non_mail::build_non_mail_records;
 use crate::output::special::build_special_items;
 use crate::pst::attachment_property_context::{
-    attachment_payloads_from_property_context_subnodes_with_fallback_charset,
+    attachment_payloads_from_property_context_subnodes_with_pool,
     attachment_records_from_property_context_subnodes_with_fallback_charset,
     EmbeddedMessageCandidate,
 };
@@ -51,6 +51,7 @@ use crate::pst::messages::{
 };
 use crate::pst::nbt::{NbtEntry, NbtIndex};
 use crate::pst::node_payload::load_node_property_context_with_fallback_charset;
+use crate::pst::payload_bytes::PayloadPool;
 use crate::pst::reader::PstByteReader;
 use crate::pst::recipients::message_recipients;
 use crate::pst::subnodes::{
@@ -377,6 +378,7 @@ fn extract_metadata_with_limits(
         }
     }
 
+    let pool = PayloadPool::default();
     // Each worker owns its rows. Only the canonical path collects archive diagnostics.
     let decode = |entries: &[NbtEntry], stats: &mut DecodeStats| {
         let mut messages = Vec::with_capacity(entries.len());
@@ -616,13 +618,14 @@ fn extract_metadata_with_limits(
                                 mut property_context_attachments,
                                 mut embedded_message_candidates,
                                 attachment_property_report,
-                            ) = attachment_payloads_from_property_context_subnodes_with_fallback_charset(
+                            ) = attachment_payloads_from_property_context_subnodes_with_pool(
                                 &message.message_key,
                                 &loaded_subnodes.payloads,
                                 &reader,
                                 &bbt,
                                 limits,
                                 selected_charset,
+                                &pool,
                             );
                             for candidate in embedded_message_candidates.drain(..) {
                                 embedded_message_outputs.push(recover_embedded_message(
@@ -635,6 +638,7 @@ fn extract_metadata_with_limits(
                                     &reader,
                                     &bbt,
                                     limits,
+                                    &pool,
                                     1,
                                 ));
                             }
@@ -1506,6 +1510,7 @@ fn recover_embedded_message(
     reader: &PstByteReader,
     bbt: &BbtIndex,
     limits: ParserLimits,
+    pool: &PayloadPool,
     depth: usize,
 ) -> EmbeddedMessageExtractionOutput {
     let selected_charset = Some(
@@ -1605,13 +1610,14 @@ fn recover_embedded_message(
     let mut nested_headers = Vec::new();
     if !candidate.subnode_payloads.is_empty() {
         let (mut payloads, mut records, candidates, report) =
-            attachment_payloads_from_property_context_subnodes_with_fallback_charset(
+            attachment_payloads_from_property_context_subnodes_with_pool(
                 &message.message_key,
                 &candidate.subnode_payloads,
                 reader,
                 bbt,
                 limits,
                 selected_charset,
+                pool,
             );
         attachment_status = Some(report.status);
         for payload in &payloads {
@@ -1642,6 +1648,7 @@ fn recover_embedded_message(
             reader,
             bbt,
             limits,
+            pool,
             depth + 1,
         );
         attachments.extend(nested_output.attachments);

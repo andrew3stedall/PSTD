@@ -93,6 +93,9 @@ pub enum Commands {
         /// Worker limit, defaulting to available CPUs up to eight.
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=64))]
         jobs: Option<u16>,
+        /// Store identical attachment bytes once per export using SHA-256 paths.
+        #[arg(long)]
+        deduplicate_attachments: bool,
     },
     #[command(
         about = "Extract one PST/OST input into canonical evidence and an optional named output profile."
@@ -173,11 +176,12 @@ pub fn run() -> i32 {
             input,
             output,
             jobs,
+            deduplicate_attachments,
         } => {
             let jobs = jobs.map(usize::from).unwrap_or_else(|| {
                 std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
             });
-            match crate::engine::export::run(&input, &output, jobs) {
+            match crate::engine::export::run(&input, &output, jobs, deduplicate_attachments) {
                 Ok(summary) => {
                     println!("{summary}");
                     0

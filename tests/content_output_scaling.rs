@@ -223,7 +223,7 @@ fn retrieval_scans_after_match_for_duplicates_and_malformed_rows_and_validates_b
         retrieve_attachment_by_id(root.path(), &payload.record.attachment_key)
             .unwrap()
             .bytes,
-        payload.bytes
+        payload.bytes.as_slice()
     );
     fs::write(&path, format!("{line}{line}")).unwrap();
     assert!(
@@ -254,6 +254,6 @@ fn retrieval_scans_after_match_for_duplicates_and_malformed_rows_and_validates_b
         retrieve_attachment_by_id(root.path(), &payload.record.attachment_key)
             .unwrap()
             .bytes,
-        payload.bytes
+        payload.bytes.as_slice()
     );
 }

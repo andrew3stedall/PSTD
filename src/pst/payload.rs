@@ -45,8 +45,7 @@ pub fn load_payload_block(
         ));
     }
 
-    let LoadedBlock { mut bytes, .. } = load_block(reader, block_ref)?;
-    verify_block_trailer(reader, block_ref, &bytes)?;
+    let mut bytes = load_and_verify_block(reader, block_ref)?;
     let internal = block_id.0 & BID_INTERNAL_MASK != 0;
     let crypt_method = reader.crypt_method_or_load(read_crypt_method)?;
     let status = if internal {
@@ -72,58 +71,55 @@ pub const BLOCK_TRAILER_SIZE_MISMATCH: &str = "block_trailer_size_mismatch";
 
 const UNICODE_BLOCK_ALIGNMENT: u64 = 64;
 
-/// Check a Unicode-layout block against its trailer before its bytes are used.
+/// Load a block and, for Unicode-layout files whose aligned extent fits within
+/// the file, read and verify its 16-byte trailer in a single `pread` call.
 ///
 /// The trailer sits at the end of the 64-byte aligned block. Its data size must
 /// equal the BBT size and its CRC must match the stored (still encoded) bytes;
 /// otherwise the block is withheld with an error, so altered bytes are never
 /// presented as extracted content. ANSI and 4K-page files, and a block whose
-/// aligned extent runs past the end of the file, are not checked.
-fn verify_block_trailer(
-    reader: &PstByteReader,
-    block_ref: BlockRef,
-    stored: &[u8],
-) -> PstdResult<()> {
-    if !reader.unicode_block_trailers_or_load(read_unicode_block_layout)? {
-        return Ok(());
+/// aligned extent runs past the end of the file, are read without trailer checks.
+fn load_and_verify_block(reader: &PstByteReader, block_ref: BlockRef) -> PstdResult<Vec<u8>> {
+    if reader.unicode_block_trailers_or_load(read_unicode_block_layout)? {
+        let trailer_len = BlockTrailer::LEN as u64;
+        if let Some(aligned) = block_ref
+            .size
+            .checked_add(trailer_len)
+            .map(|size| size.div_ceil(UNICODE_BLOCK_ALIGNMENT) * UNICODE_BLOCK_ALIGNMENT)
+        {
+            if let Some(end) = block_ref
+                .offset
+                .0
+                .checked_add(aligned)
+                .filter(|end| *end <= reader.file_size())
+            {
+                let mut raw = reader.read_at(block_ref.offset.0, aligned as usize)?;
+                let trailer_offset = end - trailer_len;
+                let trailer_start = raw.len() - BlockTrailer::LEN;
+                let trailer = BlockTrailer::parse(&raw[trailer_start..], trailer_offset)?;
+                if u64::from(trailer.byte_count) != block_ref.size {
+                    return Err(PstdError::pst_parse(
+                        Some(block_ref.offset.0),
+                        format!(
+                            "{BLOCK_TRAILER_SIZE_MISMATCH}: trailer {} bbt {}",
+                            trailer.byte_count, block_ref.size
+                        ),
+                    ));
+                }
+                let size = block_ref.size as usize;
+                if trailer.crc != block_crc32(&raw[..size]) {
+                    return Err(PstdError::pst_parse(
+                        Some(block_ref.offset.0),
+                        BLOCK_CHECKSUM_MISMATCH,
+                    ));
+                }
+                raw.truncate(size);
+                return Ok(raw);
+            }
+        }
     }
-    let trailer_len = BlockTrailer::LEN as u64;
-    let Some(aligned) = block_ref
-        .size
-        .checked_add(trailer_len)
-        .map(|size| size.div_ceil(UNICODE_BLOCK_ALIGNMENT) * UNICODE_BLOCK_ALIGNMENT)
-    else {
-        return Ok(());
-    };
-    let Some(trailer_offset) = block_ref
-        .offset
-        .0
-        .checked_add(aligned)
-        .filter(|end| *end <= reader.file_size())
-        .map(|end| end - trailer_len)
-    else {
-        return Ok(());
-    };
-    let trailer = BlockTrailer::parse(
-        &reader.read_at(trailer_offset, BlockTrailer::LEN)?,
-        trailer_offset,
-    )?;
-    if u64::from(trailer.byte_count) != block_ref.size {
-        return Err(PstdError::pst_parse(
-            Some(block_ref.offset.0),
-            format!(
-                "{BLOCK_TRAILER_SIZE_MISMATCH}: trailer {} bbt {}",
-                trailer.byte_count, block_ref.size
-            ),
-        ));
-    }
-    if trailer.crc != block_crc32(stored) {
-        return Err(PstdError::pst_parse(
-            Some(block_ref.offset.0),
-            BLOCK_CHECKSUM_MISMATCH,
-        ));
-    }
-    Ok(())
+    let LoadedBlock { bytes, .. } = load_block(reader, block_ref)?;
+    Ok(bytes)
 }
 
 fn read_unicode_block_layout(reader: &PstByteReader) -> PstdResult<bool> {
@@ -140,27 +136,10 @@ fn read_unicode_block_layout(reader: &PstByteReader) -> PstdResult<bool> {
 /// MS-PST block CRC: reflected CRC-32 polynomial, initial value zero, no final
 /// complement.
 fn block_crc32(bytes: &[u8]) -> u32 {
-    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut table = [0u32; 256];
-        for (index, slot) in table.iter_mut().enumerate() {
-            let mut value = index as u32;
-            for _ in 0..8 {
-                value = if value & 1 == 1 {
-                    (value >> 1) ^ 0xedb8_8320
-                } else {
-                    value >> 1
-                };
-            }
-            *slot = value;
-        }
-        table
-    });
-    let mut crc = 0u32;
-    for &byte in bytes {
-        crc = table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
-    }
-    crc
+    // crc32fast complements its state on entry and exit.
+    let mut hasher = crc32fast::Hasher::new_with_initial(!0);
+    hasher.update(bytes);
+    !hasher.finalize()
 }
 
 /// Test support: `data` laid out as a stored Unicode block, padded to the block
@@ -328,6 +307,19 @@ mod tests {
     }
 
     #[test]
+    fn block_crc_matches_the_bitwise_ms_pst_definition() {
+        let data: Vec<u8> = (0..8176u32).map(|i| (i * 31 + i / 7) as u8).collect();
+        for len in [0, 1, 7, 8, 15, 16, 63, 64, 127, 128, 129, 1000, 8176] {
+            let expected = data[..len].iter().fold(0u32, |crc, byte| {
+                (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                    (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1))
+                })
+            });
+            assert_eq!(super::block_crc32(&data[..len]), expected, "length {len}");
+        }
+    }
+
+    #[test]
     fn verifies_unicode_block_trailer_checksum_and_size() {
         let data = b"attachment bytes under a checksum";
         let crc = super::block_crc32(data);
@@ -353,5 +345,30 @@ mod tests {
         let bbt = index_with_entry(bid, offset, data.len() as u64);
         let err = load_payload_block(&reader, &bbt, bid, ParserLimits::default()).unwrap_err();
         assert!(err.to_string().contains(super::BLOCK_TRAILER_SIZE_MISMATCH));
+    }
+
+    #[test]
+    fn slice_by_eight_crc32_matches_bitwise_reference() {
+        fn ref_crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ 0xedb8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            crc
+        }
+
+        let buf: Vec<u8> = (0..8176usize)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        for len in (0..=64).chain([65, 127, 128, 513, 4096, 8176]) {
+            assert_eq!(super::block_crc32(&buf[..len]), ref_crc32(&buf[..len]));
+        }
     }
 }
