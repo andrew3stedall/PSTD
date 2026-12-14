@@ -484,3 +484,58 @@ fn large_mailbox_keeps_every_message() {
         }
     }
 }
+
+#[test]
+fn direct_export_preserves_canonical_rows_across_worker_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, _) = generate_sized(dir.path(), "parallel.pst", 300);
+    let canonical = extract(&input, &dir.path().join("canonical"));
+    let normalize = |mut rows: Vec<Value>| {
+        for row in &mut rows {
+            row.as_object_mut().unwrap().remove("run_id");
+        }
+        rows
+    };
+    let expected = normalize(canonical.rows("email_content"));
+    assert!(expected.len() > 256);
+    let mut reference = None;
+    for jobs in ["1", "8"] {
+        let dest = dir.path().join(jobs);
+        assert!(std::process::Command::new(env!("CARGO_BIN_EXE_pstd"))
+            .args(["export-files", "--input"])
+            .arg(&input)
+            .arg("--output")
+            .arg(&dest)
+            .args(["--jobs", jobs])
+            .status()
+            .unwrap()
+            .success());
+        let rows = std::fs::read_to_string(dest.join("email_content.ndjson"))
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        assert_eq!(normalize(rows), expected);
+        let mut files = std::collections::BTreeMap::new();
+        for name in ["message_status.ndjson", "attachments.jsonl"] {
+            let bytes = std::fs::read(dest.join(name)).unwrap();
+            for line in std::str::from_utf8(&bytes).unwrap().lines() {
+                let row: Value = serde_json::from_str(line).unwrap();
+                let path = if row["status"] == "emitted_message_file" {
+                    Some(format!("eml/{}.eml", row["message_key"].as_str().unwrap()))
+                } else {
+                    row["materialized_path"].as_str().map(str::to_string)
+                };
+                if let Some(path) = path {
+                    files.insert(path.clone(), std::fs::read(dest.join(path)).unwrap());
+                }
+            }
+            files.insert(name.to_string(), bytes);
+        }
+        if let Some(reference) = &reference {
+            assert_eq!(&files, reference);
+        } else {
+            reference = Some(files);
+        }
+    }
+}

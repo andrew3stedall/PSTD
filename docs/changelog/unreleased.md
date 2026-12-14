@@ -2,6 +2,13 @@
 
 _Last reviewed: 14 December 2026._
 
+## Direct file export (#648)
+
+Added `pstd export-files --input mailbox.pst --output exported`. The command
+writes NDJSON, standalone EML without attached payloads, and external files
+with stable IDs. It skips TAR generation and preserves the existing
+`extract` and `batch` interfaces. See [the export guide](../operations/direct-export.md).
+
 ## Mailbox rendering (#646)
 
 Large EML and MSG exports reuse message and payload lookups. Unfiltered
