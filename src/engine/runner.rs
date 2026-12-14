@@ -60,12 +60,14 @@ pub fn run_extract(config: ExtractConfig) -> PstdResult<ExtractionSummary> {
             config.readpst.fallback_charset.as_deref(),
         ) {
             Ok(value) => value,
+            // Nothing in the mailbox can be found, so there is nothing to continue with.
+            Err(reason @ PstdError::UnreadableIndex(_)) => return Err(reason),
             Err(reason) if config.continue_on_error => fallback_metadata(&run_id, &pst_id, &reason),
             Err(reason) => return Err(reason),
         }
     } else {
         let reason = capability_error(&capability);
-        if config.continue_on_error {
+        if config.continue_on_error && !matches!(reason, PstdError::UnreadableIndex(_)) {
             fallback_metadata(&run_id, &pst_id, &reason)
         } else {
             return Err(reason);
@@ -625,6 +627,12 @@ pub(super) fn capability_error(capability: &InputCapability) -> PstdError {
         }
         InputCapabilityStatus::Unavailable => {
             PstdError::SourceOpen("input capability could not be established".to_string())
+        }
+        InputCapabilityStatus::Partial if capability.index_status.starts_with("not_ready:") => {
+            PstdError::UnreadableIndex(format!(
+                "its indexes cannot be read: {}",
+                capability.root_condition
+            ))
         }
         InputCapabilityStatus::Partial | InputCapabilityStatus::Ready => {
             PstdError::UnsupportedPstFeature(format!(

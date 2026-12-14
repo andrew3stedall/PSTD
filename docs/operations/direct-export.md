@@ -13,8 +13,9 @@ target/release/pstd export-files --input mailbox.pst --output exported --jobs 8 
 
 The output must be a **new directory**. Each run reads one input. Work is
 staged in a sibling directory and published by rename after all writes succeed.
-Failed runs clean up staging on normal error returns. A forced termination may
-leave a hidden `.pstd-*` directory. This command does not resume or overwrite
+A PST whose node or block index cannot be read fails with an error instead of
+producing an empty export. Failed runs clean up staging on normal error returns.
+A forced termination may leave a hidden `.pstd-*` directory. This command does not resume or overwrite
 an existing export. On Linux the final rename atomically refuses a destination
 created during the run. On other platforms ensure exclusive use of the destination.
 

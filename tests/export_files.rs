@@ -134,27 +134,87 @@ fn duplicate_attachment_ids_discard_staged_output() {
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
 }
 
-/// A mailbox whose node index is empty still exports one placeholder content row.
-#[test]
-fn empty_node_index_exports_a_status_row_without_messages() {
-    let tmp = tempfile::tempdir().unwrap();
-    let input = tmp.path().join("empty.pst");
+fn pstd(command: &str, input: &Path, output: &Path, extra: &[&str]) -> (bool, String) {
+    let result = Command::new(env!("CARGO_BIN_EXE_pstd"))
+        .args([command, "--input"])
+        .arg(input)
+        .arg("--output")
+        .arg(output)
+        .args(extra)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    (result.status.success(), stderr)
+}
+
+/// `sample.pst` with `len` bytes of an index's root page cleared. The Unicode header
+/// stores the page's file offset at `root`.
+fn damaged_sample(root: usize, len: usize) -> Vec<u8> {
     let mut bytes = fs::read("tests/fixtures/pst/sample.pst").unwrap();
-    // The Unicode header stores the NBT root's file offset here. Clear that page's entries.
-    let page = u64::from_le_bytes(bytes[0xe0..0xe8].try_into().unwrap()) as usize;
-    bytes[page..page + 488].fill(0);
-    fs::write(&input, bytes).unwrap();
-    for jobs in ["1", "4"] {
+    let page = u64::from_le_bytes(bytes[root..root + 8].try_into().unwrap()) as usize;
+    bytes[page..page + len].fill(0);
+    bytes
+}
+
+/// Without an index nothing can be found in the file. That must not look like a
+/// finished run.
+#[test]
+fn unreadable_indexes_stop_the_run() {
+    const NBT: usize = 0xe0;
+    const BBT: usize = 0xf0;
+    let whole = fs::read("tests/fixtures/pst/sample.pst").unwrap();
+    let cases = [
+        // The entries only, then the whole page.
+        (damaged_sample(NBT, 488), "the node (NBT) index"),
+        (damaged_sample(NBT, 512), "the node (NBT) index"),
+        (damaged_sample(BBT, 488), "the block (BBT) index"),
+        (damaged_sample(BBT, 512), "the block (BBT) index"),
+        // An incomplete copy that ends before the index.
+        (whole[..0x1000].to_vec(), "its indexes"),
+    ];
+    for (bytes, index) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("damaged.pst");
+        fs::write(&input, bytes).unwrap();
+        let out = tmp.path().join("out");
+        for (command, extra) in [
+            ("export-files", ["--jobs", "1"].as_slice()),
+            ("export-files", &["--jobs", "4"]),
+            ("extract", &[]),
+        ] {
+            let (success, stderr) = pstd(command, &input, &out, extra);
+            assert!(!success, "{command} {index}");
+            assert!(
+                stderr.contains("damaged or incomplete")
+                    && stderr.contains(&format!("{index} cannot be read")),
+                "{command}: {stderr}"
+            );
+            if command == "export-files" {
+                // Nothing is published and the staging directory is gone.
+                assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+            }
+        }
+    }
+}
+
+/// A damaged file is reported as failed, and the files after it are still extracted.
+#[test]
+fn batch_continues_after_an_unreadable_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("in");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("a.pst"), damaged_sample(0xe0, 488)).unwrap();
+    fs::copy("tests/fixtures/pst/sample.pst", input.join("b.pst")).unwrap();
+    for jobs in ["1", "2"] {
         let out = tmp.path().join(jobs);
-        assert!(export(input.to_str().unwrap(), &out, jobs));
-        let content = rows(&fs::read(out.join("email_content.ndjson")).unwrap());
-        assert_eq!(content.len(), 1);
-        assert_eq!(content[0]["item_type"], "metadata_status");
-        assert_eq!(fs::read(out.join("message_status.ndjson")).unwrap(), b"");
-        assert_eq!(fs::read_dir(out.join("eml")).unwrap().count(), 0);
+        let (success, _) = pstd("batch", &input, &out, &["--jobs", jobs]);
+        assert!(!success);
         let summary: Value =
-            serde_json::from_slice(&fs::read(out.join("run_summary.json")).unwrap()).unwrap();
-        assert_eq!(summary["messages"], 1);
-        assert_eq!(summary["unavailable_messages"], 0);
+            serde_json::from_slice(&fs::read(out.join("batch_summary.json")).unwrap()).unwrap();
+        assert_eq!(summary["pst_failed"], 1);
+        assert_eq!(summary["pst_not_run"], 0);
+        let items = summary["items"].as_array().unwrap();
+        assert!(items[0]["message"].as_str().unwrap().contains("(NBT)"));
+        assert_ne!(items[1]["status"], "failed");
     }
 }

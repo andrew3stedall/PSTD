@@ -365,13 +365,31 @@ fn extract_metadata_with_limits(
         header.roots.bbt_root,
         limits,
         header.variant,
-    )?;
+    )
+    .map_err(|error| unreadable_index("block (BBT)", error))?;
     let nbt = NbtIndex::load_root_with_limits_for_variant(
         &reader,
         header.roots.nbt_root,
         limits,
         header.variant,
-    )?;
+    )
+    .map_err(|error| unreadable_index("node (NBT)", error))?;
+    // Every mailbox has nodes and blocks, even one without messages. Extracting nothing
+    // from an index without entries must not look like success.
+    for (tree, empty) in [
+        (
+            "block (BBT)",
+            bbt.entries.is_empty() && !bbt.page_limit_reached,
+        ),
+        (
+            "node (NBT)",
+            nbt.entries.is_empty() && !nbt.page_limit_reached,
+        ),
+    ] {
+        if empty {
+            return Err(unreadable_index(tree, "it has no readable entries"));
+        }
+    }
 
     let (mut root_folder, mut root_inventory) = root_folder_from_header(pst_id, &header);
     let mut issues = Vec::new();
@@ -1555,6 +1573,10 @@ fn discover_folder_hierarchy(
 
 /// Item envelopes allowed per decodable candidate; bounds the undecoded inventory.
 const INVENTORY_ITEMS_PER_CANDIDATE: usize = 10;
+
+fn unreadable_index(tree: &str, reason: impl std::fmt::Display) -> PstdError {
+    PstdError::UnreadableIndex(format!("the {tree} index cannot be read: {reason}"))
+}
 
 fn limit_warning(run_id: &str, code: &str, message: String) -> StatusRecord {
     StatusRecord {

@@ -25,6 +25,10 @@ pub enum PstdError {
         message: String,
     },
 
+    /// The file has no usable node or block index, so nothing in it can be found.
+    #[error("the PST is damaged or incomplete: {0}")]
+    UnreadableIndex(String),
+
     #[error("unsupported pst feature: {0}")]
     UnsupportedPstFeature(String),
 
