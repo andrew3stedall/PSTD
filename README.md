@@ -121,9 +121,10 @@ by `attachment_key` and read `materialized_path` relative to the export root.
 `run_summary.json` for counts and parser limits.
 
 The command defaults to at most eight workers. Use `--jobs 1` to run serially
-or specify a limit from 1 to 64. Add `--deduplicate-attachments` to store
-identical attachment bytes once per export under `attachments/sha256/<sha256>`
-while preserving per-message metadata and retrieval by `attachment_key`. See
+or specify a limit from 1 to 64. Add `--pack-emails` to write all emails into one
+`eml.tar` with an index instead of one file each. Add `--deduplicate-attachments`
+to store identical attachment bytes once per export under
+`attachments/sha256/<sha256>` while preserving per-message metadata and retrieval by `attachment_key`. See
 [direct export behavior and measurements](docs/operations/direct-export.md).
 
 ## Performance and scale

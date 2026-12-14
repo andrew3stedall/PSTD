@@ -32,6 +32,16 @@ destination the 16,000-message benchmark mailboxes export in about 1.3–1.4 s
 instead of 2.1–2.6 s, using about 40 MB more peak memory. Output bytes, paths and
 order are unchanged. See [the export guide](../operations/direct-export.md).
 
+## Optional packed emails (#658)
+
+Added opt-in `--pack-emails` to `pstd export-files`. It writes all emails into one
+standard `eml.tar` instead of one file each, and their positions into
+`eml_index.ndjson`, so one email can be read without unpacking. Unpacking gives
+the same files as a normal export, and the bytes do not depend on the number of
+workers. On a Btrfs destination the 16,000-message benchmark mailboxes export in
+about 0.6 s instead of 1.0 s. On tmpfs the time is unchanged. See
+[the export guide](../operations/direct-export.md).
+
 ## Shared external attachments (#650)
 
 Added opt-in `--deduplicate-attachments` to `pstd export-files`. Identical
