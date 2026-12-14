@@ -321,6 +321,21 @@ fn decode_attachment_block(
         return decode_utf16_compact_attachment_table(message_key, &block.bytes, start_ordinal);
     }
 
+    if let Some(status) = TableContext::empty_table_status(&block.bytes, block.block_ref.offset.0)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok((
+            Vec::new(),
+            Vec::new(),
+            AttachmentTableWiringReport {
+                row_count: 0,
+                payload_count: 0,
+                missing_payload_count: 0,
+                status,
+            },
+        ));
+    }
+
     match TableContext::parse_with_report(&block.bytes, block.block_ref.offset.0) {
         Ok(table_report) => {
             let (payloads, unavailable_records, mut report) = match resolver {

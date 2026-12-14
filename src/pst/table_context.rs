@@ -1,8 +1,8 @@
 use crate::error::{PstdError, PstdResult};
-use crate::pst::binary::{slice_at, u16_le_at, u32_le_at};
+use crate::pst::binary::{slice_at, u16_le_at};
 use crate::pst::mapi::{byte_swapped_tag, has_known_value_type, property_def};
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct TableColumn {
     pub tag: u32,
     pub offset: u16,
@@ -59,12 +59,15 @@ pub struct TableContextParseReport {
     pub status: String,
 }
 
-impl TableContext {
-    pub fn parse(buf: &[u8], base_offset: u64) -> PstdResult<Self> {
-        Ok(Self::parse_with_report(buf, base_offset)?.context)
-    }
+struct TableHeader {
+    declared_column_count: usize,
+    declared_row_count: usize,
+    row_width: usize,
+    rows_start: usize,
+}
 
-    pub fn parse_with_report(buf: &[u8], base_offset: u64) -> PstdResult<TableContextParseReport> {
+impl TableHeader {
+    fn parse(buf: &[u8], base_offset: u64) -> PstdResult<Self> {
         if buf.len() < 8 {
             return Err(PstdError::pst_parse(
                 Some(base_offset),
@@ -72,21 +75,100 @@ impl TableContext {
             ));
         }
         let declared_column_count = u16_le_at(buf, 0, base_offset)? as usize;
-        let declared_row_count = u16_le_at(buf, 2, base_offset)? as usize;
-        let row_width = u16_le_at(buf, 4, base_offset)? as usize;
-        let mut cursor = 8usize;
-        let mut columns = Vec::new();
-        for _ in 0..declared_column_count {
-            if cursor + 8 > buf.len() {
-                break;
-            }
-            columns.push(TableColumn {
-                tag: u32_le_at(buf, cursor, base_offset)?,
-                offset: u16_le_at(buf, cursor + 4, base_offset)?,
-                width: u16_le_at(buf, cursor + 6, base_offset)?,
-            });
-            cursor += 8;
+        // Only complete descriptors advance the cursor, including on truncated tables.
+        let parsed_columns = declared_column_count.min((buf.len() - 8) / 8);
+        Ok(Self {
+            declared_column_count,
+            declared_row_count: u16_le_at(buf, 2, base_offset)? as usize,
+            row_width: u16_le_at(buf, 4, base_offset)? as usize,
+            rows_start: 8 + 8 * parsed_columns,
+        })
+    }
+
+    fn columns<'a>(&self, buf: &'a [u8]) -> impl Iterator<Item = TableColumn> + 'a {
+        buf[8..self.rows_start]
+            .chunks_exact(8)
+            .map(|bytes| TableColumn {
+                tag: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                offset: u16::from_le_bytes([bytes[4], bytes[5]]),
+                width: u16::from_le_bytes([bytes[6], bytes[7]]),
+            })
+    }
+}
+
+fn first_unknowns(columns: impl Iterator<Item = TableColumn>) -> [Option<TableColumn>; 2] {
+    let mut unknown = columns.filter(|column| is_unknown_tag(column.tag));
+    [unknown.next(), unknown.next()]
+}
+
+fn table_status(
+    truncated_column_count: usize,
+    truncated_row_count: usize,
+    omitted_value_count: usize,
+    unknown: &[Option<TableColumn>; 2],
+) -> String {
+    let base_status = if truncated_column_count == 0
+        && truncated_row_count == 0
+        && omitted_value_count == 0
+    {
+        "table_context_parsed".to_string()
+    } else {
+        format!(
+                "table_context_parsed_with_issues; truncated_columns={truncated_column_count}; truncated_rows={truncated_row_count}; omitted_values={omitted_value_count}"
+            )
+    };
+    if let Some(first) = unknown[0] {
+        let second = unknown[1].unwrap_or_default();
+        let first_unknown_column_tag = first.tag;
+        let second_unknown_column_tag = second.tag;
+        let first_unknown_column_tag_low_word = first.tag as u16;
+        let first_unknown_column_tag_high_word = (first.tag >> 16) as u16;
+        let second_unknown_column_tag_low_word = second.tag as u16;
+        let second_unknown_column_tag_high_word = (second.tag >> 16) as u16;
+        let first_unknown_column_offset = first.offset;
+        let first_unknown_column_width = first.width;
+        let second_unknown_column_offset = second.offset;
+        let second_unknown_column_width = second.width;
+        format!(
+                "{base_status}; subnode_table_first_unknown_tag={first_unknown_column_tag}; subnode_table_second_unknown_tag={second_unknown_column_tag}; subnode_table_first_unknown_tag_low_word={first_unknown_column_tag_low_word}; subnode_table_first_unknown_tag_high_word={first_unknown_column_tag_high_word}; subnode_table_second_unknown_tag_low_word={second_unknown_column_tag_low_word}; subnode_table_second_unknown_tag_high_word={second_unknown_column_tag_high_word}; subnode_table_first_unknown_offset={first_unknown_column_offset}; subnode_table_first_unknown_width={first_unknown_column_width}; subnode_table_second_unknown_offset={second_unknown_column_offset}; subnode_table_second_unknown_width={second_unknown_column_width}"
+            )
+    } else {
+        base_status
+    }
+}
+
+impl TableContext {
+    pub fn parse(buf: &[u8], base_offset: u64) -> PstdResult<Self> {
+        Ok(Self::parse_with_report(buf, base_offset)?.context)
+    }
+
+    /// A fallback probe only consumes rows and status. When no complete row
+    /// fits, only the first two unknown descriptors contribute to that status.
+    /// A zero-width row still counts as a row in the flat format.
+    pub(crate) fn empty_table_status(buf: &[u8], base_offset: u64) -> PstdResult<Option<String>> {
+        let header = TableHeader::parse(buf, base_offset)?;
+        if header.declared_row_count > 0 && header.row_width <= buf.len() - header.rows_start {
+            return Ok(None);
         }
+        let parsed_columns = (header.rows_start - 8) / 8;
+        Ok(Some(table_status(
+            header.declared_column_count - parsed_columns,
+            header.declared_row_count,
+            0,
+            &first_unknowns(header.columns(buf)),
+        )))
+    }
+
+    pub fn parse_with_report(buf: &[u8], base_offset: u64) -> PstdResult<TableContextParseReport> {
+        let header = TableHeader::parse(buf, base_offset)?;
+        let TableHeader {
+            declared_column_count,
+            declared_row_count,
+            row_width,
+            ..
+        } = header;
+        let mut cursor = header.rows_start;
+        let columns = header.columns(buf).collect::<Vec<_>>();
 
         let parsed_column_count = columns.len();
         let truncated_column_count = declared_column_count.saturating_sub(parsed_column_count);
@@ -167,55 +249,17 @@ impl TableContext {
         let unknown_value_count = value_count
             .saturating_sub(selected_value_count)
             .saturating_sub(plausible_value_count);
-        let unknown_columns = columns
-            .iter()
-            .filter(|column| is_unknown_tag(column.tag))
-            .collect::<Vec<_>>();
-        let first_unknown_column_tag = unknown_columns
-            .first()
-            .map(|column| column.tag)
-            .unwrap_or(0);
-        let second_unknown_column_tag =
-            unknown_columns.get(1).map(|column| column.tag).unwrap_or(0);
-        let first_unknown_column_tag_low_word = (first_unknown_column_tag & 0xffff) as u16;
-        let first_unknown_column_tag_high_word = (first_unknown_column_tag >> 16) as u16;
-        let second_unknown_column_tag_low_word = (second_unknown_column_tag & 0xffff) as u16;
-        let second_unknown_column_tag_high_word = (second_unknown_column_tag >> 16) as u16;
-        let first_unknown_column_offset = unknown_columns
-            .first()
-            .map(|column| column.offset)
-            .unwrap_or(0);
-        let first_unknown_column_width = unknown_columns
-            .first()
-            .map(|column| column.width)
-            .unwrap_or(0);
-        let second_unknown_column_offset = unknown_columns
-            .get(1)
-            .map(|column| column.offset)
-            .unwrap_or(0);
-        let second_unknown_column_width = unknown_columns
-            .get(1)
-            .map(|column| column.width)
-            .unwrap_or(0);
+        let unknown = first_unknowns(columns.iter().copied());
+        let first = unknown[0].unwrap_or_default();
+        let second = unknown[1].unwrap_or_default();
         let parsed_row_count = rows.len();
         let truncated_row_count = declared_row_count.saturating_sub(parsed_row_count);
-        let base_status = if truncated_column_count == 0
-            && truncated_row_count == 0
-            && omitted_value_count == 0
-        {
-            "table_context_parsed".to_string()
-        } else {
-            format!(
-                "table_context_parsed_with_issues; truncated_columns={truncated_column_count}; truncated_rows={truncated_row_count}; omitted_values={omitted_value_count}"
-            )
-        };
-        let status = if unknown_column_count > 0 {
-            format!(
-                "{base_status}; subnode_table_first_unknown_tag={first_unknown_column_tag}; subnode_table_second_unknown_tag={second_unknown_column_tag}; subnode_table_first_unknown_tag_low_word={first_unknown_column_tag_low_word}; subnode_table_first_unknown_tag_high_word={first_unknown_column_tag_high_word}; subnode_table_second_unknown_tag_low_word={second_unknown_column_tag_low_word}; subnode_table_second_unknown_tag_high_word={second_unknown_column_tag_high_word}; subnode_table_first_unknown_offset={first_unknown_column_offset}; subnode_table_first_unknown_width={first_unknown_column_width}; subnode_table_second_unknown_offset={second_unknown_column_offset}; subnode_table_second_unknown_width={second_unknown_column_width}"
-            )
-        } else {
-            base_status
-        };
+        let status = table_status(
+            truncated_column_count,
+            truncated_row_count,
+            omitted_value_count,
+            &unknown,
+        );
 
         Ok(TableContextParseReport {
             context: Self { columns, rows },
@@ -241,16 +285,16 @@ impl TableContext {
             byte_swapped_plausible_value_count,
             low_word_known_type_value_count,
             high_word_known_type_value_count,
-            first_unknown_column_tag,
-            second_unknown_column_tag,
-            first_unknown_column_tag_low_word,
-            first_unknown_column_tag_high_word,
-            second_unknown_column_tag_low_word,
-            second_unknown_column_tag_high_word,
-            first_unknown_column_offset,
-            first_unknown_column_width,
-            second_unknown_column_offset,
-            second_unknown_column_width,
+            first_unknown_column_tag: first.tag,
+            second_unknown_column_tag: second.tag,
+            first_unknown_column_tag_low_word: first.tag as u16,
+            first_unknown_column_tag_high_word: (first.tag >> 16) as u16,
+            second_unknown_column_tag_low_word: second.tag as u16,
+            second_unknown_column_tag_high_word: (second.tag >> 16) as u16,
+            first_unknown_column_offset: first.offset,
+            first_unknown_column_width: first.width,
+            second_unknown_column_offset: second.offset,
+            second_unknown_column_width: second.width,
             status,
         })
     }
@@ -285,6 +329,33 @@ fn known_value_type_code(code: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::TableContext;
+
+    #[test]
+    fn empty_probe_matches_full_parser_at_descriptor_and_row_boundaries() {
+        for width in [0u16, 1, 4, 32] {
+            for rows in [0u16, 1, 3] {
+                let mut buf = vec![4, 0];
+                buf.extend(rows.to_le_bytes());
+                buf.extend(width.to_le_bytes());
+                buf.extend([0, 0]);
+                for tag in [0x0037_001fu32, 0x9000_9999, 0x1234_aaaa, 0x0000_abcd] {
+                    buf.extend(tag.to_le_bytes());
+                    buf.extend([0, 0, 4, 0]);
+                }
+                buf.extend([0; 12]);
+                for end in 0..=buf.len() {
+                    let probe = TableContext::empty_table_status(&buf[..end], 17);
+                    match TableContext::parse_with_report(&buf[..end], 17) {
+                        Err(err) => assert_eq!(probe.unwrap_err().to_string(), err.to_string()),
+                        Ok(full) => assert_eq!(
+                            probe.unwrap(),
+                            full.context.rows.is_empty().then_some(full.status)
+                        ),
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn reports_table_parse_diagnostics() {
