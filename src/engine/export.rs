@@ -325,8 +325,8 @@ mod tests {
         for jobs in [1, 8] {
             let missing = tmp.path().join("missing");
             let error = extract_with_mail(FIXTURE, "run", "pst", &missing, jobs)
-                .err()
-                .expect("a missing directory must fail");
+                .map(drop)
+                .expect_err("a missing directory must fail");
             assert!(!error.to_string().contains("EML writer stopped"));
 
             let mail = tmp.path().join(jobs.to_string());
@@ -334,8 +334,8 @@ mod tests {
             extract_with_mail(FIXTURE, "run", "pst", &mail, jobs).unwrap();
             assert!(fs::read_dir(&mail).unwrap().count() > 1);
             let error = extract_with_mail(FIXTURE, "run", "pst", &mail, jobs)
-                .err()
-                .expect("existing message files must fail");
+                .map(drop)
+                .expect_err("existing message files must fail");
             assert!(error.to_string().contains("ambiguous message ID"));
         }
     }

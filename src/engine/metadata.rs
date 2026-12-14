@@ -201,7 +201,7 @@ fn decode_batches(
     };
     let workers = jobs.min(entries.len().div_ceil(DECODE_BATCH));
     let mut chunks = std::thread::scope(|scope| {
-        let others = (1..workers).map(|_| scope.spawn(&run)).collect::<Vec<_>>();
+        let others = (1..workers).map(|_| scope.spawn(run)).collect::<Vec<_>>();
         let mut chunks = run()?;
         for other in others {
             chunks.append(&mut other.join().expect("message decoder panicked")?);

@@ -2,6 +2,14 @@
 
 _Last reviewed: 14 December 2026._
 
+## EML files written while decoding (#652)
+
+`pstd export-files` writes EML files while later messages are still being
+decoded, and counts attachment-table diagnostics in one pass. On a Btrfs
+destination the 16,000-message benchmark mailboxes export in about 1.3–1.4 s
+instead of 2.1–2.6 s, using about 40 MB more peak memory. Output bytes, paths and
+order are unchanged. See [the export guide](../operations/direct-export.md).
+
 ## Shared external attachments (#650)
 
 Added opt-in `--deduplicate-attachments` to `pstd export-files`. Identical
