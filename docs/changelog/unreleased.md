@@ -14,6 +14,14 @@ Fixed an error introduced by the change to write EML files while decoding: a PST
 without any indexed nodes failed with `message was not rendered` instead of
 exporting its status row.
 
+## EML files written while decoding (#652)
+
+`pstd export-files` writes EML files while later messages are still being
+decoded, and counts attachment-table diagnostics in one pass. On a Btrfs
+destination the 16,000-message benchmark mailboxes export in about 1.3–1.4 s
+instead of 2.1–2.6 s, using about 40 MB more peak memory. Output bytes, paths and
+order are unchanged. See [the export guide](../operations/direct-export.md).
+
 ## Optional packed emails (#658)
 
 Added opt-in `--pack-emails` to `pstd export-files`. It writes all emails into one
@@ -23,14 +31,6 @@ the same files as a normal export, and the bytes do not depend on the number of
 workers. On a Btrfs destination the 16,000-message benchmark mailboxes export in
 about 0.6 s instead of 1.0 s. On tmpfs the time is unchanged. See
 [the export guide](../operations/direct-export.md).
-
-## EML files written while decoding (#652)
-
-`pstd export-files` writes EML files while later messages are still being
-decoded, and counts attachment-table diagnostics in one pass. On a Btrfs
-destination the 16,000-message benchmark mailboxes export in about 1.3–1.4 s
-instead of 2.1–2.6 s, using about 40 MB more peak memory. Output bytes, paths and
-order are unchanged. See [the export guide](../operations/direct-export.md).
 
 ## Shared external attachments (#650)
 
