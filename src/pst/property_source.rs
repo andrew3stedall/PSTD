@@ -17,22 +17,45 @@ pub(crate) fn resolve_values(
     limits: ParserLimits,
 ) {
     for entry in &mut bth.entries {
-        let Some(hnid) = entry.unresolved_hnid else {
-            continue;
-        };
-        if hnid & 0x1f == 0 {
-            continue;
-        } // Invalid heap ID, not a subnode.
-        let Some(root) = root else { continue };
-        let candidate = find_data_bid(root, hnid, reader, bbt, limits);
-        let Some(bid) = candidate else {
-            continue;
-        };
-        if let Ok(payload) = load_attachment_data_payload(reader, bbt, bid, None, limits) {
-            entry.value = payload.bytes;
+        if let Some(bytes) = resolve_value(entry.unresolved_hnid, root, reader, bbt, limits) {
+            entry.value = bytes;
             entry.unresolved_hnid = None;
         }
     }
+}
+
+pub(super) fn resolve_heap_values(
+    properties: &mut crate::pst::bth::HeapProperties<'_>,
+    root: Option<BlockId>,
+    reader: &PstByteReader,
+    bbt: &BbtIndex,
+    limits: ParserLimits,
+) {
+    for entry in &mut properties.entries {
+        if let Some(bytes) = resolve_value(entry.unresolved_hnid, root, reader, bbt, limits) {
+            entry.value = std::borrow::Cow::Owned(bytes);
+            entry.unresolved_hnid = None;
+        }
+    }
+}
+
+fn resolve_value(
+    hnid: Option<u32>,
+    root: Option<BlockId>,
+    reader: &PstByteReader,
+    bbt: &BbtIndex,
+    limits: ParserLimits,
+) -> Option<Vec<u8>> {
+    let hnid = hnid?;
+    if hnid & 0x1f == 0 {
+        return None;
+    } // Invalid heap ID, not a subnode.
+    let bid = find_data_bid(root?, hnid, reader, bbt, limits)?;
+    Some(
+        load_attachment_data_payload(reader, bbt, bid, None, limits)
+            .ok()?
+            .bytes,
+    )
 }
 
 /// Identify a PC's own namespace, never a sibling attachment's data tree.

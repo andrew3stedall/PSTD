@@ -53,6 +53,68 @@ impl BthMap {
         buf: &[u8],
         base_offset: u64,
     ) -> PstdResult<Self> {
+        Ok(HeapProperties::parse(heap, buf, base_offset)?.into_owned())
+    }
+
+    pub fn lookup(&self, key: &[u8]) -> Option<&[u8]> {
+        self.entries
+            .iter()
+            .find(|entry| entry.key.as_slice() == key)
+            .map(|entry| entry.value.as_slice())
+    }
+}
+
+/// Single-heap PC leaves can refer directly to the verified block. Keep the
+/// original non-PC key shape for the public evidence path and legacy inputs.
+pub(super) struct HeapProperties<'a> {
+    header: BthHeader,
+    pub entries: Vec<HeapProperty<'a>>,
+}
+
+pub(super) struct HeapProperty<'a> {
+    key: HeapKey<'a>,
+    pub value: std::borrow::Cow<'a, [u8]>,
+    pub unresolved_hnid: Option<u32>,
+}
+
+enum HeapKey<'a> {
+    Tag(u32),
+    Raw(&'a [u8]),
+}
+
+impl HeapProperty<'_> {
+    pub(super) fn tag(&self) -> Option<u32> {
+        match self.key {
+            HeapKey::Tag(tag) => Some(tag),
+            HeapKey::Raw(key) => Some(u32::from_le_bytes(key.get(..4)?.try_into().ok()?)),
+        }
+    }
+
+    fn into_owned(self) -> BthEntry {
+        BthEntry {
+            key: match self.key {
+                HeapKey::Tag(tag) => tag.to_le_bytes().to_vec(),
+                HeapKey::Raw(key) => key.to_vec(),
+            },
+            value: self.value.into_owned(),
+            unresolved_hnid: self.unresolved_hnid,
+        }
+    }
+}
+
+impl<'a> HeapProperties<'a> {
+    pub(super) fn into_owned(self) -> BthMap {
+        BthMap {
+            header: self.header,
+            entries: self
+                .entries
+                .into_iter()
+                .map(HeapProperty::into_owned)
+                .collect(),
+        }
+    }
+
+    pub(super) fn parse(heap: &HeapOnNode, buf: &'a [u8], base_offset: u64) -> PstdResult<Self> {
         let bth_header = heap.allocation_by_hid(buf, heap.header.user_root, base_offset)?;
         if bth_header.len() < 8 {
             return Err(PstdError::pst_parse(
@@ -100,13 +162,6 @@ impl BthMap {
             entries,
         })
     }
-
-    pub fn lookup(&self, key: &[u8]) -> Option<&[u8]> {
-        self.entries
-            .iter()
-            .find(|entry| entry.key.as_slice() == key)
-            .map(|entry| entry.value.as_slice())
-    }
 }
 
 fn parse_flat_entries(
@@ -147,15 +202,15 @@ fn parse_flat_entries(
     Ok(entries)
 }
 
-fn parse_heap_entries(
+fn parse_heap_entries<'a>(
     heap: &HeapOnNode,
-    heap_buf: &[u8],
-    allocation: &[u8],
+    heap_buf: &'a [u8],
+    allocation: &'a [u8],
     key_size: u8,
     value_size: u8,
     index_levels: u8,
     base_offset: u64,
-) -> PstdResult<Vec<BthEntry>> {
+) -> PstdResult<Vec<HeapProperty<'a>>> {
     if index_levels == 0 {
         return parse_heap_leaf_entries(
             heap,
@@ -175,8 +230,8 @@ fn parse_heap_entries(
         ));
     }
 
-    let mut entries = Vec::new();
     let entry_count = allocation.len() / entry_size;
+    let mut entries = Vec::with_capacity(entry_count.min(MAX_BTH_ENTRIES));
     for idx in 0..entry_count.min(MAX_BTH_ENTRIES) {
         let cursor = idx * entry_size;
         let child_hid = u32::from_le_bytes([
@@ -204,14 +259,14 @@ fn parse_heap_entries(
     Ok(entries)
 }
 
-fn parse_heap_leaf_entries(
+fn parse_heap_leaf_entries<'a>(
     heap: &HeapOnNode,
-    heap_buf: &[u8],
-    allocation: &[u8],
+    heap_buf: &'a [u8],
+    allocation: &'a [u8],
     key_size: u8,
     value_size: u8,
     base_offset: u64,
-) -> PstdResult<Vec<BthEntry>> {
+) -> PstdResult<Vec<HeapProperty<'a>>> {
     let entry_size = key_size as usize + value_size as usize;
     if entry_size == 0 {
         return Err(PstdError::pst_parse(
@@ -220,8 +275,8 @@ fn parse_heap_leaf_entries(
         ));
     }
 
-    let mut entries = Vec::new();
     let entry_count = allocation.len() / entry_size;
+    let mut entries = Vec::with_capacity(entry_count.min(MAX_BTH_ENTRIES));
     for idx in 0..entry_count.min(MAX_BTH_ENTRIES) {
         let cursor = idx * entry_size;
         let raw_key = slice_at(allocation, cursor, key_size as usize, base_offset)?;
@@ -242,13 +297,13 @@ fn parse_heap_leaf_entries(
     Ok(entries)
 }
 
-fn property_context_entry(
+fn property_context_entry<'a>(
     heap: &HeapOnNode,
-    buf: &[u8],
-    raw_key: &[u8],
-    raw_value: &[u8],
+    buf: &'a [u8],
+    raw_key: &'a [u8],
+    raw_value: &'a [u8],
     base_offset: u64,
-) -> BthEntry {
+) -> HeapProperty<'a> {
     if raw_key.len() == 2 && raw_value.len() >= 6 {
         let prop_id = u16::from_le_bytes([raw_key[0], raw_key[1]]);
         let prop_type = u16::from_le_bytes([raw_value[0], raw_value[1]]);
@@ -258,26 +313,26 @@ fn property_context_entry(
         let inline = matches!(prop_type, 0x0002 | 0x0003 | 0x0004 | 0x000a | 0x000b);
         let mut unresolved_hnid = None;
         let value = if prop_type == PTYP_OBJECT || inline {
-            value_hnid.to_le_bytes().to_vec()
+            &raw_value[2..6]
         } else if value_hnid == 0 {
-            Vec::new()
+            &[][..]
         } else if let Some(bytes) = heap.try_allocation_by_hnid(buf, value_hnid, base_offset) {
-            bytes.to_vec()
+            bytes
         } else {
             unresolved_hnid = Some(value_hnid);
-            value_hnid.to_le_bytes().to_vec()
+            &raw_value[2..6]
         };
-        return BthEntry {
+        return HeapProperty {
             unresolved_hnid,
-            key: tag.to_le_bytes().to_vec(),
-            value,
+            key: HeapKey::Tag(tag),
+            value: std::borrow::Cow::Borrowed(value),
         };
     }
 
-    BthEntry {
+    HeapProperty {
         unresolved_hnid: None,
-        key: raw_key.to_vec(),
-        value: raw_value.to_vec(),
+        key: HeapKey::Raw(raw_key),
+        value: std::borrow::Cow::Borrowed(raw_value),
     }
 }
 
@@ -286,6 +341,65 @@ mod tests {
     use super::{property_context_entry, BthMap};
     use crate::pst::heap::{HeapAllocation, HeapHeader, HeapOnNode};
     use crate::pst::mapi::{PR_ATTACH_DATA_OBJ, PR_SUBJECT};
+
+    #[test]
+    fn projected_heap_preserves_last_tag_shape_errors_and_raw_headers() {
+        use super::{HeapKey, HeapProperties, HeapProperty};
+        use crate::pst::mapi::{PR_BODY, PR_MESSAGE_FLAGS, PR_TRANSPORT_MESSAGE_HEADERS};
+        use crate::pst::property_context::{MessageProperties, PropertyContext};
+        let make = || {
+            let entry = |tag, bytes: &'static [u8], unresolved_hnid| HeapProperty {
+                key: HeapKey::Tag(tag),
+                value: std::borrow::Cow::Borrowed(bytes),
+                unresolved_hnid,
+            };
+            HeapProperties {
+                header: super::BthHeader {
+                    key_size: 4,
+                    value_size: 6,
+                    entry_count: 9,
+                    root_allocation: 0,
+                },
+                entries: vec![
+                    entry(PR_SUBJECT, b"a\0", None),
+                    entry(PR_SUBJECT.swap_bytes(), b"b\0", None),
+                    entry(PR_BODY, b"x\0", None),
+                    entry(PR_BODY, &[0x3f, 0, 0, 0], Some(0x3f)),
+                    entry(PR_TRANSPORT_MESSAGE_HEADERS, b"H\0", None),
+                    entry(PR_MESSAGE_FLAGS, &[1], None),
+                    entry(0x7654_001f, b"p", None),
+                    entry(0xdead_beef, b"s", None),
+                    entry(0xffff_fffe, b"overwritten", None),
+                ],
+            }
+        };
+        let full = MessageProperties::full(
+            PropertyContext::from_owned_bth(make().into_owned(), None).unwrap(),
+            "heap_bth".into(),
+        );
+        let lean = MessageProperties::project(make(), None, "heap_bth".into());
+        assert_eq!(lean.parsed_property_count, full.parsed_property_count);
+        assert_eq!(lean.unknown_property_count, full.unknown_property_count);
+        assert_eq!(lean.selected_property_count, full.selected_property_count);
+        assert_eq!(lean.decode_error_count, full.decode_error_count);
+        assert_eq!(lean.metadata_only_status(), full.metadata_only_status());
+        assert_eq!(
+            lean.context.string_value(PR_SUBJECT),
+            full.context.string_value(PR_SUBJECT)
+        );
+        assert_eq!(
+            lean.context
+                .value(PR_TRANSPORT_MESSAGE_HEADERS)
+                .unwrap()
+                .raw,
+            b"H\0"
+        );
+        assert!(lean.context.value(PR_BODY).unwrap().decoded.is_none());
+        assert_eq!(
+            lean.context.value(PR_BODY).unwrap().status,
+            "property_value_reference_unresolved"
+        );
+    }
 
     #[test]
     fn parses_legacy_flat_bth_entries() {
@@ -348,7 +462,8 @@ mod tests {
         raw_value.extend_from_slice(&0x684u32.to_le_bytes());
 
         let entry =
-            property_context_entry(&heap, b"aliased", &0x3701u16.to_le_bytes(), &raw_value, 0);
+            property_context_entry(&heap, b"aliased", &0x3701u16.to_le_bytes(), &raw_value, 0)
+                .into_owned();
 
         assert_eq!(entry.key, PR_ATTACH_DATA_OBJ.to_le_bytes());
         assert_eq!(entry.value, 0x684u32.to_le_bytes());
@@ -361,7 +476,7 @@ mod tests {
         let entry = |ty: u16, hnid: u32| {
             let mut raw = ty.to_le_bytes().to_vec();
             raw.extend(hnid.to_le_bytes());
-            property_context_entry(&heap, &bytes, &0x1000u16.to_le_bytes(), &raw, 0)
+            property_context_entry(&heap, &bytes, &0x1000u16.to_le_bytes(), &raw, 0).into_owned()
         };
         for ty in [0x001e, 0x001f, 0x0102] {
             let empty = entry(ty, 0);

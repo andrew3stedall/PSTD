@@ -513,6 +513,7 @@ fn extract_metadata_with_limits(
                 limits,
                 fallback_charset,
                 reference,
+                archive,
             ) {
                 Ok((properties, is_heap, reader)) => {
                     let subnodes =
@@ -523,7 +524,7 @@ fn extract_metadata_with_limits(
                     stats.pq6_decode_error_count += properties.decode_error_count;
                     let selected_charset = Some(properties.charset_resolution.charset.as_str());
 
-                    let mut message = message_from_properties(
+                    let mut message = crate::pst::message_metadata::message_fields(
                         run_id,
                         pst_id,
                         owner_folder_key,
@@ -565,6 +566,7 @@ fn extract_metadata_with_limits(
                     stats.pq6_body_fallback_records += body_report.fallback_record_count;
 
                     if loaded_body_payloads.is_empty() {
+                        message.extraction_status = properties.metadata_only_status();
                         message.body_status = body_report.status.clone();
                         if unresolved_body_records.is_empty() {
                             bodies.push(unavailable_body_record(
@@ -688,7 +690,7 @@ fn extract_metadata_with_limits(
                                 mut property_context_attachments,
                                 mut embedded_message_candidates,
                                 attachment_property_report,
-                            ) = attachment_payloads_from_property_context_subnodes_with_pool(
+                            ) = crate::pst::attachment_property_context::message_attachment_properties(
                                 &message.message_key,
                                 &loaded_subnodes.payloads,
                                 &reader,
@@ -696,6 +698,7 @@ fn extract_metadata_with_limits(
                                 limits,
                                 selected_charset,
                                 &pool,
+                                archive,
                             );
                             for candidate in embedded_message_candidates.drain(..) {
                                 embedded_message_outputs.push(recover_embedded_message(

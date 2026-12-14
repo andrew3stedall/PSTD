@@ -28,6 +28,48 @@ pub fn message_from_properties(
     node_id: NodeId,
     properties: &PropertyContext,
 ) -> MessageRecord {
+    let report_controls = [
+        ("read_receipt", PR_READ_RECEIPT_REQUESTED),
+        ("reply_requested", PR_REPLY_REQUESTED),
+        ("delivery_report", PR_ORIGINATOR_DELIVERY_REPORT_REQUESTED),
+        ("delete_after_submit", PR_DELETE_AFTER_SUBMIT),
+    ]
+    .into_iter()
+    .filter_map(|(name, tag)| {
+        properties
+            .string_value(tag)
+            .map(|value| format!("{name}={value}"))
+    })
+    .collect::<Vec<_>>();
+
+    let mut message = message_fields(run_id, pst_id, folder_key, folder_path, node_id, properties);
+    message.metadata_status = if report_controls.is_empty() {
+        "metadata_projected_without_report_controls".to_string()
+    } else {
+        format!(
+            "metadata_projected; report_controls={}",
+            report_controls.join(",")
+        )
+    };
+    message.extraction_status = format!(
+        "metadata_only; {}; {}",
+        properties.pq9_status(),
+        properties.pq10_status()
+    );
+    message.body_status = "deferred_to_m5".to_string();
+    message.attachment_status = "deferred_to_m5".to_string();
+    message
+}
+
+/// Extraction fills the final statuses once body and attachment results are known.
+pub(crate) fn message_fields(
+    run_id: &str,
+    pst_id: &str,
+    folder_key: &str,
+    folder_path: &str,
+    node_id: NodeId,
+    properties: &PropertyContext,
+) -> MessageRecord {
     let message_identity = format!("node_{:x}", node_id.0);
     let subject = properties.first_string_value(&[PR_SUBJECT, PR_SUBJECT_A]);
     let message_class = properties.first_string_value(&[PR_MESSAGE_CLASS, PR_MESSAGE_CLASS_A]);
@@ -51,20 +93,6 @@ pub fn message_from_properties(
 
     let sender_email =
         properties.first_string_value(&[PR_SENDER_EMAIL_ADDRESS, PR_SENDER_EMAIL_ADDRESS_A]);
-    let report_controls = [
-        ("read_receipt", PR_READ_RECEIPT_REQUESTED),
-        ("reply_requested", PR_REPLY_REQUESTED),
-        ("delivery_report", PR_ORIGINATOR_DELIVERY_REPORT_REQUESTED),
-        ("delete_after_submit", PR_DELETE_AFTER_SUBMIT),
-    ]
-    .into_iter()
-    .filter_map(|(name, tag)| {
-        properties
-            .string_value(tag)
-            .map(|value| format!("{name}={value}"))
-    })
-    .collect::<Vec<_>>();
-
     MessageRecord {
         run_id: run_id.to_string(),
         pst_id: pst_id.to_string(),
@@ -123,22 +151,11 @@ pub fn message_from_properties(
         has_html_body: false,
         has_attachments,
         attachment_count: 0,
-        metadata_status: if report_controls.is_empty() {
-            "metadata_projected_without_report_controls".to_string()
-        } else {
-            format!(
-                "metadata_projected; report_controls={}",
-                report_controls.join(",")
-            )
-        },
+        metadata_status: String::new(),
         threading_status,
-        body_status: "deferred_to_m5".to_string(),
-        attachment_status: "deferred_to_m5".to_string(),
-        extraction_status: format!(
-            "metadata_only; {}; {}",
-            properties.pq9_status(),
-            properties.pq10_status()
-        ),
+        body_status: String::new(),
+        attachment_status: String::new(),
+        extraction_status: String::new(),
     }
 }
 

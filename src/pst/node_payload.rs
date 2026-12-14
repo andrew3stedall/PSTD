@@ -1,6 +1,6 @@
 use crate::error::PstdResult;
 use crate::pst::bbt::BbtIndex;
-use crate::pst::bth::{BthHeader, BthMap};
+use crate::pst::bth::{BthHeader, BthMap, HeapProperties};
 use crate::pst::heap::{
     heap_candidates, heap_signature_offsets_with_limit, HeapOnNode, PQ12_MAX_HEAP_SCAN_OFFSET,
 };
@@ -8,7 +8,9 @@ use crate::pst::limits::ParserLimits;
 use crate::pst::nbt::NbtEntry;
 use crate::pst::payload::{load_payload_block, PayloadBlock};
 use crate::pst::pc_tree::read_property_context_tree;
-use crate::pst::property_context::{PropertyContext, PropertyContextParseReport};
+use crate::pst::property_context::{
+    MessageProperties, PropertyContext, PropertyContextParseReport,
+};
 use crate::pst::reader::PstByteReader;
 use crate::pst::subnodes::SubnodeReference;
 use crate::pst::tc_reader::TcSource;
@@ -61,14 +63,15 @@ pub fn load_node_property_context_with_fallback_charset(
     limits: ParserLimits,
     fallback_charset: Option<&str>,
 ) -> PstdResult<LoadedNodePayload> {
-    let (payload, bth, traversal_status) = load_node_bth(reader, bbt, entry, limits)?;
+    let payload = load_payload_block(reader, bbt, entry.data_block_id, limits)?;
+    let (bth, traversal_status) = load_node_bth(reader, bbt, entry, limits, &payload)?;
     let property_report = node_properties(
         reader,
         bbt,
         entry,
         limits,
         fallback_charset,
-        bth,
+        bth.into_owned(),
         &traversal_status,
     )?;
     let properties = property_report
@@ -100,31 +103,62 @@ pub(crate) fn load_message_properties(
     limits: ParserLimits,
     fallback_charset: Option<&str>,
     reference: Option<&SubnodeReference>,
-) -> PstdResult<(PropertyContextParseReport, bool, PstByteReader)> {
-    let (_, bth, traversal) = load_node_bth(reader, bbt, entry, limits)?;
+    archive: bool,
+) -> PstdResult<(MessageProperties, bool, PstByteReader)> {
+    let payload = load_payload_block(reader, bbt, entry.data_block_id, limits)?;
+    let (bth, traversal) = load_node_bth(reader, bbt, entry, limits, &payload)?;
     // Only probe subnodes after the primary PC has passed its structural parse.
     // The probe reference and the PC's own namespace can differ (duplicate NIDs).
     let reader = reader.for_message(bbt, reference, limits);
-    let mut report = node_properties(
-        &reader,
-        bbt,
-        entry,
-        limits,
-        fallback_charset,
-        bth,
-        &traversal,
-    )?;
-    report.context = report.context.with_pq10_traversal_status(&traversal);
-    Ok((report, traversal.starts_with("heap_bth"), reader))
+    let is_heap = traversal.starts_with("heap_bth");
+    let report = match bth {
+        NodeBth::Heap(mut heap) if !archive => {
+            crate::pst::property_source::resolve_heap_values(
+                &mut heap,
+                entry.subnode_block_id,
+                &reader,
+                bbt,
+                limits,
+            );
+            MessageProperties::project(heap, fallback_charset, traversal)
+        }
+        other => MessageProperties::full(
+            node_properties(
+                &reader,
+                bbt,
+                entry,
+                limits,
+                fallback_charset,
+                other.into_owned(),
+                &traversal,
+            )?,
+            traversal,
+        ),
+    };
+    Ok((report, is_heap, reader))
 }
 
-fn load_node_bth(
+enum NodeBth<'a> {
+    Heap(HeapProperties<'a>),
+    Owned(BthMap),
+}
+
+impl NodeBth<'_> {
+    fn into_owned(self) -> BthMap {
+        match self {
+            Self::Heap(heap) => heap.into_owned(),
+            Self::Owned(bth) => bth,
+        }
+    }
+}
+
+fn load_node_bth<'a>(
     reader: &PstByteReader,
     bbt: &BbtIndex,
     entry: &NbtEntry,
     limits: ParserLimits,
-) -> PstdResult<(PayloadBlock, BthMap, String)> {
-    let payload = load_payload_block(reader, bbt, entry.data_block_id, limits)?;
+    payload: &'a PayloadBlock,
+) -> PstdResult<(NodeBth<'a>, String)> {
     let payload_base_offset = payload.block_ref.offset.0;
     let (bth, traversal_status) = if is_data_tree_root(entry.data_block_id.0, &payload.bytes) {
         // The heap spans a data tree: read it by structure, never by probing
@@ -134,13 +168,13 @@ fn load_node_bth(
             bbt,
             limits,
         };
-        match read_property_context_tree(source, &payload) {
+        match read_property_context_tree(source, payload) {
             Ok((bth, blocks)) => (
-                bth,
+                NodeBth::Owned(bth),
                 format!("heap_bth_property_context_data_tree; data_tree_blocks={blocks}"),
             ),
             Err(reason) => (
-                BthMap {
+                NodeBth::Owned(BthMap {
                     header: BthHeader {
                         key_size: 0,
                         value_size: 0,
@@ -148,7 +182,7 @@ fn load_node_bth(
                         root_allocation: 0,
                     },
                     entries: Vec::new(),
-                },
+                }),
                 format!(
                     "data_tree_property_context_unreadable; reason={}",
                     sanitized_reason(&reason.to_string())
@@ -157,14 +191,14 @@ fn load_node_bth(
         }
     } else {
         match load_heap_bth_from_candidates(&payload.bytes, payload_base_offset) {
-            Ok((bth, status)) => (bth, status),
+            Ok((bth, status)) => (NodeBth::Heap(bth), status),
             Err(reason) => (
-                BthMap::parse(&payload.bytes, payload_base_offset)?,
+                NodeBth::Owned(BthMap::parse(&payload.bytes, payload_base_offset)?),
                 format!("legacy_flat_bth_property_context; pq11_heap_probe={reason}"),
             ),
         }
     };
-    Ok((payload, bth, traversal_status))
+    Ok((bth, traversal_status))
 }
 
 fn node_properties(
@@ -188,7 +222,10 @@ fn node_properties(
     PropertyContext::from_owned_bth(bth, fallback_charset)
 }
 
-fn load_heap_bth_from_candidates(buf: &[u8], base_offset: u64) -> Result<(BthMap, String), String> {
+fn load_heap_bth_from_candidates(
+    buf: &[u8],
+    base_offset: u64,
+) -> Result<(HeapProperties<'_>, String), String> {
     let mut candidates = heap_candidates(buf, PQ12_MAX_HEAP_SCAN_OFFSET).peekable();
     if candidates.peek().is_none() {
         return Err(candidate_not_found_reason(buf));
@@ -199,11 +236,7 @@ fn load_heap_bth_from_candidates(buf: &[u8], base_offset: u64) -> Result<(BthMap
         let candidate_buf = &buf[candidate_offset..];
         let candidate_base_offset = base_offset + candidate_offset as u64;
         match HeapOnNode::parse(candidate_buf, candidate_base_offset) {
-            Ok(heap) => match BthMap::parse_property_context_from_heap(
-                &heap,
-                candidate_buf,
-                candidate_base_offset,
-            ) {
+            Ok(heap) => match HeapProperties::parse(&heap, candidate_buf, candidate_base_offset) {
                 Ok(bth) => {
                     let status = if candidate_offset == 0 {
                         "heap_bth_property_context".to_string()
@@ -314,6 +347,7 @@ mod tests {
             ParserLimits::default(),
             None,
             None,
+            true,
         )
         .unwrap();
         assert!(!heap);
@@ -370,6 +404,7 @@ mod tests {
             ParserLimits::default(),
             None,
             None,
+            true,
         )
         .unwrap();
         assert!(heap);
