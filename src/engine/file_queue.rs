@@ -11,12 +11,15 @@ use crate::error::{PstdError, PstdResult};
 const MAX_WAITING_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) trait QueuedFile: Send {
+    /// Whether to write this before waiting files that are not first.
+    fn goes_first(&self) -> bool;
     fn size(&self) -> usize;
     fn write(self, root: &Path) -> PstdResult<()>;
 }
 
 struct State<T> {
-    files: VecDeque<T>,
+    first: VecDeque<T>,
+    rest: VecDeque<T>,
     bytes: usize,
     /// No more files will come.
     closed: bool,
@@ -35,7 +38,8 @@ impl<T: QueuedFile> FileQueue<T> {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(State {
-                files: VecDeque::new(),
+                first: VecDeque::new(),
+                rest: VecDeque::new(),
                 bytes: 0,
                 closed: false,
                 failed: false,
@@ -61,7 +65,11 @@ impl<T: QueuedFile> FileQueue<T> {
             return Err(PstdError::OutputWrite("file writer stopped".into()));
         }
         state.bytes += size;
-        state.files.push_back(file);
+        if file.goes_first() {
+            state.first.push_back(file);
+        } else {
+            state.rest.push_back(file);
+        }
         drop(state);
         self.files_added.notify_one();
         Ok(())
@@ -73,7 +81,8 @@ impl<T: QueuedFile> FileQueue<T> {
             if state.failed {
                 return None;
             }
-            if let Some(file) = state.files.pop_front() {
+            let file = state.first.pop_front();
+            if let Some(file) = file.or_else(|| state.rest.pop_front()) {
                 state.bytes -= file.size();
                 drop(state);
                 self.space_freed.notify_all();
@@ -118,7 +127,8 @@ impl<T> Drop for StopOnDrop<'_, T> {
             Err(poisoned) => poisoned.into_inner(),
         };
         state.failed = true;
-        state.files.clear();
+        state.first.clear();
+        state.rest.clear();
         drop(state);
         self.0.files_added.notify_all();
         self.0.space_freed.notify_all();
@@ -139,6 +149,10 @@ mod tests {
     }
 
     impl QueuedFile for Fake<'_> {
+        fn goes_first(&self) -> bool {
+            self.size % 2 == 0
+        }
+
         fn size(&self) -> usize {
             self.size
         }

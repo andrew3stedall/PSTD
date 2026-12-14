@@ -39,6 +39,12 @@ enum OutputFile {
 }
 
 impl QueuedFile for OutputFile {
+    /// Filling one directory at a time keeps the same part of the filesystem's index
+    /// in use. Alternating between directories is slower on Btrfs.
+    fn goes_first(&self) -> bool {
+        matches!(self, Self::Eml(..))
+    }
+
     fn size(&self) -> usize {
         match self {
             Self::Eml(_, bytes) => bytes.len(),
