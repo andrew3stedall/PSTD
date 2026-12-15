@@ -9,30 +9,39 @@ USE WAREHOUSE MAIL_BUILD_WH;
 -- Ingestion contract. Map existing physical objects here where possible.
 -- Exactly one current version per global key. A scope change also needs a new version.
 CREATE TABLE mail_head (
-  msg_key VARCHAR NOT NULL, rev VARCHAR NOT NULL, scope_id VARCHAR NOT NULL,
+  msg_key VARCHAR NOT NULL, rev VARCHAR NOT NULL, load_id VARCHAR NOT NULL, scope_id VARCHAR NOT NULL,
   sent_epoch NUMBER(18,0) NOT NULL, sender VARCHAR NOT NULL, subject VARCHAR NOT NULL,
   source_count NUMBER(10,0) NOT NULL, fragment_count NUMBER(12,0) NOT NULL
 );
 -- Append only. No recycled (msg_key,rev), updates or premature deletes.
 CREATE TABLE mail_fragment (
-  msg_key VARCHAR NOT NULL, rev VARCHAR NOT NULL, source_id VARCHAR NOT NULL,
+  msg_key VARCHAR NOT NULL, rev VARCHAR NOT NULL, load_id VARCHAR NOT NULL, source_id VARCHAR NOT NULL,
   part_no NUMBER(10,0) NOT NULL, part_count NUMBER(10,0) NOT NULL,
   content VARCHAR NOT NULL
 );
-CREATE STREAM head_changes ON TABLE mail_head SHOW_INITIAL_ROWS=TRUE;
+CREATE STREAM head_changes ON TABLE mail_head;
 CREATE FILE FORMAT mail_parquet TYPE=PARQUET COMPRESSION=SNAPPY;
 CREATE STAGE mail_out FILE_FORMAT=(FORMAT_NAME='MAIL_PARQUET');
 
 CREATE TABLE builds (
   batch VARCHAR NOT NULL, parent VARCHAR, captured TIMESTAMP_LTZ NOT NULL,
   state VARCHAR NOT NULL, event_count NUMBER NOT NULL, manifest_key VARCHAR,
-  manifest_sha256 VARCHAR, live_count NUMBER, published TIMESTAMP_LTZ
+  manifest_sha256 VARCHAR, export_prefix VARCHAR, live_count NUMBER, published TIMESTAMP_LTZ
 );
 CREATE TABLE events (
   batch VARCHAR NOT NULL, op VARCHAR NOT NULL, msg_key VARCHAR NOT NULL,
-  rev VARCHAR NOT NULL, scope_id VARCHAR NOT NULL, sent_epoch NUMBER(18,0) NOT NULL,
+  rev VARCHAR NOT NULL, load_id VARCHAR NOT NULL, scope_id VARCHAR NOT NULL, sent_epoch NUMBER(18,0) NOT NULL,
   sender VARCHAR NOT NULL, subject VARCHAR NOT NULL,
   source_count NUMBER(10,0) NOT NULL, fragment_count NUMBER(12,0) NOT NULL
+);
+CREATE TABLE revisions (
+  msg_key VARCHAR NOT NULL, rev VARCHAR NOT NULL, scope_id VARCHAR NOT NULL,
+  load_id VARCHAR NOT NULL, introduced VARCHAR NOT NULL, retired VARCHAR
+);
+CREATE TABLE export_files (
+  batch VARCHAR NOT NULL, prefix VARCHAR NOT NULL, query_id VARCHAR NOT NULL,
+  file_path VARCHAR NOT NULL, file_bytes NUMBER NOT NULL, file_rows NUMBER NOT NULL,
+  created TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP()
 );
 CREATE TABLE scope_grant (principal VARCHAR NOT NULL, scope_id VARCHAR NOT NULL);
 CREATE TABLE search_audit (
@@ -51,13 +60,13 @@ $$
 DECLARE
   run_id VARCHAR DEFAULT UUID_STRING();
   pending_count INTEGER;
-  n INTEGER;
+  n INTEGER DEFAULT 0;
 BEGIN
   BEGIN TRANSACTION;
   SELECT COUNT(*) INTO :pending_count FROM builds WHERE state='READY';
   IF (pending_count=0) THEN
     INSERT INTO events
-      SELECT :run_id,METADATA$ACTION,msg_key,rev,scope_id,sent_epoch,sender,subject,
+      SELECT :run_id,METADATA$ACTION,msg_key,rev,load_id,scope_id,sent_epoch,sender,subject,
              source_count,fragment_count FROM head_changes;
     n := SQLROWCOUNT;
     IF (n>0) THEN
@@ -66,7 +75,7 @@ BEGIN
     END IF;
   END IF;
   COMMIT;
-  RETURN run_id;
+  RETURN IFF(n>0,run_id,NULL);
 EXCEPTION
   WHEN OTHER THEN
     ROLLBACK;
