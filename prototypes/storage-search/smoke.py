@@ -26,6 +26,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not run("and",idx,"missing")["hits"]
     run("build","sample.ndjson",idx,fails=True)
     with (idx/"data").open("r+b") as f:
+        f.seek(-1, 2)
         f.write(b"!")
     run("and",idx,"board",fails=True)
     bad=root/"bad"
@@ -41,4 +42,5 @@ with tempfile.TemporaryDirectory() as tmp:
     result=run("phrase",root/"dense","common common")
     assert [h["key"] for h in result["hits"]]==list(map(str, range(0,100,2)))
     assert result["stats"]["segments"]==1 and result["stats"]["dense"]>0
+    assert result["stats"]["positions"]==1 and result["stats"]["reads"]<=8
     print("PASS",result["stats"])

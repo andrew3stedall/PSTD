@@ -16,7 +16,7 @@ struct Source {
     count: usize,
     chunks: Vec<(usize, String)>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Card {
     key: String,
     sent: i64,
@@ -54,6 +54,7 @@ struct Entry {
 type Page = BTreeMap<String, Entry>;
 #[derive(Serialize, Deserialize)]
 struct Segment {
+    count: usize,
     directory: Vec<Span>,
     cards: Vec<Span>,
 }
@@ -79,7 +80,6 @@ fn index(pack: &mut Pack, rows: &[Email]) -> Result<Span> {
     let mut terms = BTreeMap::<String, Positions>::new();
     let mut cards = vec![];
     for (doc, row) in rows.iter().enumerate() {
-        cards.push(pack.json(&row.card)?);
         let mut seen = BTreeSet::new();
         let mut add = |term: String, src, pos| {
             terms
@@ -130,8 +130,22 @@ fn index(pack: &mut Pack, rows: &[Email]) -> Result<Span> {
             },
         );
     }
-    let directory = pages.iter().map(|p| pack.json(p)).collect::<Result<_>>()?;
-    pack.json(&Segment { directory, cards })
+    for group in rows.chunks(128) {
+        cards.push(pack.json(&group.iter().map(|r| &r.card).collect::<Vec<_>>())?);
+    }
+    let mut directory = vec![];
+    for group in pages.chunks(64) {
+        let spans = group
+            .iter()
+            .map(|p| pack.json(p))
+            .collect::<Result<Vec<_>>>()?;
+        directory.push(pack.json(&spans)?);
+    }
+    pack.json(&Segment {
+        count: rows.len(),
+        directory,
+        cards,
+    })
 }
 fn build(input: &Path, out: &Path) -> Result<()> {
     fs::create_dir(out)?;
@@ -197,16 +211,32 @@ impl Reader {
         Ok(serde_json::from_slice(&self.get(r)?)?)
     }
     fn candidates(&mut self, seg: &Segment, words: &[String], phrase: bool) -> Result<Vec<u16>> {
-        let mut entries = vec![];
+        let mut entries = BTreeMap::new();
         for word in words {
-            let mut page: Page = self.json(seg.directory[bucket(word)])?;
+            if entries.contains_key(word) {
+                continue;
+            }
+            let slot = bucket(word);
+            let group: Vec<Span> = self.json(seg.directory[slot / 64])?;
+            let mut page: Page = self.json(group[slot % 64])?;
             let Some(e) = page.remove(word) else {
                 return Ok(vec![]);
             };
-            entries.push(e);
+            entries.insert(word, e);
         }
-        let mut ids: Vec<_> = (0..seg.cards.len()).map(|x| x as u16).collect();
-        for e in &entries {
+        let mut ordered: Vec<_> = entries.values().collect();
+        ordered.sort_by_key(|e| match &e.ids {
+            Posting::Sparse(v) => v.len(),
+            Posting::Dense(_) => BLOCK,
+        });
+        let mut ids = if let Posting::Sparse(v) = &ordered[0].ids {
+            let ids = v.clone();
+            ordered.remove(0);
+            ids
+        } else {
+            (0..seg.count).map(|x| x as u16).collect()
+        };
+        for e in ordered {
             match &e.ids {
                 Posting::Sparse(list) => ids.retain(|id| list.binary_search(id).is_ok()),
                 Posting::Dense(span) => {
@@ -220,11 +250,12 @@ impl Reader {
             }
         }
         if phrase && words.len() > 1 {
-            let mut positions = vec![];
-            for e in entries {
-                positions.push(self.json::<Positions>(e.positions)?);
+            let mut positions = BTreeMap::new();
+            for (word, e) in entries {
+                positions.insert(word, self.json::<Positions>(e.positions)?);
                 self.stats.positions += 1;
             }
+            let positions: Vec<_> = words.iter().map(|w| &positions[w]).collect();
             ids.retain(|id| {
                 positions[0][id].iter().any(|&(src, p)| {
                     positions
@@ -246,7 +277,13 @@ fn search(root: &Path, mode: &str, q: &str) -> Result<()> {
     if mode == "attached" {
         words.push("#attachment".into())
     }
-    let mut manifest = fs::read(root.join("v1"))?;
+    let mut manifest = vec![];
+    File::open(root.join("v1"))?
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut manifest)?;
+    if manifest.len() > LIMIT {
+        return Err("oversized manifest".into());
+    }
     let n = manifest.len().checked_sub(4).ok_or("short manifest")?;
     if crc32fast::hash(&manifest[..n]).to_le_bytes() != manifest[n..] {
         return Err("manifest checksum mismatch".into());
@@ -265,12 +302,19 @@ fn search(root: &Path, mode: &str, q: &str) -> Result<()> {
     for span in spans {
         let seg: Segment = reader.json(span)?;
         reader.stats.segments += 1;
+        let mut group = None;
+        let mut cards = Vec::<Card>::new();
         for id in reader
             .candidates(&seg, &words, mode == "phrase")?
             .into_iter()
             .take(50 - hits.len())
         {
-            hits.push(reader.json::<Card>(seg.cards[id as usize])?);
+            let page = id as usize / 128;
+            if group != Some(page) {
+                cards = reader.json(seg.cards[page])?;
+                group = Some(page);
+            }
+            hits.push(cards[id as usize % 128].clone());
         }
         if hits.len() == 50 {
             break;
