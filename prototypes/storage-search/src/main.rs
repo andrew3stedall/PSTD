@@ -49,7 +49,7 @@ enum Posting {
 #[derive(Serialize, Deserialize)]
 struct Entry {
     ids: Posting,
-    positions: Span,
+    positions: BTreeMap<u16, Span>,
 }
 type Page = BTreeMap<String, Entry>;
 #[derive(Serialize, Deserialize)]
@@ -122,11 +122,20 @@ fn index(pack: &mut Pack, rows: &[Email]) -> Result<Span> {
             }
             Posting::Dense(pack.put(&bits)?)
         };
+        // Group by document range, so a common phrase can stop after the first page.
+        let mut ranges = BTreeMap::<u16, Positions>::new();
+        for (id, pos) in positions {
+            ranges.entry(id / 256).or_default().insert(id, pos);
+        }
+        let mut spans = BTreeMap::new();
+        for (group, postings) in ranges {
+            spans.insert(group, pack.json(&postings)?);
+        }
         pages[bucket(&word)].insert(
             word,
             Entry {
                 ids,
-                positions: pack.json(&positions)?,
+                positions: spans,
             },
         );
     }
@@ -176,8 +185,15 @@ fn build(input: &Path, out: &Path) -> Result<()> {
     pack.file.get_ref().sync_all()?;
     let mut manifest = serde_json::to_vec(&segments)?;
     manifest.extend(crc32fast::hash(&manifest).to_le_bytes());
-    fs::write(out.join("pending"), manifest)?;
+    let mut pending = File::create(out.join("pending"))?;
+    pending.write_all(&manifest)?;
+    pending.sync_all()?;
     fs::rename(out.join("pending"), out.join("v1"))?;
+    #[cfg(unix)]
+    {
+        File::open(out)?.sync_all()?;
+        File::open(out.canonicalize()?.parent().ok_or("missing parent")?)?.sync_all()?;
+    }
     Ok(())
 }
 #[derive(Default, Serialize)]
@@ -210,7 +226,13 @@ impl Reader {
     fn json<T: serde::de::DeserializeOwned>(&mut self, r: Span) -> Result<T> {
         Ok(serde_json::from_slice(&self.get(r)?)?)
     }
-    fn candidates(&mut self, seg: &Segment, words: &[String], phrase: bool) -> Result<Vec<u16>> {
+    fn candidates(
+        &mut self,
+        seg: &Segment,
+        words: &[String],
+        phrase: bool,
+        remaining: usize,
+    ) -> Result<Vec<u16>> {
         let mut entries = BTreeMap::new();
         for word in words {
             if entries.contains_key(word) {
@@ -250,21 +272,33 @@ impl Reader {
             }
         }
         if phrase && words.len() > 1 {
-            let mut positions = BTreeMap::new();
-            for (word, e) in entries {
-                positions.insert(word, self.json::<Positions>(e.positions)?);
-                self.stats.positions += 1;
+            let mut verified = vec![];
+            for group in ids.chunk_by(|a, b| a / 256 == b / 256) {
+                let mut positions = BTreeMap::new();
+                for (word, e) in &entries {
+                    let range = e
+                        .positions
+                        .get(&(group[0] / 256))
+                        .ok_or("missing positions")?;
+                    positions.insert(*word, self.json::<Positions>(*range)?);
+                    self.stats.positions += 1;
+                }
+                let maps: Vec<_> = words.iter().map(|w| &positions[w]).collect();
+                for id in group {
+                    if maps[0][id].iter().any(|&(src, p)| {
+                        maps.iter()
+                            .enumerate()
+                            .skip(1)
+                            .all(|(i, map)| map[id].binary_search(&(src, p + i)).is_ok())
+                    }) {
+                        verified.push(*id);
+                        if verified.len() == remaining {
+                            return Ok(verified);
+                        }
+                    }
+                }
             }
-            let positions: Vec<_> = words.iter().map(|w| &positions[w]).collect();
-            ids.retain(|id| {
-                positions[0][id].iter().any(|&(src, p)| {
-                    positions
-                        .iter()
-                        .enumerate()
-                        .skip(1)
-                        .all(|(i, map)| map[id].binary_search(&(src, p + i)).is_ok())
-                })
-            });
+            return Ok(verified);
         }
         Ok(ids)
     }
@@ -305,7 +339,7 @@ fn search(root: &Path, mode: &str, q: &str) -> Result<()> {
         let mut group = None;
         let mut cards = Vec::<Card>::new();
         for id in reader
-            .candidates(&seg, &words, mode == "phrase")?
+            .candidates(&seg, &words, mode == "phrase", 50 - hits.len())?
             .into_iter()
             .take(50 - hits.len())
         {

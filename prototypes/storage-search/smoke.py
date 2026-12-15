@@ -37,6 +37,7 @@ with tempfile.TemporaryDirectory() as tmp:
     with big.open("w") as f:
         for i in range(65537):
             subject="common common" if i%2==0 else "common"
+            if i>=65535: subject+=" rollover"
             print(json.dumps(dict(key=str(i),sent=-i,subject=subject,sender="",sources=[])),file=f)
     run("build",big,root/"dense")
     result=run("phrase",root/"dense","common common")
@@ -44,3 +45,18 @@ with tempfile.TemporaryDirectory() as tmp:
     assert result["stats"]["segments"]==1 and result["stats"]["dense"]>0
     assert result["stats"]["positions"]==1 and result["stats"]["reads"]<=8
     print("PASS",result["stats"])
+    result=run("phrase",root/"dense","common rollover")
+    assert [h["key"] for h in result["hits"]]==["65535","65536"]
+    assert result["stats"]["segments"]==2
+    bad.write_text("\n".join(reversed(Path("sample.ndjson").read_text().splitlines())))
+    run("build",bad,root/"unsorted",fails=True)
+    if "--stress" in sys.argv:
+        with big.open("w") as f:
+            for i in range(65536):
+                print(json.dumps(dict(key=str(i),sent=-i,subject="alpha beta "*80,
+                                      sender="",sources=[])),file=f)
+        run("build",big,root/"stress")
+        result=run("phrase",root/"stress","alpha beta")
+        assert [h["key"] for h in result["hits"]]==list(map(str,range(50)))
+        assert result["stats"]["positions"]==2
+        print("Stress PASS",result["stats"])
