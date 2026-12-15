@@ -10,5 +10,7 @@ Azure design follow-up. Change external stage to Azure, two council rounds, no d
 Azure SQL a6635b7, Azurite probe 3ad3fce extended through 687 block pairs. 11,250,000 synthetic matches, 12 reads, 11,255,808 bytes. Rust invoice bitmap, bad CRC, stale ETag, inventory, smoke/stress and offline view checks passed. Council complete.
 
 Ten-field internal-stage design only under fields/. No change to Rust or Azure workflows. SQL parses offline.
+
+Phrase planning follow-up under fields/. Two rounds completed. Python reference passed 29 cases, Unicode 16.0.0. Production analyser unchanged.
 ## Next exact change
-Three rounds completed. Design f6cb951 revised for prior copies. SQLFluff passed, calculator rendered and DuckDB profile fixture excluded Bcc. Next validate the proposed field contract against real source views in an authorised sandbox.
+Compare proposed analyser v2 against exhaustive sample before adopting new stage format.

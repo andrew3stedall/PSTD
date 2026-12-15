@@ -33,11 +33,7 @@ explicitly. A count needs exhaustive evaluation.
 * date_range uses sent time [from, before) with explicit UTC offsets. Convert
   calendar-day inputs in the user's zone before querying. Exclude unknown
   times when a range is supplied. Never substitute received time silently.
-* subject and body each support all tokens or exact token phrase. Use one
-  canonical decoded body, excluding duplicate HTML/plain alternatives.
-  Normalise Unicode NFC, case-fold then split on non-alphanumeric characters.
-  Store original strings separately. No stemming, fuzzy or arbitrary substring
-  search in v1.
+* Subject, body, filename text and attachment content use the [phrase and language plan](phrases.md). Keep one canonical decoded body without duplicate HTML/plain alternatives.
 * attachment_name supports case-folded exact original basename, token terms
   and extension. Never use the generated safe export name as evidence.
   attachment_content searches only extracted text. All attachment predicates
