@@ -8,4 +8,4 @@ DDL 9af3dce and runbook 3d52948. Two rounds completed. Nine SQL files parse offl
 
 Azure design follow-up. Change external stage to Azure, two council rounds, no deployment. 4 SQL files parsed offline.
 ## Next exact change
-Implement Azure Blob range probe using the existing Rust pack and synthetic 45M IDs.
+Azure SQL a6635b7. Azurite range test passed for Rust pack plus 45M synthetic IDs (3 block pairs), wrong CRC and stale ETag. Next review Azure kit.
