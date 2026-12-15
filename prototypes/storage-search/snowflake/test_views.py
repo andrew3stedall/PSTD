@@ -49,4 +49,3 @@ event("double","DELETE","2")
 bad = {r[0] for r in db.execute("select msg_key from v_errors").fetchall()}
 assert bad == {"existing","unknown","gap","missing","duplicate","wrong","reused","double"},bad
 print("PASS: valid replacement, empty message, deletion and eight malformed cases")
-
