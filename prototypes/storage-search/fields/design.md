@@ -107,10 +107,27 @@ them. Filename costs are separate. Each participant or domain costs 5 bytes
 per message, date 8 bytes, each attachment 128 bytes plus 6 name tokens at
 9 bytes each. Allow 512 bytes per card, 100 GB for dictionaries, name lookup,
 routing and ancillary data, then 25% for layout overhead. Rebuild peak allows
-2.2 active copies plus temporary export space. These assumptions apply to
+2.2 active copies plus prior copies and temporary export space. Monthly storage includes active plus retained copies only. These assumptions apply to
 packed binaries, not the JSON-heavy Rust prototype. No retained history
 beyond that allowance, original tables, warehouse, telemetry or billing
 overheads are included. Replace rates and sizes using actual contract units.
 Sample 1M stratified emails including large attachments. Record bytes by
 pack type and source, then scale to measured corpus counts. Upgrade to 45M
 only after testing completeness, build credits, memory and latency.
+
+## Council review decisions
+
+The planning case keeps a full previous generation. With 1,500 tokens and
+500 distinct terms, 1.25 field factor and 0.6 files per email the estimate is
+627 GB active. At 4,500 tokens, 1,100 terms, 1.4 factor and 1.2 files, it is
+1,448 GB. Actual attachment volumes are unknown. Measure prior-copy sharing
+and average export residence separately. The previous 5 TB envelope allowed
+more speculative duplication. It remains a sensitivity case, not a minimum.
+
+The upstream adapter must resolve From and preserve submitting agent provenance
+in a restricted source before emitting role rows. Never export raw participant
+rows directly. Verify visible row counts against the intended visibility set.
+Use the current stage mount implementation. Snowflake documents the Azure
+SSE-only constraint under deprecated mount limitations. Test account encryption
+compatibility before deployment. See [mounts](https://docs.snowflake.com/en/developer-guide/snowpark-container-services/snowflake-stage-volume)
+and [billing](https://docs.snowflake.com/en/developer-guide/snowpark-container-services/accounts-orgs-usage-views).

@@ -11,4 +11,4 @@ Azure SQL a6635b7, Azurite probe 3ad3fce extended through 687 block pairs. 11,25
 
 Ten-field internal-stage design only under fields/. No change to Rust or Azure workflows. SQL parses offline.
 ## Next exact change
-Validate editable model, complete third council round, package design.
+Three rounds completed. Design f6cb951 revised for prior copies. SQLFluff passed, calculator rendered and DuckDB profile fixture excluded Bcc. Next validate the proposed field contract against real source views in an authorised sandbox.

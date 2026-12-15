@@ -7,7 +7,7 @@ CREATE STAGE index_active;
 CREATE TABLE field_head (
  batch_id VARCHAR NOT NULL, msg_key VARCHAR NOT NULL, rev VARCHAR NOT NULL,
  scope_id VARCHAR NOT NULL, sent_utc TIMESTAMP_NTZ, subject VARCHAR,
- participant_rows NUMBER NOT NULL, attachment_rows NUMBER NOT NULL,
+ visible_participant_rows NUMBER NOT NULL, attachment_rows NUMBER NOT NULL,
  body_parts NUMBER NOT NULL
 );
 CREATE TABLE field_participant (
@@ -23,6 +23,7 @@ CREATE TABLE field_chunk (
  msg_key VARCHAR NOT NULL, rev VARCHAR NOT NULL, source_kind VARCHAR NOT NULL,
  attachment_key VARCHAR, part_no NUMBER NOT NULL, chunk_text VARCHAR NOT NULL
 );
+-- Capture resolves delegated From before this feed. Retain agent provenance upstream.
 -- Only FROM, TO and CC enter this general-purpose feed. Preserve role provenance.
 CREATE VIEW participant_feed AS
  SELECT * FROM field_participant WHERE role_name IN ('FROM','TO','CC');

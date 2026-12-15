@@ -2,18 +2,18 @@
 *{box-sizing:border-box}body{font:14px system-ui;margin:16px auto;max-width:760px;padding:0 12px;color:#183247;background:#f6f8fb}h2{margin:0}p{line-height:1.45}main,section{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}label,article{padding:10px;border-radius:8px;background:white;border:1px solid #dce3ea}input{width:100%;font:600 16px system-ui;color:#144e78;border:none;background:#eef6ff;padding:5px;margin-top:5px}section{margin-top:14px}article{color:white;background:#154961}b{display:block;font-size:21px}#bar{display:flex;height:16px;border-radius:6px;overflow:hidden}small{line-height:1.6}button{padding:6px 12px;border:1px solid #28758a;border-radius:5px;background:white;color:#154961;margin:0 4px 10px 0} @media(max-width:540px){main,section{grid-template-columns:1fr 1fr}}</style>
 <h2>Snowflake mail search · sizing model</h2>
 <p>Choose a scenario or edit the blue cells. Amounts are illustrative AUD, using decimal GB and TB.</p>
-<button onclick="preset(1500,500,1.25)">Planning case</button><button onclick="preset(4500,1100,1.4)">Attachment-heavy</button>
+<button onclick="preset(1500,500,1.25,.6,500)">Planning case</button><button onclick="preset(4500,1100,1.4,1.2,1500)">Attachment-heavy</button>
 <main id="inputs"></main><section id="out"></section><p id="summary"></p><div id="bar"></div><p id="legend"></p>
-<small>Active = (6 B × distinct terms × field factor + 3 B × tokens + 5 B × (addresses + domains) + 8 B date + 182 B × files + 512 B card) × emails, plus 100 GB dictionaries, then 25% overhead. Peak = 2.2 copies + export. Effective monthly storage uses active plus average extra space. Enter contracted rates in matching units. Gateway = node hours × credits/hour × AUD/credit. Excludes source tables, build compute and networking.</small>
+<small>Active = (6 B × distinct terms × field factor + 3 B × tokens + 5 B × (addresses + domains) + 8 B date + 182 B × files + 512 B card) × emails, plus 100 GB dictionaries, then 25% overhead. Peak = active, prior copies, 1.2 rebuild copies and export. Monthly storage covers active and prior copies only. Enter contracted rates in matching units. Gateway = node hours × credits/hour × AUD/credit. Excludes source tables, build compute and networking.</small>
 <script>
-let labels=['Emails','Tokens / email','Unique terms / email','Field factor','Addresses / email','Domains / email','Files / email','Peak export GB','AUD / TB-month','Avg extra GB','Node hours / month','Credits / node-hour','AUD / credit'];
-let vals=[45000000,1500,500,1.25,6,4,.6,500,40,0,730,'',''];
+let labels=['Emails','Tokens / email','Unique terms / email','Field factor','Addresses / email','Domains / email','Files / email','Peak export GB','AUD / TB-month','Prior copies','Node hours / month','Credits / node-hour','AUD / credit'];
+let vals=[45000000,1500,500,1.25,6,4,.6,500,40,1,730,'',''];
 inputs.innerHTML=labels.map((l,i)=>'<label>'+l+'<input type="number" min="0" step="any" value="'+vals[i]+'"></label>').join('');
-let els=[...document.querySelectorAll('input')];function preset(t,u,f){[t,u,f].forEach((v,i)=>els[i+1].value=v);calc()}
+let els=[...document.querySelectorAll('input')];function preset(t,u,f,k,e){els[6].value=k;els[7].value=e;[t,u,f].forEach((v,i)=>els[i+1].value=v);calc()}
 function calc(){let [n,t,u,f,a,d,k,e,r,x,h,c,p]=els.map(i=>Number(i.value)); if(els.some((i,j)=>i.value<0||!i.validity.valid||j<11&&!i.value)||f<1||u>t){out.textContent='Check inputs. Field factor must be at least 1, unique terms cannot exceed tokens.';bar.innerHTML=legend.innerHTML=summary.innerHTML='';return}
-let g=n/1e9,base=g*(6*u+3*t),extra=g*(6*u*(f-1)+5*(a+d)+8+182*k),fixed=100+512*g,active=1.25*(base+extra+fixed),peak=2.2*active+e;
+let g=n/1e9,base=g*(6*u+3*t),extra=g*(6*u*(f-1)+5*(a+d)+8+182*k),fixed=100+512*g,active=1.25*(base+extra+fixed),peak=(2.2+x)*active+e;
 let fmt=x=>x.toLocaleString('en-AU',{maximumFractionDigits:2});
-out.innerHTML=[['Active GB',fmt(active)],['Peak GB',fmt(peak)],['Storage / month','$'+fmt((active+x)*r/1000)],['Field uplift GB¹',fmt(extra)],['Gateway / month',els[11].value&&els[12].value?'$'+fmt(h*c*p):'Enter rates'],['Build tokens',fmt(n*t/1e9)+' billion']].map(([l,v])=>'<article>'+l+'<b>'+v+'</b></article>').join('');
+out.innerHTML=[['Active GB',fmt(active)],['Peak GB',fmt(peak)],['Index / month','$'+fmt(active*(1+x)*r/1000)],['Field uplift GB¹',fmt(extra)],['Gateway / month',els[11].value&&els[12].value?'$'+fmt(h*c*p):'Enter rates'],['Build tokens',fmt(n*t/1e9)+' billion']].map(([l,v])=>'<article>'+l+'<b>'+v+'</b></article>').join('');
 summary.textContent='Active index composition · ¹before shared overhead';
 let parts=[['Text',base,'#226189'],['Fields',extra,'#06836f'],['Cards + dictionary',fixed,'#77588a'],['Overhead',active/5,'#966123']];
 bar.innerHTML=parts.map(([l,v,col])=>'<span style="background:'+col+';width:'+v/active*100+'%"></span>').join('');
