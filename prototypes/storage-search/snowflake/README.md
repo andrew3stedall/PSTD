@@ -10,7 +10,7 @@ gateway, desktop MCP and REST clients are still required.
 
 ## Inventory and installation
 
-1. Select a database, dedicated owner and private managed environment. Use an
+1. Run 00_azure_integration.sql as described in ../azure/README.md. Select a database, dedicated owner and private managed environment. Use an
    empty schema name and a fresh account-wide warehouse name. Check inherited
    and future grants. The owner needs schema and warehouse creation privileges,
    object creation, warehouse usage and account EXECUTE TASK. For sandbox and
@@ -67,7 +67,7 @@ gateway, desktop MCP and REST clients are still required.
 
 Read V_QUEUE. For each READY UUID call `CALL export_ready('<batch>')`.
 An empty queue is a no-op. Retrieve only EXPORT_FILES rows for that batch and
-returned prefix. Use a Snowflake driver supporting GET from the internal stage
+returned prefix. Use the Azure Blob SDK under the builder identity to stream those files
 to private, encrypted, ephemeral worker disks. Preserve unique paths across
 lanes. No desktop downloads. COPY targets 128 MiB files. Large builds use
 256 hash lanes, about 175,781 emails per lane for 45M uniformly distributed

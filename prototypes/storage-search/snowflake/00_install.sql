@@ -21,7 +21,10 @@ CREATE TABLE mail_fragment (
 );
 CREATE STREAM head_changes ON TABLE mail_head;
 CREATE FILE FORMAT mail_parquet TYPE=PARQUET COMPRESSION=SNAPPY;
-CREATE STAGE mail_out FILE_FORMAT=(FORMAT_NAME='MAIL_PARQUET');
+CREATE STAGE mail_out
+  URL='azure://<unload-account>.blob.core.windows.net/mail-unload/out/'
+  STORAGE_INTEGRATION=MAIL_UNLOAD_INT
+  FILE_FORMAT=(FORMAT_NAME='MAIL_PARQUET');
 
 CREATE TABLE builds (
   batch VARCHAR NOT NULL, parent VARCHAR, captured TIMESTAMP_LTZ NOT NULL,

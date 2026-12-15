@@ -5,5 +5,7 @@ Offline build, Clippy -D warnings and python3 smoke.py passed including 65,537 r
 New user scope: Snowflake design and DDL only, no deployments. Two council rounds. Existing schema unknown.
 DDL 9af3dce and runbook 3d52948. Two rounds completed. Nine SQL files parse offline, DuckDB view tests passed 3 valid and 8 malformed cases. Snowflake runtime unverified. No external adapter or gateway built.
 
+
+Azure design follow-up. Change external stage to Azure, two council rounds, no deployment. 4 SQL files parsed offline.
 ## Next exact change
-Run 06_sandbox.sql after 00–02 in an authorised disposable Snowflake database before mapping real sources. No deployment requested.
+Implement Azure Blob range probe using the existing Rust pack and synthetic 45M IDs.
