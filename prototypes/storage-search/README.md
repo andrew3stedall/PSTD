@@ -56,7 +56,7 @@ The 32 MiB per-query input budget returns an error without partial results.
 It does not cap decoded heap. Rare misses can still visit all segments.
 Measure sparse empty intersections and common nonmatching phrases before
 choosing a segment routing filter. Local reads are synchronous, subject to
-OS caching and do not measure S3 latency.
+OS caching and do not measure Azure Blob latency.
 
 For a cloud trial, pin an immutable object version per manifest, implement
 ranged GET with exact length and checksum verification, parallelise independent

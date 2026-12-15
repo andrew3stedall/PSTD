@@ -92,6 +92,23 @@ def full_width(container, tmp):
         assert hits.bit_count() == count // 4 and hits.bit_length() <= count
         assert hits & 255 == 0x44
         print("block", number, "matches", hits.bit_count(), "payload bytes", 2 * SIZE)
+    # Full scan control. Coalesce contiguous ranges without holding the index.
+    found = reads = 0
+    for first in range(0, 687, 128):
+        masks = []
+        for term in spans:
+            group = term[first:first+128]
+            offset = group[0][0]
+            length = len(group) * SIZE
+            with path.open("rb") as src:
+                src.seek(offset)
+                crc = zlib.crc32(src.read(length))
+            masks.append(int.from_bytes(read_span(blob, etag, total,
+                                                  (offset, length, crc)), "little"))
+            reads += 1
+        found += (masks[0] & masks[1]).bit_count()
+    assert found == DOCS // 4
+    print("Full intersection", found, "matches,", reads, "coalesced range reads")
     bad = list(spans[0][0])
     bad[2] ^= 1
     try:

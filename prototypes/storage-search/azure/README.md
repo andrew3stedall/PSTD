@@ -59,14 +59,14 @@ Run python azure/bitmap_probe.py with assertions enabled. It creates and removes
 a random development container. It uploads a real local Rust data pack and
 traverses it using a local v1 manifest. The separate dense.bin test file has
 two synthetic predicates over 45M logical IDs, 687 blocks each. It reads the
-first, middle and final blocks from both predicates and tests stale ETag and
+first, middle and final blocks, then all 687 pairs in 12 coalesced reads. It tests stale ETag and
 bad checksum rejection. This is a functional test, not a latency benchmark.
 The [Azure Get Blob API](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob)
 supports offset and length via HTTP range. The demo is sequential.
 
 ## Sizing and the next implementation boundary
 
-Use 09_storage.sql for table metrics and historical COPY volume. Run
+Use a reporting role with ACCOUNT_USAGE.TABLE_STORAGE_METRICS access for 09_storage.sql for table metrics and historical COPY volume. Run
 python azure/storage_report.py ACCOUNT mail-unload and again for the separate
 ACCOUNT mail-index using managed identity. Both report current logical bytes
 by top-level prefix. Use stable, bounded prefixes such as packs/ and manifests/.
@@ -87,3 +87,10 @@ and deletion suppression before returning cards. Benchmark 10/50/100 concurrent
 requests and cold starts, including authorisation, DNS, retries and full cards.
 The Snowflake Parquet adapter, production Rust Azure reader, gateway, policy
 synchronisation and desktop integration are outstanding.
+
+For the Snowflake-to-unload path, the integration script has two commented
+network options. [Outbound Private Link](https://docs.snowflake.com/en/user-guide/data-load-azure-private)
+requires Business Critical or higher. Approve the endpoint before enabling the
+integration property. If organisational policy permits a restricted public
+endpoint, use [Snowflake platform subnet IDs](https://docs.snowflake.com/en/sql-reference/functions/system_get_snowflake_platform_info)
+on the unload firewall. Neither option opens the serving account to Snowflake.

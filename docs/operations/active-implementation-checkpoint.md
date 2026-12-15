@@ -7,5 +7,6 @@ DDL 9af3dce and runbook 3d52948. Two rounds completed. Nine SQL files parse offl
 
 
 Azure design follow-up. Change external stage to Azure, two council rounds, no deployment. 4 SQL files parsed offline.
+Azure SQL a6635b7, Azurite probe 3ad3fce extended through 687 block pairs. 11,250,000 synthetic matches, 12 reads, 11,255,808 bytes. Rust invoice bitmap, bad CRC, stale ETag, inventory, smoke/stress and offline view checks passed. Council complete.
 ## Next exact change
-Azure SQL a6635b7. Azurite range test passed for Rust pack plus 45M synthetic IDs (3 block pairs), wrong CRC and stale ETag. Next review Azure kit.
+Validate the Azure integration and 06_sandbox in an authorised disposable environment. Live deployment, global term routing, adapter and gateway outstanding.
