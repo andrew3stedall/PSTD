@@ -1,0 +1,3 @@
+{"key":"m3","sent":3,"sender":"jo@example.org","subject":"Board pack","sources":[{"id":"body","count":1,"chunks":[[0,"Please review the contract"]]},{"id":"a.pdf","count":1,"chunks":[[0,"termination notice"]]}]}
+{"key":"m2","sent":2,"sender":"lee@example.org","subject":"Invoice","sources":[{"id":"b.pdf","count":2,"chunks":[[0,"contract termi"],[1,"nation notice"]]}]}
+{"key":"m1","sent":1,"sender":"pat@example.org","subject":"Contract termination","sources":[]}
