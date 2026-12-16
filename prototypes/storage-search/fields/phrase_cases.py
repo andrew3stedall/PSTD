@@ -15,8 +15,6 @@ def words(s):
 def matches(mode, query, text, gap=0):
     if not query.strip():
         raise ValueError("empty clause")
-    if mode == "literal":
-        return query in text
     if mode == "phrase":
         q, s = normal(query), normal(text)
         for i in range(len(s)-len(q)+1):
@@ -71,10 +69,7 @@ cases = [
  ("phrase","cafe",[["café"]],0,False),
  ("phrase","STRASSE",[["Straße"]],0,True),
  ("phrase","can't",[["can’t"]],0,False),
- ("literal","cat",[["bobcat"]],0,True),
  ("phrase","cat",[["bobcat"]],0,False),
- ("literal","cat",[["Cat"]],0,False),
- ("literal","net revenue",[["net  revenue"]],0,False),
  ("ordered","net revenue",[["net-revenue"]],0,True),
  ("ordered","net revenue",[["net annual revenue"]],1,True),
  ("ordered","net revenue",[["revenue annual net"]],1,False),

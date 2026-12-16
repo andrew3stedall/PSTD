@@ -12,5 +12,7 @@ Azure SQL a6635b7, Azurite probe 3ad3fce extended through 687 block pairs. 11,25
 Ten-field internal-stage design only under fields/. No change to Rust or Azure workflows. SQL parses offline.
 
 Phrase planning follow-up under fields/. Two rounds completed. Python reference passed 29 cases, Unicode 16.0.0. Production analyser unchanged.
+
+Continuous NDJSON landing plan in fields/, literal mode removed. No Snowflake runtime.
 ## Next exact change
-Compare proposed analyser v2 against exhaustive sample before adopting new stage format.
+Review handoff and sandbox gates.
