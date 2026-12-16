@@ -1,0 +1,740 @@
+"""Checks mail-index against CONTRACT.md with an exhaustive reference search.
+
+    cargo build --release --bins --examples
+    python3 tests/acceptance.py [--quick] [TestCase.test_name ...]
+
+Standard library only. --quick skips the memory test.
+"""
+import hashlib
+import json
+import os
+import random
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+PROTOTYPE = HERE.parent / "prototypes" / "storage-search"
+sys.path[:0] = [str(PROTOTYPE / "fields"), str(PROTOTYPE / "deploy")]
+sys.dont_write_bytecode = True
+import unicodedata as ud
+
+import phrase_cases
+import verify
+
+RELEASE = HERE / "target" / "release"
+EXE = os.environ.get("MAIL_INDEX", str(RELEASE / "mail-index"))
+FIXTURE = str(RELEASE / "examples" / "export_fixture")
+CORPUS = str(RELEASE / "examples" / "gen_corpus")
+STATES = ["INDEXED", "ENCRYPTED", "FAILED", "UNSUPPORTED", "PENDING"]
+QUICK = "--quick" in sys.argv
+
+LEMMAS = {}
+for line in (HERE / "lemma_en.txt").read_text().splitlines():
+    if line and not line.startswith("#"):
+        for form in line.split():
+            LEMMAS.setdefault(form, set()).update(line.split())
+
+
+# Reference search ----------------------------------------------------------
+
+def clause(c, text):
+    (mode, value), = c.items()
+    if mode == "phrase":
+        return phrase_cases.matches("phrase", value, text)
+    if mode == "ordered":
+        return phrase_cases.matches("ordered", value["text"], text, value.get("max_extra_words", 0))
+    have = set(phrase_cases.words(text))
+    if mode == "all":
+        return {w for s in value for w in phrase_cases.words(s)} <= have
+    return all(have & ({w} | LEMMAS.get(w, set())) for w in phrase_cases.words(value["text"]))
+
+
+def fold(s):
+    return ud.normalize("NFC", ud.normalize("NFC", s).casefold())
+
+
+def name_matches(c, name):
+    if name is None:
+        return False
+    for mode, value in c.items():
+        if mode == "exact":
+            if fold(value) != fold(name):
+                return False
+        elif mode == "extension":
+            stem, dot, ext = fold(name).rpartition(".")
+            if not stem or ext != fold(value):
+                return False
+        elif not clause({mode: value}, name):
+            return False
+    return True
+
+
+def address(a):
+    local, at, domain = a.rpartition("@")
+    return local + at + domain.lower()
+
+
+def micros(s):
+    d = datetime.fromisoformat(s) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (d.days * 86400 + d.seconds) * 10**6 + d.microseconds
+
+
+def search(mail, q):
+    roles = {"sender": ["FROM"], "recipient": ["TO"], "cc": ["CC"],
+             "any_participant": ["FROM", "TO", "CC"]}
+    hits = []
+    for m in mail:
+        matched = []
+        for key, value in q.items():
+            if key == "limit":
+                continue
+            if key in roles:
+                ok = any(p["role_name"] in roles[key] and p["smtp_exact"] in map(address, value)
+                         for p in m["people"] if p["smtp_exact"])
+            elif key == "domain":
+                want = [value["role"].upper()] if "role" in value else roles["any_participant"]
+                ok = any(p["role_name"] in want and p["domain_ascii"] == value["exact"].lower()
+                         for p in m["people"])
+            elif key == "date_range":
+                t = m["sent_us"]
+                ok = (t is not None and ("from" not in value or micros(value["from"]) <= t)
+                      and ("before" not in value or t < micros(value["before"])))
+            elif key == "scopes":
+                ok = m["scope_id"] in value
+            elif key == "subject":
+                ok = clause(value, m["subject"] or "")
+            elif key == "body":
+                ok = clause(value, "".join(m["body"]))
+            else:
+                matched = [a["key"] for a in m["files"]
+                           if ("name" not in value or name_matches(value["name"], a["name"]))
+                           and ("content" not in value or a["state"] == "INDEXED"
+                                and clause(value["content"], "".join(a["text"])))]
+                ok = bool(matched)
+            if not ok:
+                break
+        else:
+            hits.append((m, sorted(matched, key=str.encode)))
+    hits.sort(key=lambda h: order(h[0]))
+    return [expected_hit(*h) for h in hits[:q.get("limit", 50)]]
+
+
+def order(m):
+    return (m["sent_us"] is None, -(m["sent_us"] or 0), m["msg_key"].encode())
+
+
+def expected_hit(m, matched):
+    return {
+        "key": m["msg_key"], "rev": m["rev"], "scope": m["scope_id"], "sent_us": m["sent_us"],
+        "subject": m["subject"],
+        "from": [p["smtp_exact"] or p["display_name"] or "" for p in m["people"]
+                 if p["role_name"] == "FROM"],
+        "attachments": [{"key": a["key"], "name": a["name"], "state": a["state"]}
+                        for a in sorted(m["files"], key=lambda a: a["key"].encode())],
+        "matched_attachments": matched}
+
+
+# Fixtures ------------------------------------------------------------------
+
+def person(role, smtp=None, name=None):
+    return {"role_name": role, "display_name": name, "address_type": "SMTP" if smtp else "EX",
+            "smtp_exact": smtp, "domain_ascii": smtp.rpartition("@")[2] if smtp else None}
+
+
+def attached(key, name="file.txt", text=None, state=None):
+    return {"key": key, "name": name, "text": text or [],
+            "state": state or ("INDEXED" if text else "ENCRYPTED")}
+
+
+def message(key, sent=0, subject="", body=(), people=(), files=(), seq=1, scope="t1", op="UPSERT", rev=None):
+    m = {"msg_key": key, "rev": rev or f"r{seq}", "source_seq": seq, "op": op, "scope_id": scope,
+         "sent_us": sent, "subject": subject, "body": list(body), "people": list(people),
+         "files": list(files)}
+    m["payload_hash"] = hashlib.sha256(json.dumps(m, sort_keys=True).encode()).hexdigest()
+    return m
+
+
+def deleted(key, seq):
+    return message(key, None, None, seq=seq, op="DELETE")
+
+
+def tables(mail):
+    t = {"head": [], "participant": [], "attachment": [], "chunk": []}
+    for doc, m in enumerate(sorted(mail, key=order)):
+        ids = {"doc_no": doc, "msg_key": m["msg_key"], "rev": m["rev"]}
+        t["head"].append({**ids, **{k: m[k] for k in (
+            "source_seq", "op", "payload_hash", "scope_id", "sent_us", "subject")},
+            "visible_participant_rows": len(m["people"]), "attachment_rows": len(m["files"]),
+            "body_parts": len(m["body"])})
+        for i, p in enumerate(m["people"]):
+            t["participant"].append({**ids, "ordinal_no": i, **p})
+        for i, s in enumerate(m["body"]):
+            t["chunk"].append({**ids, "source_kind": "BODY", "attachment_key": None,
+                               "part_no": i, "chunk_text": s})
+        for a in sorted(m["files"], key=lambda a: a["key"].encode()):
+            t["attachment"].append({**ids, "attachment_key": a["key"],
+                                    "original_basename": a["name"],
+                                    "extraction_state": a["state"], "text_parts": len(a["text"])})
+            for i, s in enumerate(a["text"]):
+                t["chunk"].append({**ids, "source_kind": "ATTACHMENT", "attachment_key": a["key"],
+                                   "part_no": i, "chunk_text": s})
+    return t
+
+
+class Base(unittest.TestCase):
+    maxDiff = 4000
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="acceptance-", dir=HERE / "target"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root = self.tmp / "root"
+        self.root.mkdir()
+        self.serial = 0
+
+    def path(self, name):
+        self.serial += 1
+        return self.tmp / f"{name}{self.serial}"
+
+    def spec(self, shards, parent=None, run=None, watermark=1, epoch=1):
+        shards = [tables(s) for s in shards]
+        return {"version": 1, "run": run or f"run{self.serial}", "parent": parent,
+                "kind": "delta" if parent else "bootstrap", "policy_epoch": epoch,
+                "watermark": watermark, "work_count": sum(len(s["head"]) for s in shards),
+                "shards": shards}
+
+    def export(self, spec):
+        out = self.path("export")
+        out.mkdir()
+        (out / "spec").write_text(json.dumps(spec))
+        subprocess.run([FIXTURE, out / "spec", out], check=True)
+        return out
+
+    def run_exe(self, *args, fails=False):
+        p = subprocess.run([EXE, *map(str, args)], capture_output=True, text=True)
+        if fails:
+            self.assertNotEqual(p.returncode, 0, "should fail")
+            self.assertTrue(p.stderr.strip(), "no error message")
+            self.assertNotIn("panicked", p.stderr)
+            return p.stderr
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
+    def files(self, root=None):
+        root = root or self.root
+        return {str(p.relative_to(root)): p.read_bytes() for d in ("packs", "manifests")
+                for p in (root / d).glob("*") if p.is_file()}
+
+    def build(self, export, *args, root=None, status="built", fails=False):
+        root = root or self.root
+        before = self.files(root)
+        out = self.run_exe("build", "--input", export, "--root", root, *args, fails=fails)
+        after = self.files(root)
+        for name, data in before.items():
+            self.assertEqual(data, after.get(name), f"{name} changed")
+        if fails:
+            self.assertEqual([n for n in after if n.startswith("manifests")],
+                             [n for n in before if n.startswith("manifests")])
+            return out
+        result = json.loads(out)
+        self.assertEqual(result["status"], status)
+        self.check_manifest(result["manifest"], root)
+        return result["manifest"]
+
+    def compact(self, sha, *args, status="built"):
+        before = self.files()
+        out = json.loads(self.run_exe("compact", "--root", self.root, "--manifest", sha,
+                                      "--run", "compact", *args))
+        self.assertEqual(out["status"], status)
+        after = self.files()
+        for name, data in before.items():
+            self.assertEqual(data, after.get(name), f"{name} changed")
+        return out["manifest"]
+
+    def manifest(self, sha, root=None):
+        return json.loads(((root or self.root) / "manifests" / f"{sha}.json").read_bytes())
+
+    def check_manifest(self, sha, root=None):
+        root = root or self.root
+        verify.check(root, sha)
+        m = self.manifest(sha, root)
+        for pack in m["packs"]:
+            self.assertEqual(pack["path"], f"packs/{pack['sha256']}.pack")
+        self.assertFalse([p for p in root.rglob("*") if p.is_symlink()])
+
+    def query(self, sha, queries, root=None):
+        f = self.path("queries")
+        f.write_text("".join(json.dumps(q) + "\n" for q in queries))
+        out = self.run_exe("query", "--root", root or self.root, "--manifest", sha, "--queries", f)
+        rows = [json.loads(s) for s in out.splitlines()]
+        self.assertEqual(len(rows), len(queries))
+        return rows
+
+    def keys(self, sha, q):
+        row, = self.query(sha, [q])
+        self.assertIn("hits", row, row)
+        return [h["key"] for h in row["hits"]]
+
+    def listing(self, sha):
+        return [json.loads(s) for s in self.run_exe(
+            "list", "--root", self.root, "--manifest", sha).splitlines()]
+
+    def compare(self, sha, mail, queries, root=None):
+        """Index results equal the exhaustive search, order and cards included."""
+        found = 0
+        for q, row in zip(queries, self.query(sha, queries, root)):
+            want = search(mail, q)
+            self.assertEqual(row.get("hits"), want, f"{q} -> {row.get('error')}")
+            found += bool(want)
+        return found
+
+    def check_state(self, sha, live, suppressed=None, tombstones=None):
+        c = self.manifest(sha)["counts"]
+        self.assertEqual(c["live_messages"], len(live))
+        states = Counter(a["state"] for m in live for a in m["files"])
+        self.assertEqual(c["attachments"], {s: states[s] for s in STATES})
+        if suppressed is not None:
+            self.assertEqual(c["suppressed_messages"], suppressed)
+        if tombstones is not None:
+            self.assertEqual(c["tombstones"], tombstones)
+        self.assertEqual(self.listing(sha), [
+            {"key": m["msg_key"], "rev": m["rev"], "source_seq": m["source_seq"]}
+            for m in sorted(live, key=lambda m: m["msg_key"].encode())])
+
+
+# Random corpus -------------------------------------------------------------
+
+WORDS = ("the to and of not do pay net revenue annual terms conditions please review approve "
+         "approved approving payment payments contract termination invoice sent c++ go can't "
+         "can’t CAFÉ café cafe\u0301 Straße STRASSE ΣΑΣ σας İstanbul istanbul 日本語 शब्द ½ x² "
+         "ﬁle file ŉ \u0301x a.b ++ - ½½ 12 1,2 😀 👩‍💻 e-mail").split()
+SEPARATORS = [" "] * 8 + ["\n", "\t ", ", ", "-", " - ", ".", "\u00a0", "\u2003", "\x1c", "\u200b", "'", "/", "  "]
+PEOPLE = ["ann@a.example", "Ann@a.example", "bob@b.example", "cy@sub.b.example", "dee@c.example",
+          '"q@x"@b.example', None]
+NAMES = ["FY25.xlsx", "fy25.XLSX", "net revenue.pdf", "Net  Revenue.pdf", "Straße.txt", ".hidden",
+         "noext", "dot.", "a.tar.gz", "café.pdf", "cafe\u0301.pdf", None]
+
+
+class Maker:
+    def __init__(self, seed):
+        self.r = random.Random(seed)
+
+    def text(self, n):
+        # Two in three words come from the front, so adjacent pairs repeat.
+        r = self.r
+        pick = lambda: r.choice(WORDS[:14] if r.random() < .67 else WORDS)
+        return "".join(x for _ in range(n) for x in (pick(), r.choice(SEPARATORS)))
+
+    def split(self, s):
+        cuts = sorted(self.r.randrange(len(s) + 1) for _ in range(self.r.choice([0, 0, 1, 3])))
+        return [s[a:b] for a, b in zip([0, *cuts], [*cuts, len(s)])]
+
+    def mail(self, key, seq=1):
+        r = self.r
+        files = []
+        for i in r.sample(range(12), r.choice([0, 0, 1, 2, 3])):
+            state = r.choice(STATES[:1] * 4 + STATES)
+            text = self.split(self.text(r.randrange(30))) if state == "INDEXED" else []
+            files.append(attached(f"a{i}", r.choice(NAMES), text, state))
+        return message(
+            key, r.choice([None, *[n * 10**6 for n in range(25)], r.randrange(-10**9, 25 * 10**6)]),
+            r.choice([None, "", self.text(r.randrange(6))]),
+            self.split(self.text(r.randrange(40))) if r.random() < .9 else [],
+            [person(r.choice(["FROM", "TO", "TO", "CC"]), r.choice(PEOPLE), r.choice([None, "Ann", ""]))
+             for _ in range(r.randrange(5))],
+            files, seq, r.choice(["t1", "t2", "t3"]))
+
+    def clause(self):
+        r = self.r
+        n = r.choice([1, 1, 2, 2, 3, 4])
+        while True:
+            s = self.text(n)
+            if not phrase_cases.words(s):
+                continue
+            mode = r.choice(["phrase", "phrase", "ordered", "all", "broad"])
+            if mode == "phrase":
+                return {"phrase": s}
+            if mode == "ordered":
+                return {"ordered": {"text": s, "max_extra_words": r.randrange(4)}}
+            if mode == "all":
+                return {"all": [s]}
+            return {"broad": {"text": s, "language": "en", "lemma": True}}
+
+    def query(self, mail):
+        r, q = self.r, {}
+        for key in r.sample(["sender", "recipient", "cc", "any_participant", "domain", "date_range",
+                             "scopes", "subject", "body", "attachment", "body", "attachment"],
+                            r.choice([1, 1, 1, 2, 3])):
+            if key == "domain":
+                q[key] = {"exact": r.choice(["a.example", "B.example", "sub.b.example", "no.example"])}
+                if r.random() < .5:
+                    q[key]["role"] = r.choice(["from", "to", "cc"])
+            elif key == "date_range":
+                a, b = sorted([r.randrange(25), r.randrange(26)])
+                q[key] = {"from": f"1970-01-01T10:00:{a:02}+10:00", "before": f"1970-01-01T00:00:{b:02}Z"}
+                if r.random() < .4:
+                    del q[key][r.choice(["from", "before"])]
+            elif key == "scopes":
+                q[key] = r.sample(["t1", "t2", "t9"], r.choice([1, 2]))
+            elif key in ("subject", "body"):
+                q[key] = self.clause()
+            elif key == "attachment":
+                q[key] = {}
+                if r.random() < .6:
+                    q[key]["content"] = self.clause()
+                if r.random() < .5 or not q[key]:
+                    q[key]["name"] = r.choice([
+                        {"exact": r.choice(NAMES[:-1])}, {"extension": r.choice(["pdf", "XLSX", "gz", "hidden"])},
+                        {"all": ["revenue"]}, {"phrase": "net revenue"},
+                        {"extension": "pdf", "ordered": {"text": "net revenue"}}])
+            else:
+                q[key] = r.sample([p for p in PEOPLE if p], r.choice([1, 2]))
+                q[key][0] = q[key][0].replace("example", "EXAMPLE")
+        if r.random() < .2:
+            q["limit"] = r.randrange(1, 10)
+        return q
+
+
+# Tests ---------------------------------------------------------------------
+
+class Search(Base):
+    def test_language_cases(self):
+        queries, mail = [], []
+        for i, (mode, text, sources, gap, expected) in enumerate(phrase_cases.cases):
+            files = [attached(f"a{n}", text=s) for n, s in enumerate(sources)]
+            mail.append(message(f"m{i}", i, body=sources[0], files=files, scope=f"t{i}"))
+            c = {"phrase": {"phrase": text}, "ordered": {"ordered": {"text": text, "max_extra_words": gap}},
+                 "broad": {"broad": {"text": text, "language": "en", "lemma": True}}}[mode]
+            queries.append(({"scopes": [f"t{i}"], "attachment": {"content": c}}, expected, text))
+        sha = self.build(self.export(self.spec([mail])))
+        for (q, expected, text), row in zip(queries, self.query(sha, [q for q, *_ in queries])):
+            if text == "++":
+                self.assertEqual(row["error"]["code"], "unsupported_query")
+            else:
+                self.assertEqual(bool(row["hits"]), expected, q)
+        self.compare(sha, mail, [q for q, _, text in queries if text != "++"])
+
+    def test_random_against_exhaustive(self):
+        for seed in range(3):
+            make = Maker(seed)
+            mail = [make.mail(f"k{i}") for i in range(300)]
+            shards = [mail[:200], mail[200:299], mail[299:], []]
+            sha = self.build(self.export(self.spec(shards, run=f"seed{seed}")))
+            found = self.compare(sha, mail, [make.query(mail) for _ in range(700)])
+            self.assertGreater(found, 150)
+            self.check_state(sha, mail, 0, 0)
+
+    def test_same_attachment_binding(self):
+        mail = [
+            message("split", 3, files=[attached("a", "FY25.xlsx", ["gross"]), attached("b", "x.txt", ["net revenue"])]),
+            message("same", 2, files=[attached("a", "FY25.xlsx", ["net rev", "enue"]), attached("b", "x.txt", ["gross"])]),
+            message("name", 1, files=[attached("a", "FY25.xlsx")])]
+        sha = self.build(self.export(self.spec([mail])))
+        both = {"attachment": {"name": {"exact": "fy25.XLSX"}, "content": {"phrase": "net revenue"}}}
+        self.assertEqual(self.keys(sha, both), ["same"])
+        self.assertEqual(self.keys(sha, {"attachment": {"content": {"all": ["gross", "revenue"]}}}), [])
+        self.assertEqual(self.keys(sha, {"attachment": {"name": {"exact": "fy25.xlsx"}}}), ["split", "same", "name"])
+
+    def test_top_fifty_across_segments(self):
+        # Interleaved times. A dense word, a rare word and a late match.
+        mail = [message(f"k{i:05}", (i * 7919) % 20011 * 10**6, "common common" if i % 3 else "common rare",
+                        ["common text " + ("needle" if i == 17 else "hay")]) for i in range(20000)]
+        sha = self.build(self.export(self.spec([mail[:9000], mail[9000:9010], mail[9010:]])))
+        self.compare(sha, mail, [
+            {"subject": {"phrase": "common"}}, {"subject": {"phrase": "common common"}},
+            {"subject": {"phrase": "common rare"}, "body": {"all": ["common", "text"]}},
+            {"body": {"phrase": "text needle"}}, {"body": {"phrase": "needle text"}},
+            {"date_range": {"from": "1970-01-01T01:00:00Z", "before": "1970-01-01T01:01:00Z"}},
+            {"scopes": ["t1"]}, {"subject": {"all": ["missing"]}}])
+
+    def test_bad_queries(self):
+        sha = self.build(self.export(self.spec([[message("a", body=["C++ x"])]])))
+        bad = [{}, {"limit": 5}, {"bcc": ["a@b.example"]}, {"sender": []}, {"body": {}}, {"body": {"phrase": " "}},
+               {"body": {"all": []}}, {"body": {"all": ["++"]}}, {"body": {"ordered": {"text": "+"}}},
+               {"body": {"phrase": "x", "all": ["x"]}}, {"body": {"fuzzy": "x"}}, {"attachment": {}},
+               {"body": {"ordered": {"text": "x", "max_extra_words": -1}}}, {"scopes": ["t1"], "limit": 51},
+               {"scopes": ["t1"], "limit": 0}, {"date_range": {}}, {"date_range": {"from": "2025-01-01T00:00:00"}},
+               {"body": {"broad": {"text": "x", "language": "fr", "lemma": True}}},
+               {"domain": {"exact": "a.example", "role": "bcc"}}]
+        rows = self.query(sha, bad + [{"body": {"phrase": "++"}}, {"body": {"phrase": "c++"}}])
+        for q, row in zip(bad, rows):
+            self.assertEqual(row.get("error", {}).get("code"), "invalid_query", (q, row))
+        self.assertEqual(rows[-2]["error"]["code"], "unsupported_query")
+        self.assertEqual([h["key"] for h in rows[-1]["hits"]], ["a"])
+
+
+class Generations(Base):
+    def test_history_against_exhaustive(self):
+        """Random deltas with edits, deletes, stale and repeated rows, then compaction."""
+        for seed in (11, 12):
+            make, r = Maker(seed), random.Random(seed)
+            known = {f"k{i}": make.mail(f"k{i}") for i in range(250)}
+            mail = list(known.values())
+            sha = self.build(self.export(self.spec([mail[:150], mail[150:]], run=f"h{seed}")))
+            for step in range(2, 7):
+                work = {}
+                for key in r.sample(sorted(known), 40):
+                    m = known[key]
+                    kind = r.choice(["edit", "edit", "delete", "stale", "same"])
+                    if kind == "edit":
+                        work[key] = make.mail(key, m["source_seq"] + r.randrange(1, 4))
+                    elif kind == "delete":
+                        work[key] = deleted(key, m["source_seq"] + 1)
+                    elif kind == "stale":
+                        work[key] = make.mail(key, m["source_seq"] - 1)
+                    else:
+                        work[key] = m
+                for i in range(r.choice([0, 15])):
+                    work[f"n{step}-{i}"] = make.mail(f"n{step}-{i}")
+                work[f"gone{step}"] = deleted(f"gone{step}", 5)
+                rows = list(work.values())
+                sha = self.build(self.export(self.spec([rows[:20], rows[20:]], sha, f"h{seed}-{step}", step)))
+                for key, m in work.items():
+                    if key not in known or m["source_seq"] > known[key]["source_seq"]:
+                        known[key] = m
+                live = [m for m in known.values() if m["op"] == "UPSERT"]
+                dead = len(known) - len(live)
+                queries = [make.query(live) for _ in range(250)]
+                self.compare(sha, live, queries)
+                self.check_state(sha, live, tombstones=dead)
+                if step in (4, 6):
+                    sha = self.compact(sha)
+                    self.check_manifest(sha)
+                    self.compare(sha, live, queries)
+                    self.check_state(sha, live, 0, dead)
+                    self.assertEqual(self.manifest(sha)["counts"]["segments"], 1)
+                    self.compact(sha, status="no_changes")
+
+    def test_revision_rules(self):
+        a = message("a", 1, "oldterm", seq=5)
+        sha = self.build(self.export(self.spec([[a, message("b", 2, "keep", seq=5)]])))
+        delta = lambda rows, parent, **k: self.export(self.spec([rows], parent, watermark=k.pop("watermark", 2), **k))
+        # Nothing applied.
+        self.assertEqual(self.build(delta([a, message("b", 2, "stale", seq=4)], sha), status="no_changes"), sha)
+        # Same sequence with other content.
+        for m in (message("a", 1, "other", seq=5), deleted("a", 5), dict(a, rev="other")):
+            self.build(delta([m], sha), fails=True)
+        # Edit, then delete, then late arrivals.
+        edit = self.build(delta([message("a", 1, "newterm", seq=6)], sha))
+        self.assertEqual(self.keys(edit, {"subject": {"all": ["oldterm"]}}), [])
+        self.assertEqual(self.keys(edit, {"subject": {"all": ["newterm"]}}), ["a"])
+        self.assertEqual(self.keys(sha, {"subject": {"all": ["oldterm"]}}), ["a"])
+        gone = deleted("a", 7)
+        dead = self.build(delta([gone], edit, watermark=3))
+        self.build(delta([gone, message("a", 1, "newterm", seq=6)][:1], dead, watermark=4), status="no_changes")
+        packed = self.compact(dead)
+        for parent in (dead, packed):
+            self.build(delta([message("a", 1, "newterm", seq=6)], parent, watermark=4), status="no_changes")
+            back = self.build(delta([message("a", 1, "again", seq=8)], parent, watermark=4))
+            self.assertEqual(self.keys(back, {"scopes": ["t1"]}), ["b", "a"])
+            self.assertEqual(self.manifest(back)["counts"]["tombstones"], 0)
+        # Obsolete terms are physically gone after compaction.
+        data = b"".join((self.root / p["path"]).read_bytes() for p in self.manifest(packed)["packs"])
+        self.assertNotIn(b"oldterm", data)
+        # Parent checks.
+        self.build(delta([message("c", seq=1)], "0" * 64), fails=True)
+        self.build(delta([message("c", seq=1)], dead, watermark=2), fails=True)
+        self.build(delta([message("c", seq=1)], dead, watermark=4, epoch=0), fails=True)
+
+    def test_delta_reuses_packs(self):
+        make = Maker(5)
+        mail = [make.mail(f"k{i}") for i in range(600)]
+        sha = self.build(self.export(self.spec([mail[:300], mail[300:]])))
+        new = self.build(self.export(self.spec([[make.mail("k1", 2), deleted("k400", 2)]], sha, watermark=2)))
+        old, now = ({p["path"]: p["bytes"] for p in self.manifest(s)["packs"]} for s in (sha, new))
+        self.assertGreater(sum(old[p] for p in old if p in now), .8 * sum(old.values()))
+
+    def test_compaction_keeps_clean_segments(self):
+        make = Maker(6)
+        mail = [make.mail(f"k{i}") for i in range(600)]
+        sha = self.build(self.export(self.spec([mail[:300], mail[300:]])))
+        new = self.build(self.export(self.spec([[make.mail("k1", 2)]], sha, watermark=2)))
+        packed = self.compact(new, "--small-docs", 100)
+        self.assertEqual(self.manifest(packed)["counts"]["suppressed_messages"], 0)
+        old = {p["path"]: p["bytes"] for p in self.manifest(sha)["packs"]}
+        now = {p["path"] for p in self.manifest(packed)["packs"]}
+        self.assertGreater(sum(old[p] for p in old if p in now), .3 * sum(old.values()))
+
+    def test_manifest_fields(self):
+        mail = [message("b", 1, seq=3), message("a", 2, seq=4), deleted("c", 9)]
+        sha = self.build(self.export(self.spec([mail[:1], mail[1:]], run="first", watermark=7, epoch=3)))
+        m = self.manifest(sha)
+        work = "".join(f"{x['msg_key']}\0{x['rev']}\0{x['source_seq']}\0{x['op']}\n"
+                       for x in sorted(mail, key=lambda x: x["msg_key"]))
+        self.assertEqual(m["work_digest"], hashlib.sha256(work.encode()).hexdigest())
+        self.assertEqual((m["run"], m["parent"], m["policy_epoch"], m["source_watermark"]), ("first", None, 3, 7))
+        self.assertEqual(m["analyzer"]["lemma_sha256"],
+                         hashlib.sha256((HERE / "lemma_en.txt").read_bytes()).hexdigest())
+        self.assertGreaterEqual(int(str(m["analyzer"]["unicode"]).split(".")[0]), 16)
+        packed = self.manifest(self.compact(sha))
+        self.assertEqual(packed["work_digest"], m["work_digest"])
+        self.assertEqual((packed["run"], packed["parent"], packed["source_watermark"]), ("compact", sha, 7))
+
+
+class Safety(Base):
+    def test_rejects_bad_exports(self):
+        def mail():
+            return [message("a", 9, "s", ["one ", "two"], [person("FROM", "x@a.example")],
+                            [attached("f", text=["p", "q"]), attached("g")]),
+                    message("b", 8, "s", ["three"])]
+
+        def edit(table, row, **values):
+            return lambda s: s["shards"][0][table][row].update(values)
+
+        def swap(table, i, j):
+            def f(s):
+                t = s["shards"][0][table]
+                t[i], t[j] = t[j], t[i]
+            return f
+        cases = {
+            "bcc": edit("participant", 0, role_name="BCC"), "role": edit("participant", 0, role_name="from"),
+            "domain": edit("participant", 0, domain_ascii="b.example"),
+            "upper domain": edit("participant", 0, smtp_exact="x@A.example", domain_ascii="A.example"),
+            "half address": edit("participant", 0, domain_ascii=None),
+            "gap": edit("chunk", 1, part_no=2), "repeat": edit("chunk", 1, part_no=0),
+            "missing chunk": lambda s: s["shards"][0]["chunk"].pop(1),
+            "orphan chunk": edit("chunk", 2, attachment_key="zz"), "chunk order": swap("chunk", 0, 1),
+            "kind": edit("chunk", 0, source_kind="HTML"), "kind and key": edit("chunk", 2, source_kind="BODY"),
+            "text of encrypted file": edit("attachment", 1, text_parts=1),
+            "indexed without text": edit("attachment", 1, extraction_state="INDEXED"),
+            "state": edit("attachment", 1, extraction_state="OK"),
+            "repeated attachment": edit("attachment", 1, attachment_key="f"),
+            "missing attachment": lambda s: s["shards"][0]["attachment"].pop(),
+            "missing person": lambda s: s["shards"][0]["participant"].pop(),
+            "rev mismatch": edit("chunk", 0, rev="r9"), "key mismatch": edit("participant", 0, msg_key="b"),
+            "null key": edit("head", 1, msg_key=None), "null text": edit("chunk", 0, chunk_text=None),
+            "op": edit("head", 1, op="PURGE"), "delete with body": edit("head", 1, op="DELETE"),
+            "sort": edit("head", 1, sent_us=10), "doc_no": edit("head", 1, doc_no=2),
+            "child doc": edit("chunk", -1, doc_no=7), "doc twice": edit("head", 1, doc_no=0),
+            "work count": lambda s: s.update(work_count=3), "version": lambda s: s.update(version=2),
+            "bootstrap with parent": lambda s: s.update(parent="0" * 64),
+            "delta without parent": lambda s: s.update(kind="delta"),
+            "repeated key": lambda s: s["shards"].append(tables([message("a", 1)])) or s.update(work_count=3),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                spec = self.spec([mail()])
+                change(spec)
+                err = self.build(self.export(spec), fails=True)
+                self.assertNotIn("x@a.example", err)
+        self.assertFalse(list((self.root / "manifests").glob("*")) if (self.root / "manifests").exists() else [])
+        self.build(self.export(self.spec([mail()])))
+
+    def test_rejects_changed_files(self):
+        for change in ("flip", "cut", "missing", "rows", "escape"):
+            with self.subTest(change):
+                out = self.export(self.spec([[message("a", body=["text " * 50])]]))
+                f = out / "s0" / "chunk.parquet"
+                data = bytearray(f.read_bytes())
+                if change == "flip":
+                    data[len(data) // 3] ^= 1
+                    f.write_bytes(data)
+                elif change == "cut":
+                    f.write_bytes(data[:-1])
+                elif change == "missing":
+                    f.unlink()
+                else:
+                    spec = json.loads((out / "export.json").read_text())
+                    if change == "rows":
+                        spec["shards"][0]["chunk"]["rows"] = 2
+                    else:
+                        shutil.copy(f, self.tmp / "outside.parquet")
+                        spec["shards"][0]["chunk"]["path"] = "../outside.parquet"
+                    (out / "export.json").write_text(json.dumps(spec))
+                self.build(out, fails=True)
+
+    def test_same_result_for_any_thread_count(self):
+        make = Maker(3)
+        mail = [make.mail(f"k{i}") for i in range(400)]
+        first = self.export(self.spec([mail[:250], mail[250:]], run="d"))
+        second = None
+        seen = set()
+        for threads in (1, 2, 7, 12):
+            root = self.path("root")
+            root.mkdir()
+            sha = self.build(first, "--threads", threads, root=root)
+            second = second or self.export(self.spec([[make.mail("k1", 2)]], sha, "e", 2))
+            seen.add((sha, self.build(second, "--threads", threads, root=root)))
+            self.assertEqual(self.build(first, root=root), sha)
+        self.assertEqual(len(seen), 1)
+
+    def test_retry_after_kill(self):
+        export = self.path("corpus")
+        subprocess.run([CORPUS, "bootstrap", export, "2", "1500"], check=True)
+        clean = self.path("root")
+        clean.mkdir()
+        start = time.monotonic()
+        sha = self.build(export, root=clean)
+        took = time.monotonic() - start
+        for i in range(8):
+            p = subprocess.Popen([EXE, "build", "--input", export, "--root", self.root],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(took * (i + 1) / 9)
+            p.send_signal(signal.SIGKILL)
+            p.wait()
+            for name, data in self.files().items():
+                self.assertEqual(Path(name).stem, hashlib.sha256(data).hexdigest(), "partial file")
+        self.assertEqual(self.build(export), sha)
+        self.assertEqual(self.files(), self.files(clean))
+
+    def test_damage_never_changes_results(self):
+        make, r = Maker(8), random.Random(8)
+        mail = [make.mail(f"k{i}") for i in range(200)]
+        sha = self.build(self.export(self.spec([mail])))
+        sha = self.build(self.export(self.spec([[make.mail("k3", 2), deleted("k4", 2)]], sha, watermark=2)))
+        queries = self.path("queries")
+        queries.write_text("".join(json.dumps(make.query(mail)) + "\n" for _ in range(60)))
+        args = [EXE, "query", "--root", self.root, "--manifest", sha, "--queries", queries]
+        strip = lambda out: [json.loads(s).get("hits") for s in out.splitlines()]
+        want = strip(subprocess.run(args, capture_output=True, check=True).stdout)
+        caught = 0
+        for path in [p["path"] for p in self.manifest(sha)["packs"]] + [f"manifests/{sha}.json"]:
+            f = self.root / path
+            data = f.read_bytes()
+            f.chmod(0o644)
+            for at in {0, len(data) - 1, *(r.randrange(len(data)) for _ in range(40))}:
+                f.write_bytes(data[:at] + bytes([data[at] ^ (1 << r.randrange(8))]) + data[at + 1:])
+                p = subprocess.run(args, capture_output=True)
+                caught += p.returncode != 0
+                self.assertNotIn(b"panicked", p.stderr)
+                got = strip(p.stdout)
+                self.assertEqual(got, want[:len(got)], f"{path} at {at}")
+                self.assertTrue(p.returncode or len(got) == len(want))
+            f.write_bytes(data)
+        self.assertGreater(caught, 40)
+
+    @unittest.skipIf(QUICK, "--quick")
+    def test_memory_limit(self):
+        """One shard with about 500 MB of text and a 256 MiB budget, then a small budget compaction."""
+        export = self.path("corpus")
+        subprocess.run([CORPUS, "bootstrap", export, "1", "50000"], check=True)
+
+        def peak(*args):
+            p = subprocess.Popen([EXE, *map(str, args), "--memory-mb", "256"], stdout=subprocess.PIPE)
+            out = p.stdout.read()
+            _, status, usage = os.wait4(p.pid, 0)
+            p.returncode = status
+            self.assertEqual(status, 0)
+            self.assertLess(usage.ru_maxrss / 1024, 256 * 1.25 + 64)
+            return json.loads(out)["manifest"]
+        sha = peak("build", "--input", export, "--root", self.root)
+        q = [{"body": {"phrase": "to the"}}, {"body": {"all": ["please", "review"]}}]
+        want = [row["hits"] for row in self.query(sha, q)]
+        self.assertEqual(len(want[0]), 50)
+        delta = self.path("delta")
+        subprocess.run([CORPUS, "delta", delta, "50000", "1000", sha], check=True)
+        sha = peak("build", "--input", delta, "--root", self.root)
+        want = [row["hits"] for row in self.query(sha, q)]
+        sha = peak("compact", "--root", self.root, "--manifest", sha, "--run", "c")
+        self.assertEqual([row["hits"] for row in self.query(sha, q)], want)
+
+
+if __name__ == "__main__":
+    unittest.main(argv=[a for a in sys.argv if a != "--quick"], verbosity=2)

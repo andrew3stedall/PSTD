@@ -1,0 +1,21 @@
+# English inflection groups, version 1. Words on one line match each other in broad search.
+approve approves approved approving
+pay pays paid paying
+payment payments
+terminate terminates terminated terminating
+contract contracts contracted contracting
+agree agrees agreed agreeing
+agreement agreements
+review reviews reviewed reviewing
+send sends sent sending
+receive receives received receiving
+sign signs signed signing
+invoice invoices invoiced invoicing
+report reports reported reporting
+discuss discusses discussed discussing
+confirm confirms confirmed confirming
+decide decides decided deciding
+decision decisions
+transfer transfers transferred transferring
+account accounts
+delete deletes deleted deleting

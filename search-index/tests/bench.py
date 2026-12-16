@@ -1,0 +1,148 @@
+"""Times bootstrap, delta, compaction and queries for one or more builds in rotation.
+
+    python3 tests/bench.py WORK_DIR SHARDS DOCS RUNS NAME=EXE [NAME=EXE ...]
+
+Corpora are generated once under WORK_DIR and reused. All builds must return the same
+hits. Medians are printed and raw numbers go to WORK_DIR/results-SHARDSxDOCS.json.
+"""
+import hashlib
+import json
+import os
+import random
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+CORPUS = HERE / "target" / "release" / "examples" / "gen_corpus"
+COMMON = ("the to and of a in is for that on you we be with this are as it please will not or have "
+          "your from at by if an our").split()
+
+
+def word(rank):
+    """Same spelling as gen_corpus.rs."""
+    if rank < len(COMMON):
+        return COMMON[rank]
+    n, out = rank * 7 + 11, ""
+    while n:
+        out += "bcdfghklmnprstvw"[n % 16]
+        n //= 16
+        out += "aeiou"[n % 5]
+        n //= 5
+    return out
+
+
+def queries():
+    r = random.Random(1)
+    pick = lambda lo, hi: word(r.randrange(lo, hi))
+    sets = {
+        "common": lambda: {"body": {"all": [pick(0, 30), pick(0, 30)]}},
+        "mid": lambda: {"body": {"all": [pick(100, 2000), pick(100, 2000)]}},
+        "rare": lambda: {"body": {"all": [pick(50000, 400000)]}},
+        "phrase": lambda: {"body": {"phrase": f"{pick(0, 12)} {pick(0, 12)} {pick(0, 300)}"}},
+        "no_phrase": lambda: {"body": {"phrase": f"{pick(30, 300)} {pick(30, 300)} {pick(30, 300)}"}},
+        "ordered": lambda: {"body": {"ordered": {"text": f"{pick(0, 30)} {pick(30, 300)}", "max_extra_words": 2}}},
+        "attachment": lambda: {"attachment": {"name": {"extension": "pdf"},
+                                              "content": {"phrase": f"{pick(0, 30)} {pick(0, 30)}"}}},
+        "people": lambda: {"sender": [(lambda n: f"person.{n}@org{n % 900}.example")(r.randrange(50))],
+                           "subject": {"all": [pick(0, 20)]}},
+        "mixed": lambda: {"domain": {"exact": f"org{r.randrange(900)}.example", "role": "to"},
+                          "date_range": {"from": "2023-11-01T00:00:00Z", "before": "2023-11-13T00:00:00Z"},
+                          "body": {"all": [pick(0, 300)]}},
+    }
+    return {name: [make() for _ in range(30)] for name, make in sets.items()}
+
+
+def run(*args):
+    start = time.perf_counter()
+    p = subprocess.Popen([str(a) for a in args], stdout=subprocess.PIPE)
+    out = p.stdout.read()
+    _, status, use = os.wait4(p.pid, 0)
+    p.returncode = status
+    if status:
+        raise SystemExit(f"failed: {args}")
+    return out, {"wall": time.perf_counter() - start, "cpu": use.ru_utime + use.ru_stime,
+                 "rss_mb": use.ru_maxrss / 1024}
+
+
+def size(root, sha):
+    manifest = root / "manifests" / f"{sha}.json"
+    return manifest.stat().st_size + sum(p["bytes"] for p in json.loads(manifest.read_bytes())["packs"])
+
+
+def search(exe, root, sha, work, result, hits):
+    """One process per query class, so a class cannot warm another."""
+    for name, rows in queries().items():
+        f = work / f"{name}.ndjson"
+        f.write_text("".join(json.dumps(q) + "\n" for q in rows))
+        out, use = run(exe, "query", "--root", root, "--manifest", sha, "--queries", f)
+        rows = [json.loads(s) for s in out.splitlines()]
+        result["query." + name] = {
+            "wall": use["wall"], "rss_mb": use["rss_mb"],
+            "reads": sum(r["stats"]["reads"] for r in rows),
+            "read_mb": sum(r["stats"]["bytes"] for r in rows) / 1e6}
+        hits.append(hashlib.sha256(json.dumps([r["hits"] for r in rows]).encode()).hexdigest())
+
+
+def once(exe, work, base, delta):
+    root = work / "root"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir()
+    result, hits = {}, []
+    os.sync()
+    out, result["build"] = run(exe, "build", "--input", base, "--root", root)
+    sha = json.loads(out)["manifest"]
+    result["build"]["index_mb"] = size(root, sha) / 1e6
+    search(exe, root, sha, work, result, hits)
+    spec = json.loads((delta / "export.json").read_text())
+    spec["parent"] = sha
+    (delta / "export.json").write_text(json.dumps(spec))
+    os.sync()
+    out, result["delta"] = run(exe, "build", "--input", delta, "--root", root)
+    sha = json.loads(out)["manifest"]
+    os.sync()
+    out, result["compact"] = run(exe, "compact", "--root", root, "--manifest", sha, "--run", "c")
+    sha = json.loads(out)["manifest"]
+    result["compact"]["index_mb"] = size(root, sha) / 1e6
+    search(exe, root, sha, work, {}, hits)
+    shutil.rmtree(root)
+    return result, hits
+
+
+def main():
+    work, shards, docs, runs = Path(sys.argv[1]), *map(int, sys.argv[2:5])
+    builds = dict(a.split("=", 1) for a in sys.argv[5:])
+    work.mkdir(parents=True, exist_ok=True)
+    tag = f"{shards}x{docs}"
+    base, delta = work / f"base-{tag}", work / f"delta-{tag}"
+    if not (delta / "export.json").exists():
+        subprocess.run([CORPUS, "bootstrap", base, str(shards), str(docs)], check=True)
+        subprocess.run([CORPUS, "delta", delta, str(shards * docs), "5000", "0" * 64], check=True)
+    for f in [*base.rglob("*.parquet"), *delta.rglob("*.parquet")]:
+        f.read_bytes()
+    all_runs, expected = {name: [] for name in builds}, None
+    for i in range(runs):
+        for name, exe in builds.items():
+            result, hits = once(exe, work, base, delta)
+            expected = expected or hits
+            if hits != expected:
+                raise SystemExit(f"{name}: hits differ from {next(iter(builds))}")
+            all_runs[name].append(result)
+            print(i, name, *(f"{k}={result[k]['wall']:.2f}s" for k in ("build", "delta", "compact")), flush=True)
+    (work / f"results-{tag}.json").write_text(json.dumps(all_runs))
+    print(f"\n{'':24}" + "".join(f"{n:>22}" for n in builds))
+    first = next(iter(all_runs.values()))[0]
+    for step in first:
+        for unit in first[step]:
+            cells = []
+            for results in all_runs.values():
+                v = [r[step][unit] for r in results]
+                cells.append(f"{statistics.median(v):12.3f} ±{(max(v) - min(v)) / 2:8.3f}")
+            print(f"{step + ' ' + unit:24}" + "".join(cells))
+
+
+if __name__ == "__main__":
+    main()
