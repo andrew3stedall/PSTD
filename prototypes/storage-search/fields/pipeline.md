@@ -47,7 +47,9 @@ raw records and stage access to trusted roles. Exclude raw payloads from logs.
    writer drains NEW and expired leases, independent of further arrivals.
 2. Adapt actual NDJSON to schema version, stable event ID, tenant/mailbox
    message key, monotonic source revision, operation, payload hash, scope and
-   expected source manifest. Use a source sequence, never arrival time. A
+   expected source manifest. Authoritative access events carry a separate
+   monotonic policy revision. Content events declare the minimum policy
+   revision required for disclosure. Use source sequences, never arrival time. A
    complete one-line email can declare its own child inventory. Split deliveries
    require an independent completion marker with expected source IDs, chunk
    counts and checksums. No guessing completeness based on elapsed time.
@@ -61,9 +63,13 @@ raw records and stage access to trusted roles. Exclude raw payloads from logs.
    revision high-water mark, dedup ledger, inbox acknowledgement and index_outbox
    together in a DML transaction. Replace a whole message revision. Ignore
    stale versions, quarantine conflicting equal revisions. Retain deletion
-   high-water marks beyond any replay and restore window. A valid delete or
-   access reduction bypasses attachment completion. Deny stale revisions
-   before disclosure, even while indexing lags. Fail closed if policy is stale.
+   high-water marks beyond any replay and restore window. A valid delete
+   advances the content high-water mark without waiting for attachments. Apply
+   access events independently of content order and attachment completion.
+   Commit the effective policy, policy high-water mark, dedup entry and inbox
+   acknowledgement together. Ignore older policy events and quarantine
+   conflicting equal revisions, denying access until the conflict is resolved.
+   Only a newer authoritative policy event can restore revoked access.
 5. A trusted Rust SPCS worker drains the durable outbox in order. Start with
    a warm worker checking every 5–10 seconds under sustained traffic. Measure
    warehouse cost of polling and back off when idle. Use an expiring lease with
@@ -80,8 +86,10 @@ raw records and stage access to trusted roles. Exclude raw payloads from logs.
    Require one affected row. Mark the exact claimed events published in the
    same transaction. A losing writer discards its attempt and rebases.
 7. Refresh gateways by generation. Pin one manifest per query, merge live IDs
-   across base and deltas and filter suppressed revisions before top 50, counts
-   and snippets. Keep current authorisation checks through response delivery.
+   across base and deltas and check the authoritative live revision and policy
+   before top 50, counts and snippets. Deny disclosure if policy is unavailable
+   or older than the revision required by the content. Recompute results if a
+   policy used by the query changes before response release.
    Record observed generation and searchable timestamp. Trigger size-tiered
    compaction at four overlapping deltas per partition as a pilot setting.
    Use the same fenced publication protocol and preserve newer deltas. Avoid
@@ -111,9 +119,29 @@ Sandbox gates: duplicate uploads under different names, malformed line, crash
 after upload, missing attachment then late completion, delete before late update,
 lease expiry during build, crash before and after publication, concurrent
 compaction, dropped notification, analyser mismatch and permission revocation.
+Deliver a revocation after a newer content revision, complete a pending content
+revision after revocation, and replay an older grant. None may disclose the
+revoked message in results, counts or snippets.
 Require no missing eligible events, partial revisions, duplicate live keys,
 resurrections, torn reads or unauthorised results.
 
 [Snowpipe REST](https://docs.snowflake.com/en/user-guide/data-load-snowpipe-rest-overview)
 · [Azure notifications](https://docs.snowflake.com/en/user-guide/data-load-snowpipe-auto-azure)
 · [Triggered tasks](https://docs.snowflake.com/en/user-guide/tasks-triggered)
+
+## Recovery details
+
+Populate FILE_LEDGER independently of Snowpipe using producer receipts or
+periodic stage inventory. Match actual path format in the sandbox. Check
+FILE_EXCEPTIONS every five minutes against persisted COPY_HISTORY outcomes.
+A missing row in the exception view alone is not proof of success. Mark
+reconciled only on positive manifest and raw verification. Never expire raw
+rows referenced by pending work. Requeue missed notifications via the chosen
+mode and use fresh immutable names for corrected files. Persist receipts
+beyond history retention. Check reverse drift for raw files without receipts.
+
+Give compaction an independent lease. Build on a fixed set of delta IDs
+offline without holding the publication lock. At swap verify those IDs are
+still active and unchanged, preserve all newer overlays and tombstones, then
+retry just the short conditional swap on unrelated head changes. Rebuild only
+if inputs changed. Alert on increasing delta depth or repeated conflicts.

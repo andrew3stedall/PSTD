@@ -15,4 +15,4 @@ Phrase planning follow-up under fields/. Two rounds completed. Python reference 
 
 Continuous NDJSON landing plan in fields/, literal mode removed. No Snowflake runtime.
 ## Next exact change
-Review handoff and sandbox gates.
+3 rounds done. Python 26 passed, DuckDB ledger fixture caught missing, partial and replay. SQLFluff parsed without MULTI_LINE. Next validate live landing in authorised sandbox.
