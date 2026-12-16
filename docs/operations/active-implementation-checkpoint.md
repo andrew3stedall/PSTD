@@ -14,5 +14,6 @@ Ten-field internal-stage design only under fields/. No change to Rust or Azure w
 Phrase planning follow-up under fields/. Two rounds completed. Python reference passed 29 cases, Unicode 16.0.0. Production analyser unchanged.
 
 Continuous NDJSON landing plan in fields/, literal mode removed. No Snowflake runtime.
+Manual refresh supersedes continuous arrival. Deployment templates and team handoff under prototypes/storage-search/deploy at 7ca2de9. Three council rounds. No live changes. Python pack integrity 1 passed and language oracle 26 passed. SQL not run. No production approval.
 ## Next exact change
-3 rounds done. Python 26 passed, DuckDB ledger fixture caught missing, partial and replay. SQLFluff parsed without MULTI_LINE. Next validate live landing in authorised sandbox.
+Obtain sanitized NDJSON and schema, implement revision adapter and test 03/04 against independent receipts in sandbox. Builder, policy integration, verifier receipt and gateway remain open.
