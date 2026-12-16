@@ -14,3 +14,5 @@ SELECT p.path,p.file_key,COUNT(*) AS records,COUNT_IF(NOT IS_OBJECT(p.payload)) 
  MAX(l.run_id) AS prior_run FROM pending_mail p LEFT JOIN FILE_LEDGER l ON l.path=p.path
  GROUP BY p.path,p.file_key;
 SELECT $batch;
+-- Populate independently from trusted delivery receipts before 04.
+CREATE TEMP TABLE expected_files(path VARCHAR NOT NULL,file_key VARCHAR NOT NULL,n NUMBER NOT NULL);
