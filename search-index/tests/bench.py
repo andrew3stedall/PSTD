@@ -122,7 +122,8 @@ def main():
         subprocess.run([CORPUS, "bootstrap", base, str(shards), str(docs)], check=True)
         subprocess.run([CORPUS, "delta", delta, str(shards * docs), "5000", "0" * 64], check=True)
     for f in [*base.rglob("*.parquet"), *delta.rglob("*.parquet")]:
-        f.read_bytes()
+        # Fill the page cache from another process. A child's peak memory starts at ours.
+        subprocess.run(["cat", f], stdout=subprocess.DEVNULL, check=True)
     all_runs, expected = {name: [] for name in builds}, None
     for i in range(runs):
         for name, exe in builds.items():
