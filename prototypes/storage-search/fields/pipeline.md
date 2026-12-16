@@ -1,4 +1,5 @@
 # Continuous ingestion for the internal-stage design
+For operator-run batches use [manual refresh](manual-refresh.md) instead of this optional continuous pipeline.
 
 Scope is a proposed pipeline, with landing.sql covering Snowpipe through durable
 inbox only. No live deployment. Pair with internal.sql in a fresh sandbox.
