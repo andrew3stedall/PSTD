@@ -84,7 +84,7 @@ def search(exe, root, sha, work, result, hits):
             "wall": use["wall"], "rss_mb": use["rss_mb"],
             "reads": sum(r["stats"]["reads"] for r in rows),
             "read_mb": sum(r["stats"]["bytes"] for r in rows) / 1e6}
-        hits.append(hashlib.sha256(json.dumps([r["hits"] for r in rows]).encode()).hexdigest())
+        hits.append(hashlib.sha256(json.dumps([r["hits"] for r in rows], sort_keys=True).encode()).hexdigest())
 
 
 def once(exe, work, base, delta):
