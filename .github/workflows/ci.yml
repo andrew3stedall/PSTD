@@ -126,6 +126,25 @@ jobs:
           path: /tmp/pstd-public-pst-progress
           if-no-files-found: ignore
 
+  search-index:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: search-index
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release --bins --examples
+      - run: python3 tests/acceptance.py
+
   python:
     runs-on: ubuntu-latest
     steps:
