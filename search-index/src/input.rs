@@ -17,7 +17,7 @@ use std::{
     fs::File,
     io::Read,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{mpsc, Arc},
 };
 
 #[derive(Deserialize)]
@@ -463,12 +463,133 @@ pub trait Sink {
     fn added(&mut self) -> Res<()>;
 }
 
+type ChunkMsg = Res<(Vec<ByteArray>, bool)>;
+
+impl Column<Text> {
+    /// Streams all values of one row group into `tx` in bounded chunks, ending with `(_, true)`.
+    /// Returns `false` if the receiver hung up.
+    fn stream_group(&mut self, group_idx: usize, tx: &mpsc::SyncSender<ChunkMsg>) -> bool {
+        let group = match self.file.get_row_group(group_idx) {
+            Ok(g) => g,
+            Err(_) => {
+                let _ = tx.send(Err(self.bad()));
+                return false;
+            }
+        };
+        let mut reader = match group.get_column_reader(self.index) {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = tx.send(Err(self.bad()));
+                return false;
+            }
+        };
+        let mut batch = Vec::with_capacity(256);
+        let mut bytes = 0usize;
+        loop {
+            self.defs.clear();
+            let defs = self.optional.then_some(&mut self.defs);
+            let Some(rows) = self.values.read(&mut reader, self.ahead, defs) else {
+                let _ = tx.send(Err(self.bad()));
+                return false;
+            };
+            if rows == 0 {
+                return tx.send(Ok((batch, true))).is_ok();
+            }
+            let fit = AHEAD * rows / self.values.bytes().max(1);
+            self.ahead = fit.clamp(1, ROWS).min(self.ahead * 4);
+            for row in 0..rows {
+                if self.optional && self.defs.get(row).is_none_or(|&d| d == 0) {
+                    let _ = tx.send(Err(format!("column {} holds a null", self.name).into()));
+                    return false;
+                }
+                let Some(v) = self.values.take(row) else {
+                    let _ = tx.send(Err(self.bad()));
+                    return false;
+                };
+                bytes += v.len();
+                batch.push(v);
+                if batch.len() >= 256 || bytes >= AHEAD {
+                    let send = std::mem::replace(&mut batch, Vec::with_capacity(256));
+                    bytes = 0;
+                    if tx.send(Ok((send, false))).is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Either reads `chunk_text` directly or consumes row-group-parallel prefetched batches.
+enum ChunkText {
+    Direct(Box<Column<Text>>),
+    Prefetched {
+        rxs: Vec<mpsc::Receiver<ChunkMsg>>,
+        cur_group: usize,
+        num_groups: usize,
+        buf: std::vec::IntoIter<ByteArray>,
+    },
+}
+
+impl ChunkText {
+    fn get(&mut self) -> Res<ByteArray> {
+        match self {
+            Self::Direct(col) => col.get(),
+            Self::Prefetched {
+                rxs,
+                cur_group,
+                num_groups,
+                buf,
+            } => loop {
+                if let Some(v) = buf.next() {
+                    return Ok(v);
+                }
+                if *cur_group >= *num_groups {
+                    return Err("rows are missing in column chunk_text".into());
+                }
+                match rxs[*cur_group % rxs.len()].recv() {
+                    Ok(Ok((batch, done))) => {
+                        if done {
+                            *cur_group += 1;
+                        }
+                        if !batch.is_empty() {
+                            *buf = batch.into_iter();
+                        }
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => return Err("rows are missing in column chunk_text".into()),
+                }
+            },
+        }
+    }
+
+    fn utf8(&self, v: ByteArray) -> Res<ByteArray> {
+        match std::str::from_utf8(v.data()) {
+            Ok(_) => Ok(v),
+            Err(_) => Err("column chunk_text is not UTF-8".into()),
+        }
+    }
+}
+
 /// Reads a whole shard in message order and checks every rule of the contract.
-pub fn read_shard(spec: &ShardSpec, dir: &Path, sink: &mut dyn Sink) -> Res<()> {
+/// When `prefetch_threads > 0` and `chunk.parquet` has multiple row groups, helper
+/// threads decompress `chunk_text` row groups concurrently with metadata validation.
+pub fn read_shard(
+    spec: &ShardSpec,
+    dir: &Path,
+    sink: &mut dyn Sink,
+    prefetch_threads: usize,
+) -> Res<()> {
     let head = Table::open(&spec.head, dir)?;
     let people = Table::open(&spec.participant, dir)?;
     let files = Table::open(&spec.attachment, dir)?;
     let chunks = Table::open(&spec.chunk, dir)?;
+    let num_groups = chunks.file.num_row_groups();
+    let n_prefetch = if prefetch_threads > 0 && num_groups > 1 && spec.chunk.rows > 0 {
+        prefetch_threads.min(num_groups)
+    } else {
+        0
+    };
     let mut doc_no = head.int("doc_no")?;
     let mut msg_key = head.text("msg_key")?;
     let mut rev_col = head.text("rev")?;
@@ -500,138 +621,149 @@ pub fn read_shard(spec: &ShardSpec, dir: &Path, sink: &mut dyn Sink) -> Res<()> 
     let mut source_kind = chunks.text("source_kind")?;
     let mut chunk_file = chunks.text("attachment_key")?;
     let mut part_no = chunks.int("part_no")?;
-    let mut chunk_text = chunks.text("chunk_text")?;
+    // Open a separate File handle per prefetch thread so each has an independent seek offset.
+    let mut prefetch_cols = Vec::with_capacity(n_prefetch);
+    for _ in 0..n_prefetch {
+        prefetch_cols.push(Table::open(&spec.chunk, dir)?.text("chunk_text")?);
+    }
+    let direct_col = if n_prefetch == 0 {
+        Some(Box::new(chunks.text("chunk_text")?))
+    } else {
+        None
+    };
 
-    let mut last: Option<(Option<i64>, ByteArray)> = None;
-    for doc in 0..spec.head.rows as usize {
-        if doc_no.get()? != doc as i64 {
-            return Err("doc_no does not count up from 0".into());
-        }
-        let key = msg_key.string()?;
-        let rev = rev_col.string()?;
-        let seq = source_seq.get()?;
-        let upsert = is_upsert(op_col.get()?.data())?;
-        let hash = payload.string()?;
-        let scope = scope_id.string()?;
-        let sent = sent_us.maybe()?;
-        let subject = subject_col.maybe_string()?;
-        let (persons, attached) = (count(person_rows.get()?)?, count(file_rows.get()?)?);
-        let parts = count(body_parts.get()?)?;
-        if !upsert && (persons, attached, parts) != (0, 0, 0) {
-            return Err("a DELETE row has child rows".into());
-        }
-        if let Some((t, k)) = &last {
-            // Newest first, without a time last, then by key.
-            let order = sent.cmp(t).then_with(|| k.data().cmp(key.data()));
-            if order.is_ge() {
-                return Err("messages are out of order".into());
+    std::thread::scope(|scope| {
+        let mut chunk_text = if !prefetch_cols.is_empty() {
+            let stride = prefetch_cols.len();
+            let mut rxs = Vec::with_capacity(stride);
+            for (t, mut col) in prefetch_cols.into_iter().enumerate() {
+                let (tx, rx) = mpsc::sync_channel::<ChunkMsg>(2);
+                rxs.push(rx);
+                scope.spawn(move || {
+                    let mut g = t;
+                    while g < num_groups {
+                        if !col.stream_group(g, &tx) {
+                            return;
+                        }
+                        g += stride;
+                    }
+                });
             }
-        }
-        last = Some((sent, key.clone()));
-        sink.head_row(&key, &rev, seq, upsert);
-        let wanted = sink.wants(doc);
-        if wanted {
-            sink.grow(size(&subject))?;
-            sink.weigh(ROW)?;
-        }
-
-        let mut before = None;
-        for _ in 0..persons {
-            person_ids.check(doc, &key, &rev)?;
-            let ordinal = ordinal_no.get()?;
-            if before.is_some_and(|b| ordinal <= b) {
-                return Err("participants are out of order".into());
+            ChunkText::Prefetched {
+                rxs,
+                cur_group: 0,
+                num_groups,
+                buf: Vec::new().into_iter(),
             }
-            before = Some(ordinal);
-            let role = match role_name.get()?.data() {
-                b"FROM" => 0,
-                b"TO" => 1,
-                b"CC" => 2,
-                _ => return Err("role_name is not FROM, TO or CC".into()),
-            };
-            let name = display_name.maybe_string()?;
-            address_type.maybe_string()?;
-            let (smtp, domain) = (smtp_exact.maybe_string()?, domain_ascii.maybe_string()?);
-            let fine = match (&smtp, &domain) {
-                (None, None) => true,
-                (Some(s), Some(d)) => {
-                    let d = d.data();
-                    let tail = s
-                        .data()
-                        .iter()
-                        .rposition(|&b| b == b'@')
-                        .map(|at| &s.data()[at + 1..]);
-                    tail == Some(d) && d.iter().all(|b| b.is_ascii() && !b.is_ascii_uppercase())
-                }
-                _ => false,
-            };
-            if !fine {
-                return Err("smtp_exact and domain_ascii do not agree".into());
-            }
-            if wanted {
-                sink.weigh(ROW + (size(&name) + size(&smtp)) / 4)?;
-                sink.batch().people.push(PersonIn { role, name, smtp });
-            }
-        }
-
-        let read_chunks = |sink: &mut dyn Sink,
-                           chunk_ids: &mut Ids,
-                           source_kind: &mut Column<Text>,
-                           chunk_file: &mut Column<Text>,
-                           part_no: &mut Column<Int>,
-                           chunk_text: &mut Column<Text>,
-                           file: Option<&ByteArray>,
-                           parts: usize|
-         -> Res<()> {
-            for part in 0..parts {
-                chunk_ids.check(doc, &key, &rev)?;
-                let kind: &[u8] = if file.is_some() {
-                    b"ATTACHMENT"
-                } else {
-                    b"BODY"
-                };
-                let owner = chunk_file.maybe()?;
-                let fine = source_kind.get()?.data() == kind
-                    && owner.as_ref().map(ByteArray::data) == file.map(ByteArray::data)
-                    && part_no.get()? == part as i64;
-                if !fine {
-                    return Err("chunks do not match their source".into());
-                }
-                let text = chunk_text.get()?;
-                if wanted {
-                    sink.grow(text.len())?;
-                    sink.batch().chunks.push(text);
-                } else {
-                    chunk_text.utf8(text)?;
-                }
-            }
-            Ok(())
+        } else {
+            ChunkText::Direct(direct_col.expect("direct column when not prefetching"))
         };
-        read_chunks(
-            sink,
-            &mut chunk_ids,
-            &mut source_kind,
-            &mut chunk_file,
-            &mut part_no,
-            &mut chunk_text,
-            None,
-            parts,
-        )?;
-        let mut before: Option<ByteArray> = None;
-        for _ in 0..attached {
-            file_ids.check(doc, &key, &rev)?;
-            let file = file_key.string()?;
-            if before.is_some_and(|b| b.data() >= file.data()) {
-                return Err("attachments are out of order".into());
+
+        let mut last: Option<(Option<i64>, ByteArray)> = None;
+        for doc in 0..spec.head.rows as usize {
+            if doc_no.get()? != doc as i64 {
+                return Err("doc_no does not count up from 0".into());
             }
-            let name = basename.maybe_string()?;
-            let state = state_col.get()?;
-            let state = STATES.iter().position(|s| s.as_bytes() == state.data());
-            let state = state.ok_or("extraction_state is unknown")? as u8;
-            let parts = count(text_parts.get()?)?;
-            if (state == 0) != (parts > 0) {
-                return Err("text_parts does not agree with extraction_state".into());
+            let key = msg_key.string()?;
+            let rev = rev_col.string()?;
+            let seq = source_seq.get()?;
+            let upsert = is_upsert(op_col.get()?.data())?;
+            let hash = payload.string()?;
+            let scope_v = scope_id.string()?;
+            let sent = sent_us.maybe()?;
+            let subject = subject_col.maybe_string()?;
+            let (persons, attached) = (count(person_rows.get()?)?, count(file_rows.get()?)?);
+            let parts = count(body_parts.get()?)?;
+            if !upsert && (persons, attached, parts) != (0, 0, 0) {
+                return Err("a DELETE row has child rows".into());
             }
+            if let Some((t, k)) = &last {
+                // Newest first, without a time last, then by key.
+                let order = sent.cmp(t).then_with(|| k.data().cmp(key.data()));
+                if order.is_ge() {
+                    return Err("messages are out of order".into());
+                }
+            }
+            last = Some((sent, key.clone()));
+            sink.head_row(&key, &rev, seq, upsert);
+            let wanted = sink.wants(doc);
+            if wanted {
+                sink.grow(size(&subject))?;
+                sink.weigh(ROW)?;
+            }
+
+            let mut before = None;
+            for _ in 0..persons {
+                person_ids.check(doc, &key, &rev)?;
+                let ordinal = ordinal_no.get()?;
+                if before.is_some_and(|b| ordinal <= b) {
+                    return Err("participants are out of order".into());
+                }
+                before = Some(ordinal);
+                let role = match role_name.get()?.data() {
+                    b"FROM" => 0,
+                    b"TO" => 1,
+                    b"CC" => 2,
+                    _ => return Err("role_name is not FROM, TO or CC".into()),
+                };
+                let name = display_name.maybe_string()?;
+                address_type.maybe_string()?;
+                let (smtp, domain) = (smtp_exact.maybe_string()?, domain_ascii.maybe_string()?);
+                let fine = match (&smtp, &domain) {
+                    (None, None) => true,
+                    (Some(s), Some(d)) => {
+                        let d = d.data();
+                        let tail = s
+                            .data()
+                            .iter()
+                            .rposition(|&b| b == b'@')
+                            .map(|at| &s.data()[at + 1..]);
+                        tail == Some(d) && d.iter().all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+                    }
+                    _ => false,
+                };
+                if !fine {
+                    return Err("smtp_exact and domain_ascii do not agree".into());
+                }
+                if wanted {
+                    sink.weigh(ROW + (size(&name) + size(&smtp)) / 4)?;
+                    sink.batch().people.push(PersonIn { role, name, smtp });
+                }
+            }
+
+            let read_chunks = |sink: &mut dyn Sink,
+                               chunk_ids: &mut Ids,
+                               source_kind: &mut Column<Text>,
+                               chunk_file: &mut Column<Text>,
+                               part_no: &mut Column<Int>,
+                               chunk_text: &mut ChunkText,
+                               file: Option<&ByteArray>,
+                               parts: usize|
+             -> Res<()> {
+                for part in 0..parts {
+                    chunk_ids.check(doc, &key, &rev)?;
+                    let kind: &[u8] = if file.is_some() {
+                        b"ATTACHMENT"
+                    } else {
+                        b"BODY"
+                    };
+                    let owner = chunk_file.maybe()?;
+                    let fine = source_kind.get()?.data() == kind
+                        && owner.as_ref().map(ByteArray::data) == file.map(ByteArray::data)
+                        && part_no.get()? == part as i64;
+                    if !fine {
+                        return Err("chunks do not match their source".into());
+                    }
+                    let text = chunk_text.get()?;
+                    if wanted {
+                        sink.grow(text.len())?;
+                        sink.batch().chunks.push(text);
+                    } else {
+                        chunk_text.utf8(text)?;
+                    }
+                }
+                Ok(())
+            };
             read_chunks(
                 sink,
                 &mut chunk_ids,
@@ -639,44 +771,70 @@ pub fn read_shard(spec: &ShardSpec, dir: &Path, sink: &mut dyn Sink) -> Res<()> 
                 &mut chunk_file,
                 &mut part_no,
                 &mut chunk_text,
-                Some(&file),
+                None,
                 parts,
             )?;
-            if wanted {
-                sink.grow(size(&name))?;
-                sink.weigh(ROW + file.len() / 4)?;
-                sink.batch().files.push(FileIn {
-                    key: file.clone(),
-                    name,
-                    state,
+            let mut before: Option<ByteArray> = None;
+            for _ in 0..attached {
+                file_ids.check(doc, &key, &rev)?;
+                let file = file_key.string()?;
+                if before.is_some_and(|b| b.data() >= file.data()) {
+                    return Err("attachments are out of order".into());
+                }
+                let name = basename.maybe_string()?;
+                let state = state_col.get()?;
+                let state = STATES.iter().position(|s| s.as_bytes() == state.data());
+                let state = state.ok_or("extraction_state is unknown")? as u8;
+                let parts = count(text_parts.get()?)?;
+                if (state == 0) != (parts > 0) {
+                    return Err("text_parts does not agree with extraction_state".into());
+                }
+                read_chunks(
+                    sink,
+                    &mut chunk_ids,
+                    &mut source_kind,
+                    &mut chunk_file,
+                    &mut part_no,
+                    &mut chunk_text,
+                    Some(&file),
                     parts,
-                });
+                )?;
+                if wanted {
+                    sink.grow(size(&name))?;
+                    sink.weigh(ROW + file.len() / 4)?;
+                    sink.batch().files.push(FileIn {
+                        key: file.clone(),
+                        name,
+                        state,
+                        parts,
+                    });
+                }
+                before = Some(file);
             }
-            before = Some(file);
+            if wanted {
+                let doc = DocIn {
+                    key,
+                    rev,
+                    seq,
+                    upsert,
+                    hash,
+                    scope: scope_v,
+                    sent,
+                    subject,
+                    people: persons,
+                    files: attached,
+                    parts,
+                };
+                sink.batch().docs.push(doc);
+                sink.added()?;
+            }
         }
-        if wanted {
-            let doc = DocIn {
-                key,
-                rev,
-                seq,
-                upsert,
-                hash,
-                scope,
-                sent,
-                subject,
-                people: persons,
-                files: attached,
-                parts,
-            };
-            sink.batch().docs.push(doc);
-            sink.added()?;
+        let rest = [&mut person_ids, &mut file_ids, &mut chunk_ids];
+        for ids in rest {
+            if ids.doc.next()?.is_some() {
+                return Err(format!("{} rows belong to no message", ids.table).into());
+            }
         }
-    }
-    let rest = [&mut person_ids, &mut file_ids, &mut chunk_ids];
-    for ids in rest {
-        if ids.doc.next()?.is_some() {
-            return Err(format!("{} rows belong to no message", ids.table).into());
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }

@@ -1,6 +1,6 @@
 //! Reads packs in verified pages and decodes their structures on demand.
 use crate::{
-    bits::{uniform_code, unzigzag, BitReader, Decoder, Fields, Pattern},
+    bits::{unzigzag, BitReader, Decoder, Fields},
     pack::*,
     part::*,
     text::hash_key,
@@ -19,10 +19,10 @@ use std::{
 /// Bounded, thread-safe cache of CRC-verified 4 KiB pack pages.
 /// Never preloads whole packs: pages enter only after an explicit read passes CRC-32.
 pub struct PageCache {
-    shards: [Mutex<CacheShard>; 64],
+    shards: Box<[Mutex<CacheShard>; 256]>,
 }
 
-const CACHE_SHARD_CAP: usize = 128; // 64 * 128 * 4 KiB = 32 MiB max
+const CACHE_SHARD_CAP: usize = 32; // 256 * 32 * 4 KiB = 32 MiB max
 
 #[derive(Default)]
 struct CacheShard {
@@ -33,28 +33,49 @@ struct CacheShard {
 impl Default for PageCache {
     fn default() -> Self {
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(CacheShard::default())),
+            shards: Box::new(std::array::from_fn(|_| Mutex::new(CacheShard::default()))),
         }
     }
 }
 
 impl PageCache {
+    #[inline]
     fn shard(&self, pack_id: u64, page: u32) -> &Mutex<CacheShard> {
         let h = pack_id
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             .wrapping_add(u64::from(page).wrapping_mul(0xd1b5_4a32_d192_ed03));
-        &self.shards[((h >> 58) as usize) & 63]
+        &self.shards[((h >> 56) as usize) & 255]
     }
 
     pub fn get(&self, pack_id: u64, page: u32) -> Option<Arc<[u8]>> {
-        crate::flow::lock(self.shard(pack_id, page))
-            .map
-            .get(&(pack_id, page))
-            .cloned()
+        let guard = self
+            .shard(pack_id, page)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.map.get(&(pack_id, page)).cloned()
+    }
+
+    /// Copies a cached page directly into `dst` without cloning/dropping `Arc`.
+    pub fn copy_into(&self, pack_id: u64, page: u32, dst: &mut [u8]) -> Res<bool> {
+        let guard = self
+            .shard(pack_id, page)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(hit) = guard.map.get(&(pack_id, page)) else {
+            return Ok(false);
+        };
+        if hit.len() != dst.len() {
+            return Err(damaged());
+        }
+        dst.copy_from_slice(hit);
+        Ok(true)
     }
 
     pub fn insert(&self, pack_id: u64, page: u32, data: Arc<[u8]>) {
-        let mut s = crate::flow::lock(self.shard(pack_id, page));
+        let mut s = self
+            .shard(pack_id, page)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = (pack_id, page);
         if s.map.contains_key(&key) {
             return;
@@ -100,16 +121,25 @@ impl Reads {
     }
 }
 
+enum SpanBuf {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
 /// A verified byte range.
 pub struct Span {
-    buf: Vec<u8>,
+    buf: SpanBuf,
     range: Range<usize>,
 }
 
 impl std::ops::Deref for Span {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.buf[self.range.clone()]
+        let slice: &[u8] = match &self.buf {
+            SpanBuf::Owned(v) => v,
+            SpanBuf::Shared(v) => v,
+        };
+        &slice[self.range.clone()]
     }
 }
 
@@ -178,7 +208,7 @@ impl Pack {
         let (start, end) = (base + start, base + end);
         if start == end {
             return Ok(Span {
-                buf: vec![],
+                buf: SpanBuf::Owned(vec![]),
                 range: 0..0,
             });
         }
@@ -187,11 +217,36 @@ impl Pack {
         let last = end.next_multiple_of(page).min(self.footer.data_len());
         let first_page = (first / page) as u32;
         let num_pages = (last - first).div_ceil(page) as usize;
-        let mut buf = vec![0; (last - first) as usize];
         reads.add(1, last - first);
         let crcs = self.crcs.as_chunks::<4>().0;
+        let range = (start - first) as usize..(end - first) as usize;
 
         if let Some((pack_id, cache)) = &self.cache {
+            // Fast path: single-page reads share the cached buffer with zero memcpy.
+            if num_pages == 1 {
+                if let Some(hit) = cache.get(*pack_id, first_page) {
+                    if hit.len() != (last - first) as usize {
+                        return Err(damaged());
+                    }
+                    return Ok(Span {
+                        buf: SpanBuf::Shared(hit),
+                        range,
+                    });
+                }
+                let mut buf = vec![0; (last - first) as usize];
+                self.file.read_exact_at(&mut buf, first)?;
+                let expected = u32::from_le_bytes(crcs[first_page as usize]);
+                if crc32fast::hash(&buf) != expected {
+                    return Err(damaged());
+                }
+                let shared: Arc<[u8]> = Arc::from(buf);
+                cache.insert(*pack_id, first_page, shared.clone());
+                return Ok(Span {
+                    buf: SpanBuf::Shared(shared),
+                    range,
+                });
+            }
+            let mut buf = vec![0; (last - first) as usize];
             let mut miss_start: Option<usize> = None;
             let flush = |from: usize, to: usize, buf: &mut [u8]| -> Res<()> {
                 let off = first + from as u64 * page;
@@ -212,16 +267,12 @@ impl Pack {
                 Ok(())
             };
             for p in 0..num_pages {
-                if let Some(hit) = cache.get(*pack_id, first_page + p as u32) {
+                let b0 = p * PAGE;
+                let b1 = ((p + 1) * PAGE).min(buf.len());
+                if cache.copy_into(*pack_id, first_page + p as u32, &mut buf[b0..b1])? {
                     if let Some(from) = miss_start.take() {
                         flush(from, p, &mut buf)?;
                     }
-                    let b0 = p * PAGE;
-                    let b1 = ((p + 1) * PAGE).min(buf.len());
-                    if hit.len() != b1 - b0 {
-                        return Err(damaged());
-                    }
-                    buf[b0..b1].copy_from_slice(&hit);
                 } else if miss_start.is_none() {
                     miss_start = Some(p);
                 }
@@ -229,17 +280,21 @@ impl Pack {
             if let Some(from) = miss_start {
                 flush(from, num_pages, &mut buf)?;
             }
-        } else {
-            self.file.read_exact_at(&mut buf, first)?;
-            for (data, crc) in buf.chunks(PAGE).zip(&crcs[first_page as usize..]) {
-                if crc32fast::hash(data) != u32::from_le_bytes(*crc) {
-                    return Err(damaged());
-                }
+            return Ok(Span {
+                buf: SpanBuf::Owned(buf),
+                range,
+            });
+        }
+        let mut buf = vec![0; (last - first) as usize];
+        self.file.read_exact_at(&mut buf, first)?;
+        for (data, crc) in buf.chunks(PAGE).zip(&crcs[first_page as usize..]) {
+            if crc32fast::hash(data) != u32::from_le_bytes(*crc) {
+                return Err(damaged());
             }
         }
         Ok(Span {
-            range: (start - first) as usize..(end - first) as usize,
-            buf,
+            buf: SpanBuf::Owned(buf),
+            range,
         })
     }
 
@@ -276,10 +331,14 @@ pub struct Docs {
     pub states: Vec<u8>,
 }
 
-/// Where each source starts, in words and windows.
+/// Where each source starts in `Text` and `Gaps` (with deduplicated aliases resolved)
+/// and in `windows` (which remain unique per source).
 pub struct Sources {
-    pub words: Vec<u32>,
+    pub text_start: Vec<u32>,
+    pub text_len: Vec<u32>,
+    pub gap_start: Vec<u32>,
     pub windows: Vec<u32>,
+    pub total_text_words: u32,
 }
 
 /// Decoding tables of the text code.
@@ -299,18 +358,6 @@ impl TextBook {
 
     pub fn words(&self) -> usize {
         self.sizes.iter().map(|s| s.0 as usize).sum()
-    }
-
-    /// Code and length of a word.
-    fn code(&self, number: u32) -> Option<(u64, u32)> {
-        let class = self
-            .sizes
-            .iter()
-            .position(|s| number.wrapping_sub(s.3) < s.0)?;
-        let &(size, _, _, base) = self.sizes.get(class)?;
-        let (code, len) = self.classes.code(class)?;
-        let (rest, more) = uniform_code((number - base).into(), size.into());
-        Some((code | rest << len, len + more))
     }
 
     /// The word at the start of `bits` and the length of its code.
@@ -422,12 +469,12 @@ pub struct TextReader {
 
 /// Blocks in one piece of the directory.
 const DIR_PIECE: u32 = 400;
-const MAX_AHEAD: u64 = 256 << 10;
+const MAX_AHEAD: u64 = 64 << 10;
 
 impl TextReader {
     pub fn new() -> Self {
         let empty = || Span {
-            buf: vec![],
+            buf: SpanBuf::Owned(vec![]),
             range: 0..0,
         };
         Self {
@@ -448,7 +495,7 @@ impl TextReader {
         reads: &Reads,
     ) -> Res<()> {
         out.clear();
-        let total = *part.sources(reads)?.words.last().ok_or_else(damaged)?;
+        let total = part.sources(reads)?.total_text_words;
         if range.end > total {
             return Err(damaged());
         }
@@ -532,148 +579,102 @@ impl TextReader {
             (block.number, block.units) = (number, 0);
         }
         let (base, data) = &self.data;
-        let book = &part.books()?.text;
+        let book = part.books()?.text()?;
         block
             .decode(book, &entry, data, *base, words, want)
             .ok_or_else(damaged)
     }
-
-    /// First place in the words `range` where all of `phrase` follows.
-    pub fn find(
-        &mut self,
-        part: &Part,
-        range: Range<u32>,
-        phrase: &Phrase,
-        reads: &Reads,
-    ) -> Res<Option<u32>> {
-        let Some(last) = range
-            .end
-            .checked_sub(phrase.words)
-            .filter(|&l| l >= range.start)
-        else {
-            return Ok(None);
-        };
-        let book = &part.books()?.text;
-        let (block, unit) = (TEXT_BLOCK as u32, TEXT_UNIT as u32);
-        let mut number = range.start / block;
-        let units = |entry: &[u8]| text_units(entry).ok_or_else(damaged);
-        let mut entry = units(self.entry(part, number, reads)?.0)?;
-        // Nothing before this bit needs another look.
-        let mut at = entry[(range.start % block / unit) as usize];
-        loop {
-            // Scan up to the end of this piece of the directory, or of the range.
-            let stop = (number / DIR_PIECE * DIR_PIECE + DIR_PIECE - 1).min(last / block);
-            let end = self.entry(part, stop, reads)?.1;
-            let start = at / 8;
-            if start >= end {
-                if stop == last / block {
-                    return Ok(None);
-                }
-                number = stop + 1;
-                entry = units(self.entry(part, number, reads)?.0)?;
-                continue;
-            }
-            // A match can go on into the following bytes.
-            let tail = u64::from(phrase.len.div_ceil(8)) + 8;
-            let (a, b) = part.pack.footer.section(Section::Text);
-            let step = end.min(start + self.ahead.max(PAGE as u64));
-            self.fill(part, start, (step + tail).min(b - a), reads)?;
-            let (base, data) = &self.data;
-            let (base, limit) = (base * 8, (step * 8 - base * 8) as usize);
-            let Some(found) = phrase.pattern.find(data, (at - base) as usize, limit) else {
-                at = step * 8;
-                continue;
-            };
-            let found = base + found as u64;
-            at = found + 1;
-            // The bits are a match if a word starts there. Find the unit first.
-            while number < stop {
-                let next = units(self.entry(part, number + 1, reads)?.0)?;
-                if next[0] > found {
-                    break;
-                }
-                (number, entry) = (number + 1, next);
-            }
-            let bit = entry.iter().rfind(|&&u| u <= found).ok_or_else(damaged)?;
-            // Units that a short last block lacks repeat the last one.
-            let i = entry.iter().position(|u| u == bit).unwrap_or_default();
-            let (mut bit, mut word) = (*bit, number * block + i as u32 * unit);
-            if bit < self.data.0 * 8 {
-                let (from, to) = (bit / 8, (step + tail).min(b - a));
-                self.data = (from, part.pack.read(Section::Text, from, to, reads)?);
-            }
-            let (base, data) = (self.data.0 * 8, &self.data.1);
-            while bit < found {
-                bit += book
-                    .word(BitReader::new(data, (bit - base) as usize).peek())
-                    .1 as u64;
-                word += 1;
-            }
-            if bit == found && word >= range.start && phrase.equals(data, (found - base) as usize) {
-                return Ok((word <= last).then_some(word));
-            }
-        }
-    }
 }
 
-/// The text codes of some words in a row.
-pub struct Phrase {
-    words: u32,
-    /// Code and length of each word, and their total length.
-    codes: Vec<(u64, u32)>,
-    len: u32,
-    pattern: Pattern,
-}
-
-impl Phrase {
-    pub fn new(part: &Part, numbers: &[u32]) -> Res<Self> {
-        let book = part.books()?;
-        let mut codes = vec![];
-        for &n in numbers {
-            codes.push(book.text.code(n).ok_or_else(damaged)?);
-        }
-        let len = codes.iter().map(|c| c.1).sum();
-        let mut first = (0, 0);
-        for &(code, len) in &codes {
-            if first.1 < 25 {
-                first = (first.0 | code << first.1, (first.1 + len).min(57));
-            }
-        }
-        Ok(Self {
-            words: numbers.len() as u32,
-            codes,
-            len,
-            pattern: Pattern::new(first.0, first.1),
-        })
-    }
-
-    pub fn bits(&self) -> u32 {
-        self.len
-    }
-
-    fn equals(&self, data: &[u8], mut at: usize) -> bool {
-        self.codes.iter().all(|&(code, len)| {
-            let same = BitReader::new(data, at).peek() & ((1 << len) - 1) == code;
-            at += len as usize;
-            same
-        })
-    }
+/// Metadata for a frequent word stored directly in the pack footer.
+pub struct TopWord {
+    pub word: Vec<u8>,
+    pub code: u32,
+    pub count: u32,
+    pub list_at: u64,
+    pub list_len: u64,
 }
 
 /// The separators of one block: slots and ranks.
 pub type GapBlock = Vec<(u32, u32)>;
 
+/// Lazy Huffman code books parsed on demand from the pack footer.
 pub struct Books {
-    words: DictBooks,
-    facets: DictBooks,
-    gaps: Decoder,
-    pub text: TextBook,
+    text_raw: Vec<u8>,
+    gaps_raw: Vec<u8>,
+    words_raw: Vec<u8>,
+    facets_raw: Vec<u8>,
+    text_book: OnceLock<TextBook>,
+    gaps_book: OnceLock<Decoder>,
+    words_book: OnceLock<DictBooks>,
+    facets_book: OnceLock<DictBooks>,
+    pub top_words: Vec<TopWord>,
+}
+
+impl Books {
+    pub fn top_slot(&self, word: &[u8]) -> Option<usize> {
+        self.top_words.iter().position(|t| t.word == word)
+    }
+
+    pub fn text(&self) -> Res<&TextBook> {
+        if let Some(b) = self.text_book.get() {
+            return Ok(b);
+        }
+        let (classes, data) = Decoder::load(&self.text_raw).ok_or_else(damaged)?;
+        let mut f = Fields(data);
+        let counts = load_classes(&mut f).ok_or_else(damaged)?;
+        if !f.0.is_empty() {
+            return Err(damaged());
+        }
+        let mut base = 0u32;
+        let mut sizes = Box::new([(0, 0, 0, u32::MAX); 256]);
+        for (size, n) in sizes.iter_mut().zip(counts) {
+            let k = n.max(1).ilog2();
+            *size = (n, k, ((2u64 << k) - u64::from(n.max(1))) as u32, base);
+            base = base.checked_add(n).ok_or_else(damaged)?;
+        }
+        Ok(self.text_book.get_or_init(|| TextBook { classes, sizes }))
+    }
+
+    pub fn gaps(&self) -> Res<&Decoder> {
+        if let Some(b) = self.gaps_book.get() {
+            return Ok(b);
+        }
+        let (dec, rest) = Decoder::load(&self.gaps_raw).ok_or_else(damaged)?;
+        if !rest.is_empty() {
+            return Err(damaged());
+        }
+        Ok(self.gaps_book.get_or_init(|| dec))
+    }
+
+    pub fn words(&self) -> Res<&DictBooks> {
+        if let Some(b) = self.words_book.get() {
+            return Ok(b);
+        }
+        let (dec, rest) = DictBooks::load(&self.words_raw).ok_or_else(damaged)?;
+        if !rest.is_empty() {
+            return Err(damaged());
+        }
+        Ok(self.words_book.get_or_init(|| dec))
+    }
+
+    pub fn facets(&self) -> Res<&DictBooks> {
+        if let Some(b) = self.facets_book.get() {
+            return Ok(b);
+        }
+        let (dec, rest) = DictBooks::load(&self.facets_raw).ok_or_else(damaged)?;
+        if !rest.is_empty() {
+            return Err(damaged());
+        }
+        Ok(self.facets_book.get_or_init(|| dec))
+    }
 }
 
 /// A term found in a dictionary.
 pub struct Found {
     pub entry: Entry,
     leaf: usize,
+    pub direct_code: Option<u32>,
 }
 
 /// A structure that is read once, with its number and the size of the reads.
@@ -723,6 +724,7 @@ pub struct Part {
     word_dir: Shared<Directory>,
     facet_dir: Shared<Directory>,
     gap_names: Shared<Strings>,
+    bigram_dir: Shared<(Vec<(u32, u32)>, u32)>,
 }
 
 /// Byte strings one after the other.
@@ -761,6 +763,7 @@ impl Part {
             word_dir: Shared::new(3),
             facet_dir: Shared::new(4),
             gap_names: Shared::new(5),
+            bigram_dir: Shared::new(6),
         })
     }
 
@@ -778,24 +781,45 @@ impl Part {
     }
 
     fn load_books(&self) -> Option<Books> {
-        let (classes, data) = Decoder::load(&self.pack.books)?;
-        let mut f = Fields(data);
-        let counts = load_classes(&mut f)?;
-        let mut base = 0u32;
-        let mut sizes = Box::new([(0, 0, 0, u32::MAX); 256]);
-        for (size, n) in sizes.iter_mut().zip(counts) {
-            let k = n.max(1).ilog2();
-            *size = (n, k, ((2u64 << k) - u64::from(n.max(1))) as u32, base);
-            base = base.checked_add(n)?;
+        let raw = &self.pack.books;
+        let (_, after_classes) = Decoder::split(raw)?;
+        let mut f = Fields(after_classes);
+        load_classes(&mut f)?;
+        let text_len = raw.len() - f.0.len();
+        let (text_raw, rest) = raw.split_at(text_len);
+        let (gaps_raw, rest) = Decoder::split(rest)?;
+        let (words_raw, rest) = DictBooks::split(rest)?;
+        let mut tf = Fields(rest);
+        let b_count = tf.size()?;
+        if b_count > TOP_WORDS {
+            return None;
         }
-        let (gaps, data) = Decoder::load(f.0)?;
-        let (words, data) = DictBooks::load(data)?;
-        let (facets, rest) = DictBooks::load(data)?;
-        rest.is_empty().then_some(Books {
-            words,
-            facets,
-            gaps,
-            text: TextBook { classes, sizes },
+        let mut top_words = Vec::with_capacity(b_count);
+        for _ in 0..b_count {
+            let word = tf.bytes()?.to_vec();
+            let code = tf.u32()?;
+            let count = tf.varint()?.try_into().ok()?;
+            let list_at = tf.varint()?;
+            let list_len = tf.varint()?;
+            top_words.push(TopWord {
+                word,
+                code,
+                count,
+                list_at,
+                list_len,
+            });
+        }
+        let (facets_raw, tail) = DictBooks::split(tf.0)?;
+        tail.is_empty().then_some(Books {
+            text_raw: text_raw.to_vec(),
+            gaps_raw: gaps_raw.to_vec(),
+            words_raw: words_raw.to_vec(),
+            facets_raw: facets_raw.to_vec(),
+            text_book: OnceLock::new(),
+            gaps_book: OnceLock::new(),
+            words_book: OnceLock::new(),
+            facets_book: OnceLock::new(),
+            top_words,
         })
     }
 
@@ -845,25 +869,53 @@ impl Part {
         self.sources.get(reads, |reads| {
             let span = self.pack.all(Section::Sources, reads)?;
             let n = self.field(4) as usize;
-            let (mut words, mut windows) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
-            let (mut word, mut window) = (0u32, 0u32);
+            let mut text_start = Vec::with_capacity(n);
+            let mut text_len = Vec::with_capacity(n);
+            let mut gap_start = Vec::with_capacity(n);
+            let mut windows = Vec::with_capacity(n + 1);
+            let (mut stored_word, mut stored_slot, mut window) = (0u32, 0u32, 0u32);
             let mut f = Fields(&span);
-            for _ in 0..n {
-                words.push(word);
+            for s in 0..n {
                 windows.push(window);
-                let len = f
-                    .varint()
-                    .and_then(|v| v.try_into().ok())
+                let v = f.varint().ok_or_else(damaged)?;
+                let len = if v & 1 == 0 {
+                    let len: u32 = (v >> 1).try_into().map_err(|_| damaged())?;
+                    text_start.push(stored_word);
+                    text_len.push(len);
+                    gap_start.push(stored_slot);
+                    stored_word = stored_word.checked_add(len).ok_or_else(damaged)?;
+                    stored_slot = stored_slot
+                        .checked_add(len)
+                        .and_then(|x| x.checked_add(1))
+                        .ok_or_else(damaged)?;
+                    len
+                } else {
+                    let delta: usize = (v >> 1).try_into().map_err(|_| damaged())?;
+                    if delta == 0 || delta > s {
+                        return Err(damaged());
+                    }
+                    let u = s - delta;
+                    let len = text_len[u];
+                    text_start.push(text_start[u]);
+                    text_len.push(len);
+                    gap_start.push(gap_start[u]);
+                    len
+                };
+                window = window
+                    .checked_add(len.div_ceil(WINDOW as u32))
                     .ok_or_else(damaged)?;
-                word = word.checked_add(len).ok_or_else(damaged)?;
-                window += len.div_ceil(WINDOW as u32);
             }
-            words.push(word);
             windows.push(window);
             if window != self.counts().windows || !f.0.is_empty() {
                 return Err(damaged());
             }
-            Ok(Sources { words, windows })
+            Ok(Sources {
+                text_start,
+                text_len,
+                gap_start,
+                windows,
+                total_text_words: stored_word,
+            })
         })
     }
 
@@ -906,8 +958,83 @@ impl Part {
     }
 
     pub fn find_word(&self, word: &[u8], reads: &Reads) -> Res<Option<Found>> {
+        let books = self.books()?;
+        if let Some(top) = books.top_words.iter().find(|t| t.word == word) {
+            if top.list_len > 0 {
+                return Ok(Some(Found {
+                    entry: Entry {
+                        count: top.count,
+                        class: 0,
+                        index: None,
+                        list: List::Outside(top.list_at, top.list_len),
+                    },
+                    leaf: usize::MAX,
+                    direct_code: Some(top.code),
+                }));
+            }
+        }
         let dir = self.word_dir(reads)?;
         self.find(dir, word, true, reads)
+    }
+
+    pub fn bigram_cursor(&self, s0: usize, s1: usize, reads: &Reads) -> Res<Option<Cursor>> {
+        let b = self.books()?.top_words.len();
+        if s0 >= b || s1 >= b {
+            return Err(damaged());
+        }
+        let (entries, total_bytes) = self.bigram_dir.get(reads, |reads| {
+            let span = self.pack.all(Section::BigramDir, reads)?;
+            if b == 0 {
+                if !span.is_empty() {
+                    return Err(damaged());
+                }
+                return Ok((vec![], 0));
+            }
+            let pairs = b * b;
+            if span.len() != pairs * 8 + 4 {
+                return Err(damaged());
+            }
+            let mut f = Fields(&span);
+            let mut entries = Vec::with_capacity(pairs);
+            for _ in 0..pairs {
+                let count = f.u32().ok_or_else(damaged)?;
+                let off = f.u32().ok_or_else(damaged)?;
+                entries.push((count, off));
+            }
+            let total = f.u32().ok_or_else(damaged)?;
+            let (ba, bb) = self.pack.footer.section(Section::Bigrams);
+            if u64::from(total) != bb - ba {
+                return Err(damaged());
+            }
+            Ok((entries, total))
+        })?;
+        let pair = s0 * b + s1;
+        let (count, start) = entries[pair];
+        if count == 0 {
+            return Ok(None);
+        }
+        let end = entries.get(pair + 1).map_or(*total_bytes, |e| e.1);
+        if end < start {
+            return Err(damaged());
+        }
+        let data = self
+            .pack
+            .read(Section::Bigrams, start.into(), end.into(), reads)?
+            .to_vec();
+        let universe = self.counts().windows;
+        let plain_bytes = if is_dense(count, universe) {
+            (universe as usize).div_ceil(8)
+        } else {
+            (count as usize).div_ceil(8)
+        };
+        if data.len() <= plain_bytes {
+            return Err(damaged());
+        }
+        let split = data.len() - plain_bytes;
+        let mut data = data;
+        let plain = data.split_off(split);
+        let cursor = Cursor::new_with_plain(count, universe, data, plain).ok_or_else(damaged)?;
+        Ok(Some(cursor))
     }
 
     pub fn find_facet(&self, name: &[u8], reads: &Reads) -> Res<Option<Found>> {
@@ -948,7 +1075,11 @@ impl Part {
         };
         let span = self.pack.read(section, a, b, reads)?;
         let books = self.books()?;
-        let books = if coded { &books.words } else { &books.facets };
+        let books = if coded {
+            books.words()?
+        } else {
+            books.facets()?
+        };
         let mut leaf = Leaf::new(books, &span, self.terms_in(number, coded), coded);
         let universe = self.universe(coded);
         while let Some(mut entry) = leaf.next(&universe).ok_or_else(damaged)? {
@@ -959,6 +1090,7 @@ impl Part {
                 return Ok(Some(Found {
                     entry,
                     leaf: number,
+                    direct_code: None,
                 }));
             }
             if *leaf.term() > *term {
@@ -971,7 +1103,10 @@ impl Part {
     /// Number of a found word in the text code. Rare words need a count of the words
     /// of their class since the last checkpoint.
     pub fn code(&self, word: &[u8], found: &Found, reads: &Reads) -> Res<u32> {
-        let book = &self.books()?.text;
+        if let Some(c) = found.direct_code {
+            return Ok(c);
+        }
+        let book = self.books()?.text()?;
         let class = found.entry.class;
         if let Some(index) = found.entry.index {
             return book.number(class, index).ok_or_else(damaged);
@@ -987,15 +1122,11 @@ impl Part {
         let (start, end) = (dir.range(first).0, dir.range(found.leaf).1);
         let span = self.pack.read(Section::Words, start, end, reads)?;
         let universe = self.universe(true);
+        let word_books = self.books()?.words()?;
         for number in first..=found.leaf {
             let at = (dir.range(number).0 - start) as usize;
             let data = span.get(at..).ok_or_else(damaged)?;
-            let mut leaf = Leaf::new(
-                &self.books()?.words,
-                data,
-                self.terms_in(number, true),
-                true,
-            );
+            let mut leaf = Leaf::new(word_books, data, self.terms_in(number, true), true);
             while let Some(entry) = leaf.next(&universe).ok_or_else(damaged)? {
                 if leaf.term() == word {
                     return book.number(class, index).ok_or_else(damaged);
@@ -1008,10 +1139,10 @@ impl Part {
 
     /// Text code numbers of all words of the part.
     pub fn all_text(&self, reads: &Reads) -> Res<Vec<u32>> {
-        let book = &self.books()?.text;
+        let book = self.books()?.text()?;
         let dir = self.pack.all(Section::TextDir, reads)?;
         let span = self.pack.all(Section::Text, reads)?;
-        let total = *self.sources(reads)?.words.last().ok_or_else(damaged)? as usize;
+        let total = self.sources(reads)?.total_text_words as usize;
         if dir.len() != total.div_ceil(TEXT_BLOCK) * TEXT_ENTRY {
             return Err(damaged());
         }
@@ -1073,7 +1204,7 @@ impl Part {
     }
 
     fn parse_gaps(&self, data: &[u8], block: u32, out: &mut GapBlock) -> Option<()> {
-        let books = self.books().ok()?;
+        let gaps_book = self.books().ok()?.gaps().ok()?;
         let mut bits = BitReader::new(data, 0);
         let (k, n) = (bits.get(8) as u32, bits.get(16));
         if k > 32 {
@@ -1083,7 +1214,7 @@ impl Part {
         for _ in 0..n {
             let slot = next + bits.rice(k);
             next = slot + 1;
-            let symbol = books.gaps.get(&mut bits) as u32;
+            let symbol = gaps_book.get(&mut bits) as u32;
             let rank = match symbol {
                 0..32 => symbol,
                 _ => {
@@ -1216,7 +1347,11 @@ impl Part {
         };
         let dir = self.directory(dir, at.0, at.1, at.2, reads)?;
         let books = self.books()?;
-        let books = if coded { &books.words } else { &books.facets };
+        let books = if coded {
+            books.words()?
+        } else {
+            books.facets()?
+        };
         let universe = self.universe(coded);
         for number in 0..dir.len() {
             let (a, b) = dir.range(number);
@@ -1232,7 +1367,7 @@ impl Part {
     /// Calls `f` with each word and its number in the text code.
     pub fn each_word(&self, reads: &Reads, mut f: impl FnMut(&Leaf, u32)) -> Res<()> {
         let leaves = self.pack.all(Section::Words, reads)?;
-        let book = &self.books()?.text;
+        let book = self.books()?.text()?;
         let mut seen = [0u32; CLASSES];
         self.each_leaf(true, &leaves, reads, |leaf, entry| {
             let seen = seen.get_mut(entry.class)?;
@@ -1299,6 +1434,9 @@ pub struct Cursor {
     /// Decoded values: the whole list or one block.
     values: Vec<u32>,
     at: usize,
+    /// Optional bitset (per window for dense bitmaps, per posting index for blocks)
+    /// marking bigram windows that have a plain single-space occurrence.
+    plain: Option<Vec<u8>>,
 }
 
 enum Kind {
@@ -1315,10 +1453,19 @@ impl Cursor {
             kind: Kind::Values,
             values,
             at: 0,
+            plain: None,
         }
     }
 
     fn new(count: u32, universe: u32, data: Vec<u8>) -> Option<Self> {
+        Self::build(count, universe, data, None)
+    }
+
+    fn new_with_plain(count: u32, universe: u32, data: Vec<u8>, plain: Vec<u8>) -> Option<Self> {
+        Self::build(count, universe, data, Some(plain))
+    }
+
+    fn build(count: u32, universe: u32, data: Vec<u8>, plain: Option<Vec<u8>>) -> Option<Self> {
         let kind = if is_dense(count, universe) {
             (data.len() >= universe as usize / 8).then_some(())?;
             Kind::Bitmap(data)
@@ -1331,6 +1478,7 @@ impl Cursor {
             kind,
             values: vec![],
             at: 0,
+            plain,
         })
     }
 
@@ -1401,6 +1549,45 @@ impl Cursor {
         }
         self.at = self.values.partition_point(|&x| x < v);
         Some(self.values.get(self.at).copied())
+    }
+
+    /// First value from `v` on whose plain-space bigram flag is set.
+    pub fn seek_plain(&mut self, mut v: u32) -> Option<Option<u32>> {
+        if let Kind::Bitmap(_) = &self.kind {
+            let pb = self.plain.as_deref()?;
+            return Some(next_bit(pb, v));
+        }
+        loop {
+            let Some(w) = self.seek(v)? else {
+                return Some(None);
+            };
+            let k = match &self.kind {
+                Kind::Blocks(_, current) => {
+                    if self.at < self.values.len() && self.values[self.at] == w {
+                        *current * BLOCK + self.at
+                    } else if *current != usize::MAX
+                        && self.values.last().is_some_and(|&last| w > last)
+                    {
+                        let next_block = *current + 1;
+                        self.load(next_block)?;
+                        next_block * BLOCK
+                    } else {
+                        self.load(0)?;
+                        0
+                    }
+                }
+                _ => return None,
+            };
+            let pb = self.plain.as_deref()?;
+            let byte = *pb.get(k / 8)?;
+            if byte >> (k % 8) & 1 != 0 {
+                return Some(Some(w));
+            }
+            let Some(next) = w.checked_add(1) else {
+                return Some(None);
+            };
+            v = next;
+        }
     }
 
     /// All values into `out`.

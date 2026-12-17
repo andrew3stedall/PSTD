@@ -3,6 +3,7 @@ use crate::{
     bits::{put_varint, Fields},
     part::{Summary, STATES},
     read::{damaged, PackRef, PageCache, Part, Reads},
+    routing::{RoutingPack, ROUTING_GROUP},
     sha::{hex, sha256},
     text::UNICODE,
     Res,
@@ -118,14 +119,26 @@ impl PartEntry {
     }
 }
 
+/// Routing pack metadata covering up to 64 part packs in `manifest.packs`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RoutingEntry {
+    /// Part indices in `manifest.packs` corresponding to slots `0..parts.len()`.
+    /// `None` marks a slot whose part was removed during compaction.
+    pub parts: Vec<Option<usize>>,
+    pub footer: FooterRef,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct PackEntry {
     pub path: String,
     pub bytes: u64,
     pub sha256: String,
-    /// Missing for the state pack, which comes last.
+    /// Present for part packs, which come first.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub part: Option<PartEntry>,
+    /// Present for routing packs, which follow part packs and precede the state pack.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub routing: Option<RoutingEntry>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -163,16 +176,41 @@ impl Manifest {
         if manifest.analyzer != AnalyzerId::current() {
             return Err("the index was built with another analyzer".into());
         }
-        let parts = manifest.packs.len().saturating_sub(1);
+        if manifest.packs.is_empty() {
+            return Err("the manifest cannot be understood".into());
+        }
+        let last = manifest.packs.len() - 1;
+        let part_count = manifest
+            .packs
+            .iter()
+            .take_while(|p| p.part.is_some())
+            .count();
         let fine = manifest.packs.iter().enumerate().all(|(i, p)| {
-            p.part.is_some() == (i < parts)
-                && is_digest(&p.sha256)
-                && p.path == format!("packs/{}.pack", p.sha256)
+            let valid_kind = if i < part_count {
+                p.part.is_some() && p.routing.is_none()
+            } else if i < last {
+                p.part.is_none()
+                    && p.routing.as_ref().is_some_and(|r| {
+                        !r.parts.is_empty()
+                            && r.parts.len() <= ROUTING_GROUP
+                            && r.parts
+                                .iter()
+                                .all(|slot| slot.is_none_or(|idx| idx < part_count))
+                    })
+            } else {
+                p.part.is_none() && p.routing.is_none()
+            };
+            valid_kind && is_digest(&p.sha256) && p.path == format!("packs/{}.pack", p.sha256)
         });
-        if !fine || manifest.packs.is_empty() {
+        if !fine {
             return Err("the manifest cannot be understood".into());
         }
         Ok(manifest)
+    }
+
+    /// Number of part packs (indices `0..part_count()`).
+    pub fn part_count(&self) -> usize {
+        self.packs.iter().take_while(|p| p.part.is_some()).count()
     }
 
     /// Entries of all parts.
@@ -180,6 +218,40 @@ impl Manifest {
         self.packs
             .iter()
             .filter_map(|p| Some((p, p.part.as_ref()?)))
+    }
+
+    /// Index, pack entry, and routing entry of every routing pack.
+    pub fn routings(&self) -> impl Iterator<Item = (usize, &PackEntry, &RoutingEntry)> {
+        self.packs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| Some((i, p, p.routing.as_ref()?)))
+    }
+
+    pub fn open_routing(
+        &self,
+        root: &Path,
+        pack_index: usize,
+        cache: Option<std::sync::Arc<PageCache>>,
+        reads: &Reads,
+    ) -> Res<RoutingPack> {
+        let pack = &self.packs[pack_index];
+        let routing = pack.routing.as_ref().ok_or_else(damaged)?;
+        let want = PackRef {
+            bytes: pack.bytes,
+            footer_len: routing.footer.bytes,
+            footer_crc: routing.footer.crc32,
+        };
+        let opened = RoutingPack::open(
+            &root.join(&pack.path),
+            want,
+            cache.map(|c| (pack_index as u64, c)),
+            reads,
+        )?;
+        if opened.parts != routing.parts.len() {
+            return Err(damaged());
+        }
+        Ok(opened)
     }
 
     pub fn open(&self, root: &Path, index: usize, reads: &Reads) -> Res<Part> {

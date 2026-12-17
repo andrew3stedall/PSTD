@@ -81,6 +81,7 @@ pub fn folded(s: &str) -> String {
 #[derive(Default)]
 pub struct Normal {
     pub bytes: Vec<u8>,
+    len: usize,
     /// Starts and ends of words, alternating, in the first `count` places.
     edges: Vec<u32>,
     count: usize,
@@ -102,12 +103,16 @@ impl Normal {
     /// starts at a character with no effect on normalisation before it.
     pub fn set(&mut self, input: &str) {
         if input.is_ascii() {
-            self.bytes.resize(input.len() + PAD, 0);
+            let need = input.len() + PAD;
+            if self.bytes.len() < need {
+                self.bytes.resize(need, 0);
+            }
+            self.len = input.len();
             self.make_room(input.len());
-            let (out, pad) = self.bytes.split_at_mut(input.len());
+            let (out, rest) = self.bytes.split_at_mut(input.len());
             let found = ascii(input.as_bytes(), out, &mut self.edges, &mut self.odd);
             (self.count, self.odd_count) = found;
-            pad.fill(0);
+            rest[..PAD].fill(0);
             return;
         }
         self.bytes.clear();
@@ -116,10 +121,11 @@ impl Normal {
         self.any(input);
         self.words.push(self.acc);
         let len = self.bytes.len();
+        self.len = len;
         self.bytes.extend([0; PAD]);
         self.make_room(len);
         let mut scan = Scan::default();
-        for (&mask, bytes) in self.words.iter().zip(self.bytes.chunks(64)) {
+        for (&mask, bytes) in self.words.iter().zip(self.bytes[..len + PAD].chunks(64)) {
             scan.add(mask, spaces(bytes), &mut self.edges, &mut self.odd);
         }
         (self.count, self.odd_count) = scan.finish(len, &mut self.edges);
@@ -135,7 +141,7 @@ impl Normal {
     }
 
     pub fn len(&self) -> usize {
-        self.bytes.len() - PAD
+        self.len
     }
 
     /// Starts and ends of words.
@@ -511,9 +517,22 @@ fn hash_long(word: &[u8]) -> u64 {
     mix(h ^ head(rest), head(rest.get(8..).unwrap_or_default()))
 }
 
+/// 64-bit hash of any byte slice, used for routing Bloom filters and key hashes.
+#[inline]
+pub fn hash_bytes(word: &[u8]) -> u64 {
+    if word.len() <= 16 {
+        let mut b = [0u8; 16];
+        b[..word.len()].copy_from_slice(word);
+        let lo = u64::from_le_bytes(b[..8].try_into().expect("8 bytes"));
+        let hi = u64::from_le_bytes(b[8..].try_into().expect("8 bytes"));
+        return mix(lo ^ word.len() as u64, hi);
+    }
+    hash_long(word)
+}
+
 /// Hash of a message key, for finding it in the parent.
 pub fn hash_key(key: &[u8]) -> u32 {
-    hash_long(key) as u32
+    hash_bytes(key) as u32
 }
 
 impl Terms {
@@ -599,6 +618,17 @@ impl Terms {
         let len = out.len() + word_len(lo, hi);
         out.extend_from_slice(&(u128::from(hi) << 64 | u128::from(lo)).to_le_bytes());
         out.truncate(len);
+    }
+
+    /// 64-bit hash of word `id`, equal to `hash_bytes(word)` without re-reading bytes.
+    #[inline]
+    pub fn hash_id(&self, id: u32) -> u64 {
+        let (lo, hi) = self.keys[id as usize];
+        if hi >= LONG {
+            return hash_bytes(self.long_word(hi));
+        }
+        let len = word_len(lo, hi) as u64;
+        mix(lo ^ len, hi)
     }
 
     fn long_word(&self, hi: u64) -> &[u8] {
@@ -837,38 +867,71 @@ impl Analyzer {
         }
     }
 
-    /// Adds a chunk of the current source.
+    /// Adds a chunk of the current source. Buffers small chunks up to `PIECE` so
+    /// 4 KiB Parquet chunks are analysed in one contiguous pass instead of per-chunk seams.
     pub fn push(&mut self, chunk: &str, out: &mut Stream) {
-        // The text before a cut does not depend on what follows.
+        if self.raw.len() + chunk.len() <= PIECE {
+            self.raw.push_str(chunk);
+            return;
+        }
+        if !self.raw.is_empty() {
+            if let Some(first) = first_cut(chunk) {
+                let mut raw = std::mem::take(&mut self.raw);
+                raw.push_str(&chunk[..first]);
+                self.windows(&raw, out);
+                raw.clear();
+                self.raw = raw;
+                let rest = &chunk[first..];
+                if rest.len() <= PIECE {
+                    self.raw.push_str(rest);
+                    return;
+                }
+                if let Some(last) = last_cut(rest) {
+                    self.windows(&rest[..last], out);
+                    self.raw.push_str(&rest[last..]);
+                } else {
+                    self.raw.push_str(rest);
+                }
+                return;
+            }
+            self.raw.push_str(chunk);
+            if let Some(last) = last_cut(&self.raw) {
+                let mut raw = std::mem::take(&mut self.raw);
+                self.windows(&raw[..last], out);
+                raw.drain(..last);
+                self.raw = raw;
+            }
+            return;
+        }
         let Some(last) = last_cut(chunk) else {
             self.raw.push_str(chunk);
             return;
         };
-        let mut first = 0;
-        if !self.raw.is_empty() {
-            first = first_cut(chunk).unwrap_or(last);
-            let mut raw = std::mem::take(&mut self.raw);
-            raw.push_str(&chunk[..first]);
-            self.windows(&raw, out);
-            raw.clear();
-            self.raw = raw;
-        }
-        self.windows(&chunk[first..last], out);
+        self.windows(&chunk[..last], out);
         self.raw.push_str(&chunk[last..]);
     }
 
     /// Ends the current source.
     pub fn end(&mut self, out: &mut Stream) {
-        let raw = std::mem::take(&mut self.raw);
-        self.windows(&raw, out);
-        self.raw = raw;
-        self.raw.clear();
+        if !self.raw.is_empty() {
+            let mut raw = std::mem::take(&mut self.raw);
+            self.windows(&raw, out);
+            raw.clear();
+            self.raw = raw;
+        }
         self.close(out);
     }
 
     /// Adds a whole source.
     pub fn source(&mut self, text: &str, out: &mut Stream) {
-        self.windows(text, out);
+        if !text.is_empty() {
+            self.windows(text, out);
+        }
+        self.close(out);
+    }
+
+    /// Ends an empty source without entering `Normal::set`.
+    pub fn empty_source(&mut self, out: &mut Stream) {
         self.close(out);
     }
 

@@ -1,7 +1,8 @@
-# Pack format `mailpk01`
+# Pack format `mailpk02`
 
 A generation is a manifest and the packs that it lists. This file gives the exact
-bytes of both kinds of pack and the extra manifest keys.
+bytes of part packs (`mailpk02`), routing packs (`mailrt01`), the state pack (`mailst01`),
+and the extra manifest keys.
 
 * Integers are little endian. `u16`, `u32`, `u64` have fixed size.
 * `varint` is LEB128: seven bits per byte, low bits first, the top bit means more.
@@ -13,7 +14,8 @@ bytes of both kinds of pack and the extra manifest keys.
 
 ## Segments, parts and numbers
 
-A shard becomes one segment. A segment is split by text size into parts, and each part
+A shard (or a deterministic group of consecutive small shards when an export has 8 or more
+shards) becomes one segment. A large shard is split by text size into parts, and each part
 is one pack that can be searched alone. Messages of a part are numbered from 0 in the
 order sent time descending, nulls last, then key. Attachments are numbered in message
 order, then by attachment key. Tombstones have the numbers after the last message.
@@ -32,8 +34,8 @@ empty source. With `D` messages and `A` attachments there are `2D + 2A` sources.
 ## Container
 
 ```text
-"mailpk01"                      8 bytes
-19 sections                     one after the other, no padding
+"mailpk02"                      8 bytes
+21 sections                     one after the other, no padding
 page table                      u32 CRC-32 per page
 footer                          length and CRC-32 are in the manifest
 ```
@@ -47,13 +49,14 @@ Footer:
 | Field | Type |
 |---|---|
 | messages, attachments, tombstones, words, facets, windows | 6 × u32. Words and facets are numbers of distinct terms |
-| end of each section in the file | 19 × u64 |
+| end of each section in the file | 21 × u64 |
 | CRC-32 of each 4096 bytes of the page table | u32 each |
-| code books | rest, see below |
+| code books and top-word metadata | rest, see below |
 
 Sections in file order: Docs, Sources, Text, TextDir, Gaps, GapDir, GapNames, Words,
-WordDir, WordLists, WordMarks, Facets, FacetDir, FacetLists, Cards, CardDir, Keys,
-KeyDir, KeyHashes. All offsets in directories are relative to the section they point to.
+WordDir, WordLists, WordMarks, BigramDir, Bigrams, Facets, FacetDir, FacetLists, Cards,
+CardDir, Keys, KeyDir, KeyHashes. All offsets in directories are relative to the section
+they point to.
 
 ## Codes
 
@@ -70,13 +73,18 @@ per symbol in four bits, low half first. Length 0 means unused.
 **Class** of a count n: n < 8 has class n - 1. Otherwise, with `b = floor(log2 n)`, the
 class is `7 + 2(b - 3) + (n >> (b - 1) & 1)`, and the low b - 1 bits of n are its *rest*.
 
-Code books, in order:
+Code books and metadata, in order:
 
 1. Huffman book of word classes.
 2. 208 varints: number of words in each class.
 3. Huffman book of separator ranks.
-4. Four Huffman books of the word dictionary: shared length, new length, byte, count class.
-5. The same four of the facet dictionary.
+4. Seven Huffman books of the word dictionary: shared length, new length, four order-1
+   byte-class books (context 0 = start/other/non-ASCII, 1 = ASCII vowel, 2 = ASCII
+   consonant, 3 = ASCII digit), and count class.
+5. Top-word table: varint count `B <= 32`, followed by `B` entries for the most frequent
+   words with more than 64 occurrences: string word, u32 text code number, varint posting
+   count, varint offset in `WordLists`, varint length in `WordLists`.
+6. The same seven Huffman books of the facet dictionary.
 
 ## Docs and Sources
 
@@ -85,7 +93,11 @@ a varint of its zigzag, each further one as a varint of how much it is below the
 before. Then a varint number of attachments per message, and a byte per attachment with
 its state (0 INDEXED, 1 ENCRYPTED, 2 FAILED, 3 UNSUPPORTED, 4 PENDING).
 
-Sources: varint number of words of each source.
+Sources: one varint per source. Even values encode a unique source of `v >> 1` words stored
+in `Text` and `Gaps`. Odd values encode an alias to an earlier unique source at index
+`s - (v >> 1)` (only used for sources of at least 16 words with identical word ids and
+relative separators); aliased sources occupy no bytes in `Text`, `TextDir`, `Gaps`, or
+`GapDir`, while still owning their own window range in postings.
 
 ## Text, TextDir
 
@@ -139,7 +151,8 @@ offset of its first outside list. Then for each term:
 1. Huffman codes of the bytes shared with the term before (0 for the first in a leaf)
    and of the number of new bytes. Symbol 31 means 31 or more. Both codes come first when both
    are below 31. Otherwise each code is followed by its 32-bit excess if it is 31.
-2. Huffman codes of the new bytes.
+2. Huffman codes of the new bytes, selecting the byte book from the class of the preceding
+   byte (class 0 at the start of a term).
 3. Huffman code of the class of the number of postings.
 4. One posting: its uniform code. Otherwise the rest of the count. Up to 64 postings follow as
    Rice codes of the values skipped since the last one.
@@ -159,6 +172,17 @@ a byte k and Rice(k) codes of the gaps less one.
 WordMarks finds a rare word's number in its class. For every 16th leaf it has one u32 for
 each used class below 80: the number of words of that class in earlier leaves.
 
+## BigramDir and Bigrams
+
+For the `B <= 32` frequent words listed in the footer top-word table, `BigramDir` stores
+`2 * B * B + 1` u32 values (empty when `B == 0`): for each ordered pair `(i, j)` in
+row-major order, the posting count and byte offset in `Bigrams`, followed by the end
+offset. Each non-empty entry in `Bigrams` stores the standard posting list (dense bitmap
+or Rice blocks) of starting windows containing adjacent `(top[i], top[j])` within the same
+source, aligned and immediately followed by a plain-space bitset (one bit per window for
+dense bitmaps, or one bit per posting for block lists) marking windows where at least one
+occurrence has a plain single-space separator between the two words.
+
 ## Cards and keys
 
 Cards: for every 64 messages, the u32 raw size and an LZ4 block. CardDir has u32
@@ -175,6 +199,23 @@ payload_hash. KeyHashes has a u32 hash per entry,
 which only lets a delta skip groups. It is the low half of `hash_long` in
 [text.rs](src/text.rs).
 
+## Routing packs
+
+Optional routing packs (`mailrt01`) sit after part packs and before the state pack. Each
+covers up to 64 part packs in bucket-transposed 64-bit blocked Bloom filters so checking
+one word, facet, or message key against all covered parts takes one verified 4096-byte
+page read.
+
+```text
+"mailrt01"                      8 bytes
+word filter                     word_buckets × P × u64 (k = 4 probes)
+facet filter                    facet_buckets × P × u64 (k = 5 probes)
+key filter                      key_buckets × P × u64 (k = 5 probes)
+page table                      u32 CRC-32 per 4096-byte page
+footer                          4 × u32 (P, word_buckets, facet_buckets, key_buckets)
+                                followed by u32 CRC-32 per 4096 bytes of the page table
+```
+
 ## State pack
 
 The last pack of a manifest starts with `mailst01`. It holds the suppressed messages and
@@ -183,7 +224,11 @@ varints of the numbers skipped since the last one. So a delta leaves older packs
 
 ## Extra manifest keys
 
-`analyzer` also has `normal` and `words`. Each entry of `packs` but the last has `part`:
+`analyzer` also has `normal` and `words`. In `packs`, part packs come first (each with
+`part`), followed by zero or more routing packs (each with `routing`), and finally the
+state pack (neither key).
+
+Part pack keys (`part`):
 
 | Key | Meaning |
 |---|---|
@@ -194,5 +239,12 @@ varints of the numbers skipped since the last one. So a delta leaves older packs
 | footer | `bytes` and `crc32` of the footer |
 | dead | If some are suppressed: `messages` and `tombstones` among them, and `at`, `bytes`, `crc32` of the list in the state pack |
 
-The manifest's digest covers the footer checksum, which covers the page table and
+Routing pack keys (`routing`):
+
+| Key | Meaning |
+|---|---|
+| parts | Array of `P <= 64` part indices in `manifest.packs` (or `null` for slots whose part was removed by compaction) |
+| footer | `bytes` and `crc32` of the routing pack footer |
+
+The manifest's digest covers every footer checksum, which covers the page table and
 through it every page. So each read is checked without hashing a whole pack.

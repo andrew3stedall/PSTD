@@ -1,10 +1,11 @@
 //! Rewrites segments without their suppressed messages and merges small ones.
 use crate::{
     bits::Fields,
-    build::{publish, Done, Output, WRITERS},
+    build::{publish_with_routing, Done, Output, WRITERS},
     flow::{Fault, Flow, Reserved},
     part::*,
     read::*,
+    routing::{HashStore, SavedHashes},
     store::*,
     Options, Outcome, Res,
 };
@@ -35,7 +36,7 @@ impl Source {
     /// Reads a part. `alone` tells that no other one goes to the same builder.
     fn load(part: Part, b: &mut PartBuilder, alone: bool, reads: &Reads) -> Res<Self> {
         let terms = &mut b.text.terms;
-        let n = part.books()?.text.words();
+        let n = part.books()?.text()?.words();
         let mut words = part.all_text(reads)?;
         if words.iter().copied().max().is_some_and(|w| w as usize >= n) {
             return Err(damaged());
@@ -88,7 +89,7 @@ impl Source {
     }
 
     /// Appends source `i` of the part to a field of the new one. `cursor` advances linearly
-    /// when sources are copied in ascending order.
+    /// when non-aliased sources are copied in ascending order.
     fn copy(
         &self,
         i: u32,
@@ -96,16 +97,16 @@ impl Source {
         cursor: &mut usize,
         reads: &Reads,
     ) -> Res<()> {
-        let words = &self.part.sources(reads)?.words;
-        let (a, b) = (words[i as usize], words[i as usize + 1]);
-        // A source of n words has n + 1 slots.
-        let (first, last) = (a + i, b + i);
+        let sources = self.part.sources(reads)?;
+        let a = sources.text_start[i as usize];
+        let len = sources.text_len[i as usize];
+        let b = a + len;
+        let first = sources.gap_start[i as usize];
+        let last = first + len;
         let start = out.slots() as u32;
         let mut from = *cursor;
-        if from == usize::MAX
-            || from > self.gaps.len()
-            || (from > 0 && self.gaps[from - 1].0 >= first)
-        {
+        let jumped_back = from != usize::MAX && from > 0 && self.gaps[from - 1].0 >= first;
+        if from == usize::MAX || from > self.gaps.len() || jumped_back {
             from = self.gaps.partition_point(|g| g.0 < first);
         } else {
             while from < self.gaps.len() && self.gaps[from].0 < first {
@@ -117,10 +118,12 @@ impl Source {
                 .push((start + self.gaps[from].0 - first, self.gaps[from].1));
             from += 1;
         }
-        *cursor = from;
+        if !jumped_back {
+            *cursor = from;
+        }
         out.ids
             .extend_from_slice(&self.words[a as usize..b as usize]);
-        out.lens.push(b - a);
+        out.lens.push(len);
         Ok(())
     }
 }
@@ -333,11 +336,13 @@ pub fn compact(opt: &Options, root: &Path, digest: &str, run: &str, small: u64) 
     let flow: Flow<(&Task, Reserved)> = Flow::new(opt.memory, 1, &fault);
     let workers = opt.workers().min(plan.tasks.len()).max(1);
     let writes = Flow::new(0, workers, &fault);
+    let hash_store = HashStore::new(&store, (opt.memory / 32).max(4 << 20));
     let done = Done::default();
     let out = Output {
         store: &store,
         writes: &writes,
         memory: &flow,
+        hashes: &hash_store,
         done: &done,
     };
     std::thread::scope(|s| {
@@ -377,7 +382,8 @@ pub fn compact(opt: &Options, root: &Path, digest: &str, run: &str, small: u64) 
     });
     fault.result()?;
     // New parts take the place of the first part they replace.
-    let mut packs: Vec<(u64, usize, PackEntry, Vec<u32>)> = vec![];
+    type CompactPack = (u64, usize, PackEntry, Vec<u32>, Option<SavedHashes>);
+    let mut packs: Vec<CompactPack> = vec![];
     let segment = |old: u64| plan.segments.get(&old).copied().unwrap_or(old);
     let old = |i: usize| {
         parent.packs[i]
@@ -385,25 +391,33 @@ pub fn compact(opt: &Options, root: &Path, digest: &str, run: &str, small: u64) 
             .as_ref()
             .map_or(0, |p| segment(p.segment))
     };
-    for ((i, _), entry) in done.into_inner().unwrap_or_else(PoisonError::into_inner) {
-        packs.push((old(i), i, entry, vec![]));
+    for ((i, _), entry, saved) in done.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        packs.push((old(i), i, entry, vec![], Some(saved)));
     }
     let replaced: HashSet<usize> = plan
         .tasks
         .iter()
         .flat_map(|t| t.parts.iter().copied())
         .collect();
-    for (i, entry) in parent.packs.iter().enumerate() {
-        if entry.part.is_some() && !replaced.contains(&i) {
+    let parent_parts = parent.part_count();
+    for (i, entry) in parent.packs[..parent_parts].iter().enumerate() {
+        if !replaced.contains(&i) {
             packs.push((
                 old(i),
                 i,
                 entry.clone(),
                 parent.dead(root, i, &Reads::default())?,
+                None,
             ));
         }
     }
     packs.sort_unstable_by_key(|p| (p.0, p.1));
+    let parent_routings: Vec<PackEntry> = parent
+        .packs
+        .iter()
+        .filter(|p| p.routing.is_some())
+        .cloned()
+        .collect();
     let mut manifest = Manifest {
         run: run.into(),
         parent: Some(digest.into()),
@@ -412,15 +426,44 @@ pub fn compact(opt: &Options, root: &Path, digest: &str, run: &str, small: u64) 
     };
     manifest.counts.suppressed_messages = 0;
     let mut dead = vec![];
-    for (segment, _, mut entry, gone) in packs {
+    let mut old_to_new: Vec<Option<usize>> = vec![None; parent_parts];
+    let mut new_indices = vec![];
+    let mut new_hashes = vec![];
+    for (segment, old_idx, mut entry, gone, saved) in packs {
         if let Some(part) = &mut entry.part {
             part.segment = segment;
+        }
+        let new_idx = manifest.packs.len();
+        if let Some(saved) = saved {
+            new_indices.push(new_idx);
+            new_hashes.push(saved);
+        } else {
+            old_to_new[old_idx] = Some(new_idx);
         }
         manifest.packs.push(entry);
         dead.push(gone);
     }
+    // Preserve untouched parent routing packs (remapping surviving part slots).
+    for mut rpack in parent_routings {
+        if let Some(r) = &mut rpack.routing {
+            for slot in &mut r.parts {
+                *slot = slot.and_then(|old_idx| old_to_new.get(old_idx).copied().flatten());
+            }
+            if r.parts.iter().any(Option::is_some) {
+                manifest.packs.push(rpack);
+            }
+        }
+    }
     Ok(Outcome {
         built: true,
-        manifest: publish(&store, manifest, &dead)?,
+        manifest: publish_with_routing(
+            &store,
+            manifest,
+            &dead,
+            &hash_store,
+            &new_indices,
+            &new_hashes,
+            opt.threads,
+        )?,
     })
 }

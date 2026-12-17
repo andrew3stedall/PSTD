@@ -4,7 +4,8 @@ use crate::{
     input::{is_upsert, read_shard, Export, FileSpec, ShardSpec, Sink, Table},
     pack::Finished,
     part::*,
-    read::Reads,
+    read::{PageCache, Reads},
+    routing::{FilterKind, HashStore, PartHashes, SavedHashes, ROUTING_GROUP},
     sha::{hex, sha256, Hasher},
     store::*,
     text::{folded, hash_key},
@@ -24,12 +25,14 @@ use std::{
 };
 
 /// Text in one part. Small shards are split further, so that all threads help.
-const PART_TEXT: usize = 32 << 20;
-const MIN_PART_TEXT: usize = 4 << 20;
+const PART_TEXT: usize = 48 << 20;
+const MIN_PART_TEXT: usize = 8 << 20;
 /// Parts a shard is split into when that makes none smaller than the minimum.
-const SPLIT: usize = 12;
+const SPLIT: usize = 6;
+/// Minimum shard count before adjacent small shards are deterministically grouped.
+const MERGE_MIN_SHARDS: usize = 8;
 /// A part ends early when its words need more memory than usual.
-const MAX_WEIGHT: usize = 96 << 20;
+const MAX_WEIGHT: usize = 128 << 20;
 /// Memory set aside per byte of text while a part is built.
 const COST: usize = 4;
 /// Weight of a message, participant or attachment apart from its text. Rows with their
@@ -214,7 +217,42 @@ fn resolve(
     }
     let hashes: Vec<u32> = rows.keys().map(|k| hash_key(k)).collect();
     let filter = KeyFilter::new(hashes.iter().copied());
-    parallel(threads, parent.packs.len() - 1, |index| {
+    let part_count = parent.part_count();
+    let mut active = vec![true; part_count];
+    // For small deltas, probe parent routing packs' Key filters to skip untouched parts.
+    if rows.len() <= 512 {
+        let rcache = Arc::new(PageCache::default());
+        let rreads = Reads::default();
+        for (pack_idx, _, rentry) in parent.routings() {
+            for idx in rentry.parts.iter().flatten() {
+                active[*idx] = false;
+            }
+            let rpack = parent.open_routing(root, pack_idx, Some(rcache.clone()), &rreads)?;
+            let mut hits = 0u64;
+            let all_mask = if rpack.parts == 64 {
+                u64::MAX
+            } else {
+                (1u64 << rpack.parts) - 1
+            };
+            for &key in rows.keys() {
+                hits |= rpack.may_have(FilterKind::Key, key, &rreads)?;
+                if hits == all_mask {
+                    break;
+                }
+            }
+            for (slot, maybe_idx) in rentry.parts.iter().enumerate() {
+                if let Some(idx) = maybe_idx {
+                    if (hits >> slot) & 1 != 0 {
+                        active[*idx] = true;
+                    }
+                }
+            }
+        }
+    }
+    parallel(threads, part_count, |index| {
+        if !active[index] {
+            return Ok(());
+        }
         let reads = Reads::default();
         let part = parent.open(root, index, &reads)?;
         let docs = part.counts().docs;
@@ -286,14 +324,15 @@ fn sorted_rows(heads: &[Head]) -> Vec<u8> {
 
 // Parts ------------------------------------------------------------------------
 
-/// Parts of a build or compaction with their place in the order.
-pub type Done = Mutex<Vec<((usize, usize), PackEntry)>>;
+/// Parts of a build or compaction with their place in the order and routing hashes.
+pub type Done = Mutex<Vec<((usize, usize), PackEntry, SavedHashes)>>;
 
 /// A pack on its way to the disk. Hashing and writing overlap.
 pub struct Job {
     place: (usize, usize),
     finished: Finished,
     summary: Summary,
+    hashes: Mutex<Option<SavedHashes>>,
     /// What to give back when the pack is published.
     reserved: Mutex<Option<Reserved>>,
     /// Whichever of the digest and the synced file comes second publishes the pack.
@@ -305,6 +344,7 @@ pub struct Output<'a> {
     pub store: &'a Store,
     pub writes: &'a Flow<'a, Arc<Job>>,
     pub memory: &'a dyn Memory,
+    pub hashes: &'a HashStore<'a>,
     pub done: &'a Done,
 }
 
@@ -313,7 +353,7 @@ impl Output<'_> {
     pub fn send(
         &self,
         place: (usize, usize),
-        parts: Vec<(Finished, Summary)>,
+        parts: Vec<(Finished, Summary, PartHashes)>,
         mut reserved: Reserved,
     ) -> Res<()> {
         self.memory
@@ -324,20 +364,19 @@ impl Output<'_> {
             return Ok(());
         }
         let mut reserved = Some(reserved);
-        let jobs = parts
-            .into_iter()
-            .enumerate()
-            .map(|(i, (finished, summary))| {
-                let last = i + 1 == count;
-                Arc::new(Job {
-                    place: (place.0, place.1 * 1024 + i),
-                    finished,
-                    summary,
-                    reserved: Mutex::new(if last { reserved.take() } else { None }),
-                    state: Mutex::default(),
-                })
-            });
-        let jobs: Vec<Arc<Job>> = jobs.collect();
+        let mut jobs = Vec::with_capacity(count);
+        for (i, (finished, summary, part_hashes)) in parts.into_iter().enumerate() {
+            let last = i + 1 == count;
+            let saved = self.hashes.save(part_hashes)?;
+            jobs.push(Arc::new(Job {
+                place: (place.0, place.1 * 1024 + i),
+                finished,
+                summary,
+                hashes: Mutex::new(Some(saved)),
+                reserved: Mutex::new(if last { reserved.take() } else { None }),
+                state: Mutex::default(),
+            }));
+        }
         jobs.iter().for_each(|job| self.writes.push(job.clone()));
         for job in jobs {
             let digest = hex(&sha256(&job.finished.bytes));
@@ -370,8 +409,12 @@ impl Output<'_> {
             bytes: job.finished.bytes.len() as u64,
             sha256,
             part: Some(PartEntry::new(0, &job.summary, footer)),
+            routing: None,
         };
-        lock(self.done).push((job.place, entry));
+        let saved = lock(&job.hashes)
+            .take()
+            .ok_or("internal error: missing hashes")?;
+        lock(self.done).push((job.place, entry, saved));
         if let Some(r) = lock(&job.reserved).take() {
             self.memory.release(r);
         }
@@ -388,13 +431,22 @@ impl Output<'_> {
     }
 }
 
+enum WorkItem {
+    Single(Batch),
+    Group {
+        place: (usize, usize),
+        batches: Vec<Batch>,
+        reserved: Reserved,
+    },
+}
+
 struct ShardReader<'a> {
-    shard: usize,
+    group: usize,
     applied: Option<&'a [bool]>,
     collect_heads: bool,
     heads: Vec<Head>,
     target: usize,
-    flow: &'a Flow<'a, Batch>,
+    flow: &'a Flow<'a, WorkItem>,
     batch: Batch,
     /// Weight of finished messages in the batch, and of the message being read. It is
     /// the size of text and [`ROW`] for each row with other columns.
@@ -411,12 +463,75 @@ struct ShardReader<'a> {
 impl ShardReader<'_> {
     fn send(&mut self) {
         let next = Batch {
-            place: (self.shard, self.batch.place.1 + 1),
+            place: (self.group, self.batch.place.1 + 1),
             ..Batch::default()
         };
         let full = std::mem::replace(&mut self.batch, next);
         (self.size, self.reserved, self.start) = (0, 0, (0, 0, 0));
-        self.flow.push(full);
+        self.flow.push(WorkItem::Single(full));
+    }
+}
+
+/// Sink for reading one shard inside a multi-shard group without splitting mid-shard.
+struct GroupShardSink<'a> {
+    applied: Option<&'a [bool]>,
+    collect_heads: bool,
+    heads: Vec<Head>,
+    flow: &'a Flow<'a, WorkItem>,
+    batch: Batch,
+    group_reserved: &'a mut Reserved,
+    reserved: &'a mut usize,
+    size: &'a mut usize,
+    doc: usize,
+    text: usize,
+    max_doc: usize,
+}
+
+impl Sink for GroupShardSink<'_> {
+    fn wants(&mut self, doc: usize) -> bool {
+        (self.doc, self.text) = (0, 0);
+        self.applied.is_none_or(|a| a[doc])
+    }
+
+    fn head_row(&mut self, key: &ByteArray, rev: &ByteArray, seq: i64, upsert: bool) {
+        if self.collect_heads {
+            self.heads.push(Head {
+                key: key.clone(),
+                rev: rev.clone(),
+                seq,
+                upsert,
+                content: [0; 8],
+            });
+        }
+    }
+
+    fn grow(&mut self, bytes: usize) -> Res<()> {
+        self.text += bytes;
+        if self.text > self.max_doc {
+            return Err("a message has more text than an eighth of --memory-mb".into());
+        }
+        self.weigh(bytes)
+    }
+
+    fn weigh(&mut self, bytes: usize) -> Res<()> {
+        self.doc += bytes;
+        let large = if self.doc > LARGE { self.doc } else { 0 };
+        let need = (*self.size + self.doc) * COST + large * LARGE_COST;
+        if need > *self.reserved {
+            let more = (need - *self.reserved).max(8 << 20);
+            self.flow.reserve(self.group_reserved, more)?;
+            *self.reserved += more;
+        }
+        Ok(())
+    }
+
+    fn batch(&mut self) -> &mut Batch {
+        &mut self.batch
+    }
+
+    fn added(&mut self) -> Res<()> {
+        *self.size += self.doc;
+        Ok(())
     }
 }
 
@@ -490,17 +605,53 @@ impl Sink for ShardReader<'_> {
     }
 }
 
-/// Share of a shard in one part, by the sizes in its Parquet files.
-/// Only splits a shard into sub-parts when there are fewer shards than `SPLIT`, so
-/// multi-shard exports avoid multiplying parts and dictionaries.
-fn part_size(spec: &ShardSpec, dir: &Path, shards: usize) -> Res<usize> {
-    let split = SPLIT.div_ceil(shards.max(1));
+/// Target part size for one shard, from its Parquet metadata.
+fn shard_target(spec: &ShardSpec, dir: &Path, groups: usize) -> Res<usize> {
+    let split = SPLIT.div_ceil(groups.max(1));
     if split <= 1 {
         return Ok(PART_TEXT);
     }
     let rows = spec.head.rows + spec.participant.rows + spec.attachment.rows;
-    let size = Table::open(&spec.chunk, dir)?.size("chunk_text")? + rows as usize * ROW;
-    Ok((size / split).clamp(MIN_PART_TEXT, PART_TEXT))
+    let total = Table::open(&spec.chunk, dir)?.size("chunk_text")? + rows as usize * ROW;
+    Ok((total / split + total / 48).clamp(MIN_PART_TEXT, PART_TEXT))
+}
+
+/// Deterministically groups consecutive small shards when an export has many shards,
+/// reducing dictionary duplication, pack fsyncs, and query fan-out without depending on
+/// `--threads` or `--memory-mb`.
+fn plan_groups(shards: &[ShardSpec], dir: &Path) -> Res<Vec<Vec<usize>>> {
+    if shards.len() < MERGE_MIN_SHARDS {
+        return Ok((0..shards.len()).map(|i| vec![i]).collect());
+    }
+    let mut weights = Vec::with_capacity(shards.len());
+    let mut total_weight = 0usize;
+    for spec in shards {
+        let rows = spec.head.rows + spec.participant.rows + spec.attachment.rows;
+        let w = Table::open(&spec.chunk, dir)?.size("chunk_text")? + rows as usize * ROW;
+        weights.push(w);
+        total_weight = total_weight.saturating_add(w);
+    }
+    let group_limit = (total_weight / 6 + (2 << 20)).clamp(20 << 20, 48 << 20);
+    let mut groups = Vec::new();
+    let mut cur = Vec::new();
+    let (mut cur_docs, mut cur_weight) = (0u64, 0usize);
+    for (i, (spec, &w)) in shards.iter().zip(&weights).enumerate() {
+        let docs = spec.head.rows;
+        if !cur.is_empty()
+            && (cur_docs + docs > crate::input::MAX_DOCS || cur_weight + w > group_limit)
+        {
+            groups.push(std::mem::take(&mut cur));
+            cur_docs = 0;
+            cur_weight = 0;
+        }
+        cur.push(i);
+        cur_docs += docs;
+        cur_weight += w;
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+    Ok(groups)
 }
 
 fn text(v: &ByteArray) -> Res<&str> {
@@ -561,11 +712,20 @@ fn add_doc(
         .unwrap_or_default();
     analyzer.source(subject, &mut fields[SUBJECT]);
     let mut add = |field: usize, parts: usize| {
-        for _ in 0..parts {
-            let chunk = chunks.next().ok_or("chunks are missing")?;
-            analyzer.push(text(&chunk)?, &mut fields[field]);
+        match parts {
+            0 => analyzer.empty_source(&mut fields[field]),
+            1 => {
+                let chunk = chunks.next().ok_or("chunks are missing")?;
+                analyzer.source(text(&chunk)?, &mut fields[field]);
+            }
+            _ => {
+                for _ in 0..parts {
+                    let chunk = chunks.next().ok_or("chunks are missing")?;
+                    analyzer.push(text(&chunk)?, &mut fields[field]);
+                }
+                analyzer.end(&mut fields[field]);
+            }
         }
-        analyzer.end(&mut fields[field]);
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
     add(BODY, doc.parts)?;
@@ -599,48 +759,122 @@ fn add_doc(
     Ok(())
 }
 
-/// Turns batches into packs until there are no more.
-fn work(flow: &Flow<Batch>, out: &Output) -> Res<()> {
+/// Turns batches (single shards or small-shard groups) into packs until there are no more.
+fn work(flow: &Flow<WorkItem>, out: &Output) -> Res<()> {
     let mut b = PartBuilder::default();
     let mut card = vec![];
-    while let Some(batch) = flow.pop() {
-        let Batch {
-            place,
-            docs,
-            people,
-            files,
-            chunks,
-            reserved,
-        } = batch;
-        let (mut person, mut file) = (0, 0);
-        let mut chunks = chunks.into_iter();
-        let mut parts = vec![];
-        b.clear();
-        for doc in &docs {
-            let (p, f) = (person + doc.people, file + doc.files);
-            add_doc(
-                &mut b,
-                doc,
-                &people[person..p],
-                &files[file..f],
-                &mut chunks,
-                &mut card,
-            )?;
-            (person, file) = (p, f);
-            if b.weight() > MAX_WEIGHT && docs.len() > 1 {
-                parts.push(b.finish()?);
+    while let Some(item) = flow.pop() {
+        let (place, parts, reserved) = match item {
+            WorkItem::Single(batch) => {
+                let Batch {
+                    place,
+                    docs,
+                    people,
+                    files,
+                    chunks,
+                    reserved,
+                } = batch;
+                let (mut person, mut file) = (0, 0);
+                let mut chunks = chunks.into_iter();
+                let mut parts = vec![];
                 b.clear();
+                for doc in &docs {
+                    let (p, f) = (person + doc.people, file + doc.files);
+                    add_doc(
+                        &mut b,
+                        doc,
+                        &people[person..p],
+                        &files[file..f],
+                        &mut chunks,
+                        &mut card,
+                    )?;
+                    (person, file) = (p, f);
+                    if b.weight() > MAX_WEIGHT && docs.len() > 1 {
+                        parts.push(b.finish()?);
+                        b.clear();
+                    }
+                }
+                drop((docs, people, files, chunks));
+                let huge = b.weight() > MAX_WEIGHT / 4 * 5;
+                if !b.is_empty() {
+                    parts.push(b.finish()?);
+                }
+                if huge {
+                    b = PartBuilder::default();
+                }
+                (place, parts, reserved)
             }
-        }
-        drop((docs, people, files, chunks));
-        // Keep the usual buffers, but not those of a huge message.
-        let huge = b.weight() > MAX_WEIGHT / 4 * 5;
-        if !b.is_empty() {
-            parts.push(b.finish()?);
-        }
-        if huge {
-            b = PartBuilder::default();
-        }
+            WorkItem::Group {
+                place,
+                batches,
+                reserved,
+            } => {
+                struct Cursor {
+                    docs: Vec<DocIn>,
+                    people: Vec<PersonIn>,
+                    files: Vec<FileIn>,
+                    chunks: std::vec::IntoIter<ByteArray>,
+                    doc: usize,
+                    person: usize,
+                    file: usize,
+                }
+                let total_docs: usize = batches.iter().map(|bt| bt.docs.len()).sum();
+                let mut cursors: Vec<Cursor> = batches
+                    .into_iter()
+                    .filter(|bt| !bt.docs.is_empty())
+                    .map(|bt| Cursor {
+                        docs: bt.docs,
+                        people: bt.people,
+                        files: bt.files,
+                        chunks: bt.chunks.into_iter(),
+                        doc: 0,
+                        person: 0,
+                        file: 0,
+                    })
+                    .collect();
+                let mut parts = vec![];
+                b.clear();
+                while !cursors.is_empty() {
+                    let mut best = 0usize;
+                    for i in 1..cursors.len() {
+                        let a = &cursors[i].docs[cursors[i].doc];
+                        let cur = &cursors[best].docs[cursors[best].doc];
+                        let a_key = (a.sent.is_none(), Reverse(a.sent), a.key.data());
+                        let c_key = (cur.sent.is_none(), Reverse(cur.sent), cur.key.data());
+                        if a_key < c_key {
+                            best = i;
+                        }
+                    }
+                    let c = &mut cursors[best];
+                    let doc = &c.docs[c.doc];
+                    let (p, f) = (c.person + doc.people, c.file + doc.files);
+                    add_doc(
+                        &mut b,
+                        doc,
+                        &c.people[c.person..p],
+                        &c.files[c.file..f],
+                        &mut c.chunks,
+                        &mut card,
+                    )?;
+                    (c.person, c.file, c.doc) = (p, f, c.doc + 1);
+                    if c.doc == c.docs.len() {
+                        cursors.swap_remove(best);
+                    }
+                    if b.weight() > MAX_WEIGHT && total_docs > 1 {
+                        parts.push(b.finish()?);
+                        b.clear();
+                    }
+                }
+                let huge = b.weight() > MAX_WEIGHT / 4 * 5;
+                if !b.is_empty() {
+                    parts.push(b.finish()?);
+                }
+                if huge {
+                    b = PartBuilder::default();
+                }
+                (place, parts, reserved)
+            }
+        };
         out.send(place, parts, reserved)?;
     }
     Ok(())
@@ -648,8 +882,9 @@ fn work(flow: &Flow<Batch>, out: &Output) -> Res<()> {
 
 // The whole build --------------------------------------------------------------
 
-/// Threads that write and sync. They mostly wait for the disk.
-pub const WRITERS: usize = 4;
+/// Threads that write and sync. They mostly sleep in fsync so more lets the filesystem
+/// batch journal commits without adding CPU contention.
+pub const WRITERS: usize = 8;
 
 /// Sorted rows of the shards, in memory or in scratch files.
 struct Runs<'a> {
@@ -768,19 +1003,31 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
     let (applied, dead) = (&changes.applied, std::mem::take(&mut changes.dead));
 
     let fault = Fault::default();
-    let shards = export.shards.len();
-    let readers = (opt.threads / 4)
-        .clamp(1, opt.memory.div_ceil(512 << 20))
-        .min(shards)
+    let groups = plan_groups(&export.shards, input)?;
+    let readers = (opt.threads / 2)
+        .clamp(1, opt.memory.div_ceil(384 << 20))
+        .min(groups.len())
         .max(1);
-    let workers = opt.workers();
+    let verifiers = 2.min(opt.threads).max(1);
+    let prefetch_threads = usize::from(groups.len() < 4 && opt.threads > 1);
+    // Avoid oversubscribing CPU cores: readers and verifiers turn into workers once done,
+    // while total concurrent PartBuilders stays within `opt.workers()` for the memory budget.
+    let max_workers = opt.workers();
+    let io_threads = readers + verifiers + readers * prefetch_threads;
+    let base_workers = max_workers
+        .min(opt.threads.saturating_sub(io_threads))
+        .max(1);
+    let extra_worker_slots = AtomicUsize::new(max_workers.saturating_sub(base_workers));
+    let total_write_producers = base_workers + readers + verifiers;
     let flow = Flow::new(opt.memory, readers, &fault);
-    let writes = Flow::new(0, workers, &fault);
+    let writes = Flow::new(0, total_write_producers, &fault);
+    let hash_store = HashStore::new(&store, (opt.memory / 32).max(4 << 20));
     let done = Done::default();
     let out = Output {
         store: &store,
         writes: &writes,
         memory: &flow,
+        hashes: &hash_store,
         done: &done,
     };
     let next = AtomicUsize::new(0);
@@ -798,43 +1045,93 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
         );
     }
     let bootstrap = parent.is_none();
+    let claim_worker = || {
+        extra_worker_slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+    };
     std::thread::scope(|s| {
         let read = || {
             fault.guard(|| {
                 while !fault.is_set() {
-                    let shard = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(spec) = export.shards.get(shard) else {
+                    let gidx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(group) = groups.get(gidx) else {
                         break;
                     };
-                    let target = part_size(spec, input, shards)?;
-                    let mut sink = ShardReader {
-                        shard,
-                        applied: applied.get(shard).map(|a| &a[..]),
-                        collect_heads: bootstrap,
-                        heads: if bootstrap {
-                            Vec::with_capacity(spec.head.rows as usize)
+                    if group.len() == 1 {
+                        let shard = group[0];
+                        let spec = &export.shards[shard];
+                        let target = shard_target(spec, input, groups.len())?;
+                        let mut sink = ShardReader {
+                            group: gidx,
+                            applied: applied.get(shard).map(|a| &a[..]),
+                            collect_heads: bootstrap,
+                            heads: if bootstrap {
+                                Vec::with_capacity(spec.head.rows as usize)
+                            } else {
+                                vec![]
+                            },
+                            target,
+                            flow: &flow,
+                            batch: Batch {
+                                place: (gidx, 0),
+                                ..Batch::default()
+                            },
+                            size: 0,
+                            doc: 0,
+                            text: 0,
+                            start: (0, 0, 0),
+                            reserved: 0,
+                            max_doc: opt.memory / 8,
+                        };
+                        read_shard(spec, input, &mut sink, prefetch_threads)?;
+                        if !sink.batch.docs.is_empty() {
+                            sink.send();
+                        }
+                        if bootstrap {
+                            runs.add(sorted_rows(&sink.heads))?;
+                        }
+                    } else {
+                        let mut group_reserved = Reserved::default();
+                        let mut reserved = 0usize;
+                        let mut size = 0usize;
+                        let mut batches = Vec::with_capacity(group.len());
+                        for &shard in group {
+                            let spec = &export.shards[shard];
+                            let mut sink = GroupShardSink {
+                                applied: applied.get(shard).map(|a| &a[..]),
+                                collect_heads: bootstrap,
+                                heads: if bootstrap {
+                                    Vec::with_capacity(spec.head.rows as usize)
+                                } else {
+                                    vec![]
+                                },
+                                flow: &flow,
+                                batch: Batch::default(),
+                                group_reserved: &mut group_reserved,
+                                reserved: &mut reserved,
+                                size: &mut size,
+                                doc: 0,
+                                text: 0,
+                                max_doc: opt.memory / 8,
+                            };
+                            read_shard(spec, input, &mut sink, 0)?;
+                            if bootstrap {
+                                runs.add(sorted_rows(&sink.heads))?;
+                            }
+                            if !sink.batch.docs.is_empty() {
+                                batches.push(sink.batch);
+                            }
+                        }
+                        if !batches.is_empty() {
+                            flow.push(WorkItem::Group {
+                                place: (gidx, 0),
+                                batches,
+                                reserved: group_reserved,
+                            });
                         } else {
-                            vec![]
-                        },
-                        target,
-                        flow: &flow,
-                        batch: Batch {
-                            place: (shard, 0),
-                            ..Batch::default()
-                        },
-                        size: 0,
-                        doc: 0,
-                        text: 0,
-                        start: (0, 0, 0),
-                        reserved: 0,
-                        max_doc: opt.memory / 8,
-                    };
-                    read_shard(spec, input, &mut sink)?;
-                    if !sink.batch.docs.is_empty() {
-                        sink.send();
-                    }
-                    if bootstrap {
-                        runs.add(sorted_rows(&sink.heads))?;
+                            flow.release(group_reserved);
+                        }
                     }
                 }
                 Ok(())
@@ -846,11 +1143,15 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                     Ok(())
                 });
             }
+            if !fault.is_set() && claim_worker() {
+                fault.guard(|| work(&flow, &out));
+            }
+            writes.producer_done();
         };
         for _ in 0..readers {
             s.spawn(read);
         }
-        for _ in 0..=readers {
+        for _ in 0..verifiers {
             s.spawn(|| {
                 fault.guard(|| {
                     while let Some(f) = files.get(next_file.fetch_add(1, Ordering::Relaxed)) {
@@ -858,6 +1159,10 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                     }
                     Ok(())
                 });
+                if !fault.is_set() && claim_worker() {
+                    fault.guard(|| work(&flow, &out));
+                }
+                writes.producer_done();
             });
         }
         if !bootstrap {
@@ -868,7 +1173,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                 });
             });
         }
-        for _ in 0..workers {
+        for _ in 0..base_workers {
             s.spawn(|| {
                 fault.guard(|| work(&flow, &out));
                 writes.producer_done();
@@ -889,8 +1194,15 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
     parts.sort_unstable_by_key(|p| p.0);
     let mut counts = changes.counts;
     let mut packs: Vec<PackEntry> = vec![];
+    let mut routings: Vec<PackEntry> = vec![];
     if let Some(parent) = parent {
-        packs.extend(parent.packs.into_iter().filter(|p| p.part.is_some()));
+        for p in parent.packs {
+            if p.part.is_some() {
+                packs.push(p);
+            } else if p.routing.is_some() {
+                routings.push(p);
+            }
+        }
     }
     let mut segment = packs
         .iter()
@@ -898,7 +1210,9 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
         .max()
         .unwrap_or(0);
     let mut shard = None;
-    for ((s, _), mut entry) in parts {
+    let mut new_indices = Vec::with_capacity(parts.len());
+    let mut new_hashes = Vec::with_capacity(parts.len());
+    for ((s, _), mut entry, saved) in parts {
         if shard.is_some_and(|last| last != s) {
             segment += 1;
         }
@@ -909,8 +1223,11 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
             counts.tombstones += part.tombstones;
             counts.add_states(&part.states, 1);
         }
+        new_indices.push(packs.len());
         packs.push(entry);
+        new_hashes.push(saved);
     }
+    packs.extend(routings);
     let manifest = Manifest {
         version: 1,
         run: export.run,
@@ -924,26 +1241,96 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
     };
     Ok(Outcome {
         built: true,
-        manifest: publish(&store, manifest, &dead)?,
+        manifest: publish_with_routing(
+            &store,
+            manifest,
+            &dead,
+            &hash_store,
+            &new_indices,
+            &new_hashes,
+            opt.threads,
+        )?,
     })
 }
 
-/// Adds the state pack, sets the number of segments and commits.
-pub fn publish(store: &Store, mut manifest: Manifest, dead: &[Vec<u32>]) -> Res<String> {
+/// Builds and publishes `mailrt01` routing packs in groups of up to `ROUTING_GROUP` parts.
+/// Skips single-part groups so tiny deltas avoid an extra pack fsync.
+pub fn write_routing_packs(
+    store: &Store,
+    hash_store: &HashStore,
+    indices: &[usize],
+    saved: &[SavedHashes],
+    threads: usize,
+) -> Res<Vec<PackEntry>> {
+    if indices.len() <= 1 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (idx_chunk, hash_chunk) in indices
+        .chunks(ROUTING_GROUP)
+        .zip(saved.chunks(ROUTING_GROUP))
+    {
+        let finished = hash_store.build_group(hash_chunk, threads)?;
+        let (digest, tmp) = std::thread::scope(|s| -> Res<(String, Temporary)> {
+            let bytes = &finished.bytes;
+            let h = s.spawn(|| hex(&sha256(bytes)));
+            let tmp = store.write(bytes)?;
+            let digest = h.join().map_err(|_| "internal error")?;
+            Ok((digest, tmp))
+        })?;
+        let path = format!("packs/{digest}.pack");
+        store.publish(tmp, &finished.bytes, &path)?;
+        out.push(PackEntry {
+            path,
+            bytes: finished.bytes.len() as u64,
+            sha256: digest,
+            part: None,
+            routing: Some(RoutingEntry {
+                parts: idx_chunk.iter().map(|&i| Some(i)).collect(),
+                footer: FooterRef {
+                    bytes: finished.footer_len,
+                    crc32: finished.footer_crc,
+                },
+            }),
+        });
+    }
+    Ok(out)
+}
+
+/// Overlaps writing new routing packs with writing the state pack, then commits the manifest.
+pub fn publish_with_routing(
+    store: &Store,
+    mut manifest: Manifest,
+    dead: &[Vec<u32>],
+    hash_store: &HashStore,
+    new_indices: &[usize],
+    new_hashes: &[SavedHashes],
+    threads: usize,
+) -> Res<String> {
     let state = state_pack(&mut manifest.packs, dead);
-    let digest = hex(&sha256(&state));
-    let path = format!("packs/{digest}.pack");
-    store.publish(store.write(&state)?, &state, &path)?;
+    let (new_routings, state_entry) =
+        std::thread::scope(|s| -> Res<(Vec<PackEntry>, PackEntry)> {
+            let rt_handle = s
+                .spawn(|| write_routing_packs(store, hash_store, new_indices, new_hashes, threads));
+            let digest = hex(&sha256(&state));
+            let path = format!("packs/{digest}.pack");
+            store.publish(store.write(&state)?, &state, &path)?;
+            let state_entry = PackEntry {
+                path,
+                bytes: state.len() as u64,
+                sha256: digest,
+                part: None,
+                routing: None,
+            };
+            let new_routings = rt_handle.join().map_err(|_| "internal error")??;
+            Ok((new_routings, state_entry))
+        })?;
+    manifest.packs.extend(new_routings);
     let mut segments: Vec<u64> = manifest.parts().map(|p| p.1.segment).collect();
     segments.sort_unstable();
     segments.dedup();
     manifest.counts.segments = segments.len() as u64;
-    manifest.packs.push(PackEntry {
-        path,
-        bytes: state.len() as u64,
-        sha256: digest,
-        part: None,
-    });
+    manifest.packs.push(state_entry);
     store.commit(&manifest)
 }
 
@@ -961,7 +1348,7 @@ fn compare(
     counts.segments = 0;
     let changes = Mutex::new(Changes {
         applied: export.shards.iter().map(rows).collect(),
-        dead: vec![vec![]; parent.packs.len() - 1],
+        dead: vec![vec![]; parent.part_count()],
         counts,
     });
     let group = (opt.memory / (256 << 20)).clamp(1, 8);

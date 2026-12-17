@@ -4,7 +4,9 @@ use crate::bits::{
 };
 
 pub const PAGE: usize = 4096;
-pub const MAGIC: &[u8; 8] = b"mailpk01";
+pub const MAGIC: &[u8; 8] = b"mailpk02";
+/// Number of most frequent words indexed in the adjacent-pair (bigram) index and footer.
+pub const TOP_WORDS: usize = 32;
 
 /// Sections in file order.
 #[derive(Clone, Copy)]
@@ -20,6 +22,8 @@ pub enum Section {
     WordDir,
     WordLists,
     WordMarks,
+    BigramDir,
+    Bigrams,
     Facets,
     FacetDir,
     FacetLists,
@@ -261,9 +265,23 @@ pub struct DictWriter {
     list_buf: BitWriter,
     list_table: Vec<(u32, u32)>,
     bitmap: Vec<u32>,
+    /// Offset and byte length in `WordLists` for each top word with an outside list.
+    pub top_lists: [(u64, u64); TOP_WORDS],
 }
 
 const ESCAPE: u32 = 31;
+
+/// Four byte classes for order-1 dictionary byte coding:
+/// 0 = start/other/non-ASCII, 1 = ASCII vowel, 2 = ASCII consonant, 3 = ASCII digit.
+#[inline(always)]
+fn byte_class(b: u8) -> usize {
+    match b {
+        b'a' | b'e' | b'i' | b'o' | b'u' => 1,
+        b'b'..=b'z' => 2,
+        b'0'..=b'9' => 3,
+        _ => 0,
+    }
+}
 
 /// Length of the common start of the terms `a..b` and `b..c`.
 #[inline(always)]
@@ -280,17 +298,23 @@ fn shared(bytes: &[u8], a: usize, b: usize, c: usize) -> usize {
 }
 
 impl DictWriter {
-    pub fn write<F: Fn(&[u8]) -> u32>(&mut self, e: &Entries<F>, classes: &[u32; CLASSES]) {
+    pub fn write<F: Fn(&[u8]) -> u32>(
+        &mut self,
+        e: &Entries<F>,
+        classes: &[u32; CLASSES],
+        top_slots: &[u8],
+    ) {
         self.lists.clear();
         self.dir.clear();
         self.separators.clear();
         self.marks.clear();
         self.books.clear();
         self.cuts.clear();
+        self.top_lists = [(0, 0); TOP_WORDS];
         let n = e.ends.len();
         let (mut heads, mut tails, mut counts) = ([0; 32], [0; 32], [0; HOT]);
-        // Every byte gets a code, so that a sample of a large dictionary is enough.
-        let mut bytes = [1; 256];
+        // Every byte gets a code in every context, so a sample of a large dictionary suffices.
+        let mut bytes = [[1u64; 256]; 4];
         let sample = if n > 1 << 14 { 4 } else { 1 };
         let (mut last, mut start) = (0, 0);
         for (i, (&end, list)) in e.ends.iter().zip(e.lists).enumerate() {
@@ -310,20 +334,36 @@ impl DictWriter {
             heads[keep.min(ESCAPE as usize)] += 1;
             tails[(end - start - keep).min(ESCAPE as usize)] += 1;
             if (i / LEAF).is_multiple_of(sample) {
-                e.bytes[start + keep..end]
-                    .iter()
-                    .for_each(|&b| bytes[b as usize] += 16);
+                let mut ctx = if keep > 0 {
+                    byte_class(e.bytes[start + keep - 1])
+                } else {
+                    0
+                };
+                for &b in &e.bytes[start + keep..end] {
+                    bytes[ctx][b as usize] += 16;
+                    ctx = byte_class(b);
+                }
             }
             counts[count_class(list.1).0] += 1;
             (last, start) = (start, end);
         }
         let heads = Huffman::new(&heads);
         let tails = Huffman::new(&tails);
-        let bytes = Huffman::new(&bytes);
+        let byte_books: [Huffman; 4] = std::array::from_fn(|c| Huffman::new(&bytes[c]));
         let counts = Huffman::new(&counts);
-        for book in [&heads, &tails, &bytes, &counts] {
+        heads.save(&mut self.books);
+        tails.save(&mut self.books);
+        for book in &byte_books {
             book.save(&mut self.books);
         }
+        counts.save(&mut self.books);
+        // Flat L1-resident lookup tables (4 KiB total): code in low 16 bits, len in high 16.
+        let byte_codes: [[u32; 256]; 4] = std::array::from_fn(|c| {
+            std::array::from_fn(|b| {
+                let (code, len) = byte_books[c].code(b);
+                code as u32 | (len << 16)
+            })
+        });
         let used: Vec<usize> = (0..HOT).filter(|&c| classes[c] > 0).collect();
         let mut seen = [0u32; HOT];
         // A local writer can live in registers.
@@ -357,12 +397,20 @@ impl DictWriter {
                     }
                 }
             }
+            let mut ctx = if keep > 0 {
+                byte_class(term[keep as usize - 1])
+            } else {
+                0
+            };
             for four in new.chunks(4) {
                 let (mut acc, mut used) = (0, 0);
                 for &b in four {
-                    let (code, len) = bytes.code(b as usize);
+                    let entry = byte_codes[ctx][b as usize];
+                    let code = u64::from(entry & 0xffff);
+                    let len = entry >> 16;
                     acc |= code << used;
                     used += len;
+                    ctx = byte_class(b);
                 }
                 out.put(acc, used);
             }
@@ -409,12 +457,30 @@ impl DictWriter {
                     &mut self.list_table,
                     &mut self.bitmap,
                 );
-                out.put((self.lists.align() - start) as u64, 40);
+                let list_len = (self.lists.align() - start) as u64;
+                out.put(list_len, 40);
+                if let Some(&slot) = top_slots.get(i) {
+                    if (slot as usize) < TOP_WORDS {
+                        self.top_lists[slot as usize] = (start as u64, list_len);
+                    }
+                }
             }
         }
         out.align();
         self.leaves = out;
         self.lists.align();
+    }
+
+    /// Encodes a single posting list into `out`, reusing internal scratch buffers.
+    pub fn write_posting_list(&mut self, out: &mut BitWriter, postings: &[u32], universe: u32) {
+        write_list(
+            out,
+            postings,
+            universe,
+            &mut self.list_buf,
+            &mut self.list_table,
+            &mut self.bitmap,
+        );
     }
 
     /// Adds the three or four sections of the dictionary.
@@ -500,21 +566,34 @@ pub fn read_block(data: &[u8], first: u32, count: usize, out: &mut Vec<u32>) -> 
 pub struct DictBooks {
     heads: Decoder,
     tails: Decoder,
-    bytes: Decoder,
+    bytes: [Decoder; 4],
     counts: Decoder,
 }
 
 impl DictBooks {
+    /// Splits off the serialized bytes of a dictionary's 7 Huffman books without decoding them.
+    pub fn split(data: &[u8]) -> Option<(&[u8], &[u8])> {
+        let mut rest = data;
+        for _ in 0..7 {
+            let (_, next) = Decoder::split(rest)?;
+            rest = next;
+        }
+        data.split_at_checked(data.len() - rest.len())
+    }
+
     pub fn load(data: &[u8]) -> Option<(Self, &[u8])> {
         let (heads, data) = Decoder::load(data)?;
         let (tails, data) = Decoder::load(data)?;
-        let (bytes, data) = Decoder::load(data)?;
+        let (b0, data) = Decoder::load(data)?;
+        let (b1, data) = Decoder::load(data)?;
+        let (b2, data) = Decoder::load(data)?;
+        let (b3, data) = Decoder::load(data)?;
         let (counts, data) = Decoder::load(data)?;
         Some((
             Self {
                 heads,
                 tails,
-                bytes,
+                bytes: [b0, b1, b2, b3],
                 counts,
             },
             data,
@@ -602,13 +681,19 @@ impl<'a> Leaf<'a> {
         if self.term.len() < self.len + PAD {
             self.term.resize(self.len + PAD, 0);
         }
+        let mut ctx = if keep > 0 {
+            byte_class(self.term[keep - 1])
+        } else {
+            0
+        };
         let (term, pad) = self.term[keep..].split_at_mut(new);
         for four in term.chunks_mut(4) {
             let mut word = self.bits.peek();
             let mut used = 0;
             for b in four {
-                let (byte, len) = self.books.bytes.look(word);
+                let (byte, len) = self.books.bytes[ctx].look(word);
                 *b = byte as u8;
+                ctx = byte_class(*b);
                 word >>= len;
                 used += len;
             }
@@ -776,7 +861,7 @@ mod tests {
             tokens: &[],
         };
         let mut w = DictWriter::default();
-        w.write(&entries, &[0; CLASSES]);
+        w.write(&entries, &[0; CLASSES], &[]);
         let (books, rest) = DictBooks::load(&w.books).unwrap();
         assert!(rest.is_empty());
         let leaves = w.leaves.bytes().to_vec();

@@ -8,6 +8,7 @@ mod pack;
 mod part;
 mod query;
 mod read;
+mod routing;
 mod sha;
 mod store;
 mod tables;

@@ -259,6 +259,20 @@ impl Huffman {
 pub struct Decoder(Box<[u16; 1 << MAX_CODE]>, Huffman);
 
 impl Decoder {
+    /// Splits off the serialized bytes of one Huffman book without building its table.
+    pub fn split(data: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (n, rest) = data.split_at_checked(2)?;
+        let n = u16::from_le_bytes([n[0], n[1]]) as usize;
+        if n > 256 {
+            return None;
+        }
+        let len = 2 + n.div_ceil(2);
+        if rest.len() < n.div_ceil(2) {
+            return None;
+        }
+        data.split_at_checked(len)
+    }
+
     /// Reads what [`Huffman::save`] wrote and returns the rest.
     pub fn load(data: &[u8]) -> Option<(Self, &[u8])> {
         let (n, data) = data.split_at_checked(2)?;
@@ -286,6 +300,7 @@ impl Decoder {
     }
 
     /// Code and length of a symbol.
+    #[allow(dead_code)]
     pub fn code(&self, symbol: usize) -> Option<(u64, u32)> {
         (self.1.lengths.get(symbol).copied()? > 0).then(|| self.1.code(symbol))
     }
@@ -413,96 +428,6 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// A bit string that is searched for at any bit position.
-pub struct Pattern {
-    /// The first bits, shifted to each place in a byte.
-    masks: [u32; 8],
-    bits: [u32; 8],
-    len: u32,
-}
-
-impl Pattern {
-    /// Uses up to 25 bits, so that four bytes hold them at any shift.
-    pub fn new(bits: u64, len: u32) -> Self {
-        let len = len.min(25);
-        let mask = (1 << len) - 1;
-        let at = |v: u32| std::array::from_fn(|i| v << i);
-        Self {
-            masks: at(mask),
-            bits: at(bits as u32 & mask),
-            len,
-        }
-    }
-
-    /// First position from bit `from` on, and before `to`, where the bits are found.
-    pub fn find(&self, data: &[u8], from: usize, to: usize) -> Option<usize> {
-        let to = to.min((data.len() * 8 + 1).saturating_sub(self.len as usize));
-        let mut at = from / 8;
-        while at * 8 < to {
-            at = self.skip(data, at);
-            let reader = BitReader::new(data, at * 8);
-            let word = reader.peek();
-            for i in 0..8 {
-                let p = at * 8 + i;
-                if word as u32 & self.masks[i] == self.bits[i] && p >= from && p < to {
-                    return Some(p);
-                }
-            }
-            at += 1;
-        }
-        None
-    }
-
-    /// Skips bytes where the pattern does not start.
-    fn skip(&self, data: &[u8], at: usize) -> usize {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::*;
-            #[target_feature(enable = "avx2")]
-            fn wide(p: &Pattern, data: &[u8], mut at: usize) -> usize {
-                while let Some(chunk) = data.get(at..).and_then(|d| d.first_chunk::<35>()) {
-                    // Four loads put every byte at the start of a lane once.
-                    let load = |o: usize| {
-                        let q = |i: usize| {
-                            let i = o + i * 8;
-                            i64::from_le_bytes(chunk[i..i + 8].try_into().expect("8 bytes"))
-                        };
-                        _mm256_setr_epi64x(q(0), q(1), q(2), q(3))
-                    };
-                    let v = [load(0), load(1), load(2), load(3)];
-                    let mut found = [_mm256_setzero_si256(); 4];
-                    for (&mask, &bits) in p.masks.iter().zip(&p.bits) {
-                        let (mask, bits) = (
-                            _mm256_set1_epi32(mask as i32),
-                            _mm256_set1_epi32(bits as i32),
-                        );
-                        for (found, v) in found.iter_mut().zip(v) {
-                            *found = _mm256_or_si256(
-                                *found,
-                                _mm256_cmpeq_epi32(_mm256_and_si256(v, mask), bits),
-                            );
-                        }
-                    }
-                    let lanes = found.map(|f| _mm256_movemask_epi8(f) as u32);
-                    if lanes.iter().any(|&l| l > 0) {
-                        // The lowest byte over all four loads comes first.
-                        let first = lanes.iter().enumerate().filter(|(_, &l)| l > 0);
-                        let first = first.map(|(i, l)| i + l.trailing_zeros() as usize);
-                        return at + first.min().unwrap_or_default();
-                    }
-                    at += 32;
-                }
-                at
-            }
-            if is_x86_feature_detected!("avx2") {
-                // SAFETY: the CPU has AVX2, the only requirement of this safe function.
-                return unsafe { wide(self, data, at) };
-            }
-        }
-        at
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,35 +491,6 @@ mod tests {
         assert_eq!(Fields(&[5, 1]).bytes(), None);
         for v in [0, 1, -1, i64::MIN, i64::MAX] {
             assert_eq!(unzigzag(zigzag(v)), v);
-        }
-    }
-
-    #[test]
-    fn patterns_are_found_at_any_bit() {
-        let mut seed = 1u64;
-        let mut data = vec![0; 300];
-        for b in &mut data {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            *b = (seed >> 60) as u8 * 17;
-        }
-        let bit = |i: usize| data[i / 8] >> (i % 8) & 1;
-        for len in [9, 14, 25, 40] {
-            for start in (0..2300).step_by(7) {
-                let bits = (0..len)
-                    .rev()
-                    .fold(0, |v, i| v << 1 | u64::from(bit(start + i)));
-                let pattern = Pattern::new(bits, len as u32);
-                let used = len.min(25);
-                for from in [0, start / 2, start, start + 1] {
-                    let same = |&p: &usize| (0..used).all(|i| bit(p + i) == bit(start + i));
-                    let want = (from..2401 - used).find(same);
-                    assert_eq!(pattern.find(&data, from, 9999), want);
-                    assert_eq!(
-                        pattern.find(&data, from, start),
-                        want.filter(|&p| p < start)
-                    );
-                }
-            }
         }
     }
 }

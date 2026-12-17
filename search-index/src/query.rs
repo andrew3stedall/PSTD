@@ -4,6 +4,7 @@ use crate::{
     flow::{lock, parallel},
     part::*,
     read::*,
+    routing::{FilterKind, RoutingPack},
     store::{Manifest, LEMMAS},
     text::{folded, split},
     Res,
@@ -18,7 +19,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, BufWriter, Write},
     path::Path,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 
 // Parsing --------------------------------------------------------------------
@@ -528,47 +529,90 @@ impl Filter {
                 Ok(Some(Self::Words(base, out)))
             }
             Clause::Near { words, gaps, extra } => {
-                let mut terms: Vec<Term> = vec![];
-                let mut order = vec![];
-                for (i, word) in words.iter().enumerate() {
-                    let known = words[..i].iter().position(|w| w == word);
-                    if let Some(first) = known {
-                        order.push(order[first]);
-                        continue;
+                let books = part.books()?;
+                let top_slots: Vec<Option<usize>> =
+                    words.iter().map(|w| books.top_slot(w.as_bytes())).collect();
+                let reach_of = |i: usize| -> u32 {
+                    if i == 0 {
+                        0
+                    } else {
+                        ((i as u64)
+                            .saturating_add(*extra)
+                            .saturating_add(WINDOW as u64 - 1)
+                            / WINDOW as u64)
+                            .min(u32::MAX.into()) as u32
                     }
-                    let Some(found) = part.find_word(word.as_bytes(), reads)? else {
-                        return Ok(None);
-                    };
-                    // An occurrence starting in window w has this word at most `reach`
-                    // windows later.
-                    let reach = (i as u64)
-                        .saturating_add(*extra)
-                        .saturating_add(WINDOW as u64 - 1)
-                        / WINDOW as u64;
-                    order.push(terms.len());
-                    terms.push(Term {
-                        cursor: part.cursor(&found, true, windows, reads)?,
-                        reach: if i == 0 {
-                            0
-                        } else {
-                            reach.min(u32::MAX.into()) as u32
-                        },
-                        word: word.clone(),
-                        found,
-                    });
+                };
+                let mut cursors: Vec<(Cursor, u32)> = vec![];
+                let mut covered = vec![false; words.len()];
+                let mut exact_from_cursors = false;
+                if *extra == 0 && words.len() >= 2 {
+                    let plain_two = words.len() == 2
+                        && gaps.as_deref() == Some(&[vec![], b" ".to_vec(), vec![]][..]);
+                    for i in 0..words.len() - 1 {
+                        if let (Some(s0), Some(s1)) = (top_slots[i], top_slots[i + 1]) {
+                            let Some(c) = part.bigram_cursor(s0, s1, reads)? else {
+                                return Ok(None);
+                            };
+                            cursors.push((c, reach_of(i)));
+                            covered[i] = true;
+                            covered[i + 1] = true;
+                            if plain_two {
+                                exact_from_cursors = true;
+                            }
+                        }
+                    }
                 }
-                let mut rank: Vec<usize> = (0..terms.len()).collect();
-                rank.sort_by_key(|&i| terms[i].cursor.count);
+                let mut word_refs: Vec<WordRef> = vec![];
+                let mut order = Vec::with_capacity(words.len());
+                for (i, word) in words.iter().enumerate() {
+                    let wi = if let Some(first) = words[..i].iter().position(|w| w == word) {
+                        order[first]
+                    } else {
+                        let wi = word_refs.len();
+                        let (direct_code, found) = if let Some(slot) = top_slots[i] {
+                            (Some(books.top_words[slot].code), None)
+                        } else {
+                            let Some(found) = part.find_word(word.as_bytes(), reads)? else {
+                                return Ok(None);
+                            };
+                            (found.direct_code, Some(found))
+                        };
+                        word_refs.push(WordRef {
+                            word: word.clone(),
+                            direct_code,
+                            found,
+                            opened: false,
+                        });
+                        wi
+                    };
+                    order.push(wi);
+                    if !covered[i] && !word_refs[wi].opened {
+                        let wref = &mut word_refs[wi];
+                        let cursor = if let Some(found) = &wref.found {
+                            part.cursor(found, true, windows, reads)?
+                        } else {
+                            let Some(found) = part.find_word(word.as_bytes(), reads)? else {
+                                return Ok(None);
+                            };
+                            part.cursor(&found, true, windows, reads)?
+                        };
+                        cursors.push((cursor, reach_of(i)));
+                        wref.opened = true;
+                    }
+                }
+                cursors.sort_by_key(|(c, _)| c.count);
                 let span = (words.len() as u64).saturating_add(*extra);
                 Ok(Some(Self::Near(Box::new(Near {
                     base,
-                    terms,
-                    rank,
+                    cursors,
+                    exact_from_cursors,
+                    last_at: (u32::MAX, 0),
+                    words: word_refs,
                     order,
                     gaps: gaps.clone(),
                     span,
                     codes: vec![],
-                    phrase: None,
                     text: TextReader::new(),
                     ids: vec![],
                     block: None,
@@ -595,23 +639,29 @@ impl Filter {
         match self {
             Self::Units(c) => total(c),
             Self::Words(_, groups) => total(&groups[0]),
-            Self::Near(n) => n.terms[n.rank[0]].cursor.count.into(),
+            Self::Near(n) => n.cursors[0].0.count.into(),
             Self::Files(f) => f[0].estimate(),
         }
     }
 
-    /// Whether the filter reads text. It is then asked about single units, not for the
-    /// next one that passes.
-    fn reads_text(&self) -> bool {
+    /// Whether the filter requires a separate text verification pass after cursor alignment.
+    fn needs_verify(&self) -> bool {
         match self {
-            Self::Near(_) => true,
-            Self::Files(f) => f.iter().any(Self::reads_text),
+            Self::Near(n) => !n.exact_from_cursors,
             _ => false,
         }
     }
 
-    /// First unit from `from` up to `limit`, exclusive, that passes.
-    fn next(&mut self, view: View, from: u32, limit: u32) -> Res<Option<u32>> {
+    /// Whether advancing this filter may itself read text (only nested `Files` with unverified `Near`).
+    fn scans_text(&self) -> bool {
+        match self {
+            Self::Files(f) => f.iter().any(|x| x.needs_verify() || x.scans_text()),
+            _ => false,
+        }
+    }
+
+    /// First candidate unit from `from` up to `limit`, exclusive, using only posting lists.
+    fn seek_candidate(&mut self, view: View, from: u32, limit: u32) -> Res<Option<u32>> {
         match self {
             Self::Units(cursors) => Ok(seek(cursors, from)?.filter(|&v| v < limit)),
             Self::Words(base, groups) => {
@@ -634,7 +684,7 @@ impl Filter {
                     return Ok(Some(source - *base));
                 }
             }
-            Self::Near(near) => near.next(view, from, limit),
+            Self::Near(near) => near.seek_candidate(view, from, limit),
             Self::Files(filters) => {
                 let docs = view.part.docs(view.reads)?;
                 let (a, b) = (
@@ -644,6 +694,14 @@ impl Filter {
                 let found = all(filters, view, a, b)?;
                 Ok(found.map(|a| docs.attachments.partition_point(|&x| x <= a) as u32 - 1))
             }
+        }
+    }
+
+    /// Verifies text/separators for a single candidate unit that passed all posting filters.
+    fn verify(&mut self, view: View, unit: u32) -> Res<bool> {
+        match self {
+            Self::Near(near) if !near.exact_from_cursors => near.verify(view, unit),
+            _ => Ok(true),
         }
     }
 }
@@ -659,22 +717,23 @@ fn source_of(windows: &[u32], from: u32, w: u32) -> u32 {
     (from + step / 2 + part.partition_point(|&x| x <= w)) as u32 - 1
 }
 
-/// Cheapest first, those that read text last unless they are the most selective.
+/// Cheapest first, placing nested text-scanning `Files` last unless most selective.
 fn arrange(filters: &mut [Filter]) {
     filters.sort_by_key(Filter::estimate);
     if let Some((_, rest)) = filters.split_first_mut() {
-        rest.sort_by_key(|f| (f.reads_text(), f.estimate()));
+        rest.sort_by_key(|f| (f.scans_text(), f.estimate()));
     }
 }
 
 /// First unit from `from` up to `limit` that passes all filters.
+/// All posting/cursor filters leapfrog before any `Near` filter reads `Text` or `Gaps`.
 fn all(filters: &mut [Filter], view: View, from: u32, limit: u32) -> Res<Option<u32>> {
     let mut unit = from;
     'next: while unit < limit {
         for (i, f) in filters.iter_mut().enumerate() {
-            let single = i > 0 && f.reads_text();
+            let single = i > 0 && f.scans_text();
             let end = if single { unit + 1 } else { limit };
-            match f.next(view, unit, end)? {
+            match f.seek_candidate(view, unit, end)? {
                 Some(u) if u == unit => {}
                 Some(u) if i == 0 => unit = u,
                 Some(u) => {
@@ -688,139 +747,129 @@ fn all(filters: &mut [Filter], view: View, from: u32, limit: u32) -> Res<Option<
                 None => return Ok(None),
             }
         }
+        for f in filters.iter_mut() {
+            if f.needs_verify() && !f.verify(view, unit)? {
+                unit += 1;
+                continue 'next;
+            }
+        }
         return Ok(Some(unit));
     }
     Ok(None)
 }
 
-struct Term {
-    cursor: Cursor,
-    reach: u32,
+struct WordRef {
     word: String,
-    found: Found,
+    direct_code: Option<u32>,
+    found: Option<Found>,
+    opened: bool,
 }
 
 /// A phrase or ordered clause.
 struct Near {
     base: u32,
-    /// Each distinct word at its first place in the clause.
-    terms: Vec<Term>,
-    /// Terms, rarest first.
-    rank: Vec<usize>,
-    /// Term at each place in the clause.
+    /// Window cursors (bigrams and/or unigrams) with their reach, rarest first.
+    cursors: Vec<(Cursor, u32)>,
+    /// True when a single plain-space bigram cursor is already exact (2-word top-32 phrase).
+    exact_from_cursors: bool,
+    /// `(source, window)` of the last candidate found by `seek_candidate`.
+    last_at: (u32, u32),
+    /// Each distinct word of the clause, for resolving text codes lazily.
+    words: Vec<WordRef>,
+    /// Word index at each place in the clause.
     order: Vec<usize>,
     gaps: Option<Vec<Vec<u8>>>,
     /// Most words from the first to the last one.
     span: u64,
     /// Numbers of the clause's words in the text code, once needed.
     codes: Vec<u32>,
-    /// The codes of a phrase whose words are too common to look for through postings.
-    phrase: Option<Phrase>,
     text: TextReader,
     ids: Vec<u32>,
     /// The last block of separators read.
     block: Option<(u32, Vec<(u32, u32)>)>,
 }
 
-/// A phrase whose words all occur in more than one in this many windows is searched in
-/// the encoded text if its code has the second number of bits.
-const SPARSE: f64 = 2.0;
-const LONG_CODE: u32 = 14;
 /// With a longer reach than this many windows, the whole source is checked at once.
 const FAR: u64 = 8;
 
 impl Near {
-    fn next(&mut self, view: View, from: u32, limit: u32) -> Res<Option<u32>> {
-        self.prepare(view)?;
-        if self.phrase.is_some() {
-            return self.scan(view, from, limit);
+    /// Finds the next window in `at..end` where all cursors align.
+    fn next_window(&mut self, mut at: u32, end: u32) -> Res<Option<u32>> {
+        if self.exact_from_cursors {
+            return Ok(self.cursors[0]
+                .0
+                .seek_plain(at)
+                .ok_or_else(damaged)?
+                .filter(|&w| w < end));
         }
-        let windows = &view.part.sources(view.reads)?.windows;
-        let end = windows[(self.base + limit) as usize];
-        let mut source = self.base + from;
-        let mut at = windows[source as usize];
-        // `at` moves to the next window where a match can start.
         'next: while at < end {
-            for &i in &self.rank {
-                let term = &mut self.terms[i];
-                let Some(w) = term
-                    .cursor
-                    .seek(at)
-                    .ok_or_else(damaged)?
-                    .filter(|&w| w < end)
-                else {
+            for (cursor, reach) in &mut self.cursors {
+                let Some(w) = cursor.seek(at).ok_or_else(damaged)?.filter(|&w| w < end) else {
                     return Ok(None);
                 };
-                let first = if i == 0 {
-                    w
-                } else {
-                    w.saturating_sub(term.reach)
-                };
+                let first = w.saturating_sub(*reach);
                 if first > at {
                     at = first;
                     continue 'next;
                 }
             }
-            source = source_of(windows, source, at);
-            let (found, whole) = self.check(view, source, at)?;
-            if found {
-                return Ok(Some(source - self.base));
-            }
-            at = if whole {
-                windows[source as usize + 1]
-            } else {
-                at + 1
-            };
+            return Ok(Some(at));
         }
         Ok(None)
     }
 
-    /// Looks up the codes of the words and decides how to search.
+    fn seek_candidate(&mut self, view: View, from: u32, limit: u32) -> Res<Option<u32>> {
+        let windows = &view.part.sources(view.reads)?.windows;
+        let end = windows[(self.base + limit) as usize];
+        let source = self.base + from;
+        let Some(at) = self.next_window(windows[source as usize], end)? else {
+            return Ok(None);
+        };
+        let found = source_of(windows, source, at);
+        self.last_at = (found, at);
+        Ok(Some(found - self.base))
+    }
+
+    fn verify(&mut self, view: View, unit: u32) -> Res<bool> {
+        let source = self.base + unit;
+        let windows = &view.part.sources(view.reads)?.windows;
+        let (start_w, end_w) = (windows[source as usize], windows[source as usize + 1]);
+        let mut at = if self.last_at.0 == source && self.last_at.1 >= start_w {
+            self.last_at.1
+        } else {
+            start_w
+        };
+        while let Some(w) = self.next_window(at, end_w)? {
+            self.prepare(view)?;
+            let (found, whole) = self.check(view, source, w)?;
+            if found {
+                return Ok(true);
+            }
+            if whole {
+                return Ok(false);
+            }
+            at = w + 1;
+        }
+        Ok(false)
+    }
+
+    /// Looks up the text codes of the words once a candidate window actually matches.
     fn prepare(&mut self, View { part, reads }: View) -> Res<()> {
         if !self.codes.is_empty() {
             return Ok(());
         }
-        let codes = self
-            .terms
-            .iter()
-            .map(|t| part.code(t.word.as_bytes(), &t.found, reads));
-        let codes = codes.collect::<Res<Vec<u32>>>()?;
-        self.codes = self.order.iter().map(|&i| codes[i]).collect();
-        let windows = f64::from(part.counts().windows);
-        let common: f64 = self
-            .terms
-            .iter()
-            .map(|t| f64::from(t.cursor.count) / windows)
-            .product();
-        if self.gaps.is_some() && common * SPARSE > 1.0 {
-            let phrase = Phrase::new(part, &self.codes)?;
-            self.phrase = Some(phrase).filter(|p| p.bits() >= LONG_CODE);
-        }
-        Ok(())
-    }
-
-    /// Like `next`, but goes through the encoded text.
-    fn scan(&mut self, view: View, from: u32, limit: u32) -> Res<Option<u32>> {
-        let View { part, reads } = view;
-        let words = &part.sources(reads)?.words;
-        let end = words[(self.base + limit) as usize];
-        let mut source = self.base + from;
-        let mut at = words[source as usize];
-        while let Some(phrase) = &self.phrase {
-            let Some(word) = self.text.find(part, at..end, phrase, reads)? else {
-                break;
-            };
-            source = source_of(words, source, word);
-            let (first, last) = (words[source as usize], words[source as usize + 1]);
-            let behind = word + self.codes.len() as u32;
-            if behind <= last
-                && self.separators(view, word + source, (word == first, behind == last))?
-            {
-                return Ok(Some(source - self.base));
+        let mut codes = Vec::with_capacity(self.words.len());
+        for w in &self.words {
+            if let Some(c) = w.direct_code {
+                codes.push(c);
+            } else if let Some(found) = &w.found {
+                codes.push(part.code(w.word.as_bytes(), found, reads)?);
+            } else {
+                return Err(damaged());
             }
-            at = word + 1;
         }
-        Ok(None)
+        self.codes = self.order.iter().map(|&i| codes[i]).collect();
+        Ok(())
     }
 
     /// Whether a match starts in window `at` of a source. The second result tells that
@@ -828,10 +877,9 @@ impl Near {
     fn check(&mut self, view: View, source: u32, at: u32) -> Res<(bool, bool)> {
         let View { part, reads } = view;
         let sources = part.sources(reads)?;
-        let (start, end) = (
-            sources.words[source as usize],
-            sources.words[source as usize + 1],
-        );
+        let start = sources.text_start[source as usize];
+        let end = start + sources.text_len[source as usize];
+        let gap_start = sources.gap_start[source as usize];
         let whole = self.span > FAR * WINDOW as u64;
         let range = if whole {
             start..end
@@ -849,7 +897,7 @@ impl Near {
             if self.ids[i] == self.codes[0] && self.ids[i..i + n] == self.codes {
                 let word = first + i as u32;
                 let ends = (word == start, word + n as u32 == end);
-                if self.separators(view, word + source, ends)? {
+                if self.separators(view, gap_start + (word - start), ends)? {
                     return Ok((true, whole));
                 }
             }
@@ -962,11 +1010,18 @@ struct Answer {
     stats: Stats,
 }
 
+struct RoutingSlot {
+    pack_index: usize,
+    parts: Vec<Option<usize>>,
+    open: OnceLock<(RoutingPack, u64, u64)>,
+}
+
 struct Index<'a> {
     root: &'a Path,
     manifest: Manifest,
     shelf: Shelf<Part>,
     cache: Arc<PageCache>,
+    routings: Vec<RoutingSlot>,
     /// Parts by their newest message.
     order: Vec<usize>,
 }
@@ -981,10 +1036,162 @@ impl Index<'_> {
         Ok(part)
     }
 
+    fn open_routing<'a>(&'a self, slot: &'a RoutingSlot, reads: &Reads) -> Res<&'a RoutingPack> {
+        let (pack, count, bytes) = match slot.open.get() {
+            Some(v) => v,
+            None => {
+                let own = Reads::default();
+                let opened = self.manifest.open_routing(
+                    self.root,
+                    slot.pack_index,
+                    Some(self.cache.clone()),
+                    &own,
+                )?;
+                slot.open
+                    .get_or_init(|| (opened, own.count.get(), own.bytes.get()))
+            }
+        };
+        reads.add(*count, *bytes);
+        Ok(pack)
+    }
+
+    /// Computes which parts survive the query's routing Bloom filters (facets first, then words).
+    fn route(&self, q: &Query, in_range: &[bool], reads: &Reads) -> Res<Vec<bool>> {
+        let mut allowed = in_range.to_vec();
+        if self.routings.is_empty() || !allowed.iter().any(|&a| a) {
+            return Ok(allowed);
+        }
+        let has_facets =
+            !q.facets.is_empty() || q.files.as_ref().is_some_and(|f| !f.facets.is_empty());
+        let has_words = !q.text.is_empty() || q.files.as_ref().is_some_and(|f| !f.text.is_empty());
+        if !has_facets && !has_words {
+            return Ok(allowed);
+        }
+        for slot in &self.routings {
+            let mut mask = 0u64;
+            for (s, maybe_idx) in slot.parts.iter().enumerate() {
+                if let Some(idx) = maybe_idx {
+                    if allowed[*idx] {
+                        mask |= 1u64 << s;
+                    }
+                }
+            }
+            if mask == 0 {
+                continue;
+            }
+            let rpack = self.open_routing(slot, reads)?;
+            // Check facet filters first (higher selectivity, tiny filter).
+            for group in &q.facets {
+                let mut gmask = 0u64;
+                for name in group {
+                    gmask |= rpack.may_have(FilterKind::Facet, name, reads)?;
+                    if (gmask & mask) == mask {
+                        break;
+                    }
+                }
+                mask &= gmask;
+                if mask == 0 {
+                    break;
+                }
+            }
+            if mask != 0 {
+                if let Some(files) = &q.files {
+                    for name in &files.facets {
+                        mask &= rpack.may_have(FilterKind::Facet, name, reads)?;
+                        if mask == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if mask != 0 && has_words {
+                let check_clause = |clause: &Clause, mask: &mut u64| -> Res<()> {
+                    match clause {
+                        Clause::All(groups) => {
+                            for group in groups {
+                                let mut gmask = 0u64;
+                                for w in group {
+                                    gmask |=
+                                        rpack.may_have(FilterKind::Word, w.as_bytes(), reads)?;
+                                    if (gmask & *mask) == *mask {
+                                        break;
+                                    }
+                                }
+                                *mask &= gmask;
+                                if *mask == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        Clause::Near { words, .. } => {
+                            for (i, w) in words.iter().enumerate() {
+                                if words[..i].iter().any(|prev| prev == w) {
+                                    continue;
+                                }
+                                *mask &= rpack.may_have(FilterKind::Word, w.as_bytes(), reads)?;
+                                if *mask == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                for (_, c) in &q.text {
+                    check_clause(c, &mut mask)?;
+                    if mask == 0 {
+                        break;
+                    }
+                }
+                if mask != 0 {
+                    if let Some(files) = &q.files {
+                        for (_, c) in &files.text {
+                            check_clause(c, &mut mask)?;
+                            if mask == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            for (s, maybe_idx) in slot.parts.iter().enumerate() {
+                if let Some(idx) = maybe_idx {
+                    if (mask >> s) & 1 == 0 {
+                        allowed[*idx] = false;
+                    }
+                }
+            }
+        }
+        Ok(allowed)
+    }
+
     fn search(&self, q: &Query) -> Res<Answer> {
         let reads = Reads::default();
+        let part_count = self.manifest.part_count();
+        let mut in_range = vec![false; part_count];
+        for &i in &self.order {
+            let Some(entry) = &self.manifest.packs[i].part else {
+                continue;
+            };
+            if let Some((from, before)) = q.range {
+                let Some(newest) = entry.newest else {
+                    break;
+                };
+                let late = before
+                    .zip(entry.oldest)
+                    .is_some_and(|(b, oldest)| oldest >= b);
+                if late || from.is_some_and(|f| newest < f) {
+                    continue;
+                }
+            }
+            in_range[i] = true;
+        }
+        let allowed = self.route(q, &in_range, &reads)?;
         let mut found: Vec<Candidate> = vec![];
         for &i in &self.order {
+            if !allowed[i] {
+                continue;
+            }
             let Some(entry) = &self.manifest.packs[i].part else {
                 continue;
             };
@@ -992,18 +1199,6 @@ impl Index<'_> {
             let cutoff = found.get(q.limit - 1).map(|c| c.age);
             if cutoff.is_some_and(|c| age(entry.newest) > c) {
                 break;
-            }
-            if let Some((from, before)) = q.range {
-                let (Some(newest), Some(_)) = (entry.newest, Some(())) else {
-                    break;
-                };
-                // `oldest` is missing when the part has messages without a time.
-                let late = before
-                    .zip(entry.oldest)
-                    .is_some_and(|(b, oldest)| oldest >= b);
-                if late || from.is_some_and(|f| newest < f) {
-                    continue;
-                }
             }
             let part = self.open(i, &reads)?;
             self.search_part(
@@ -1235,12 +1430,21 @@ pub fn run(root: &Path, digest: &str, queries: &Path) -> Res<()> {
             .as_ref()
             .is_some_and(|p| p.live() > 0)
     };
-    let mut order: Vec<usize> = (0..manifest.packs.len()).filter(live).collect();
+    let mut order: Vec<usize> = (0..manifest.part_count()).filter(live).collect();
     order.sort_by_key(|&i| newest(i));
+    let routings = manifest
+        .routings()
+        .map(|(pack_index, _, r)| RoutingSlot {
+            pack_index,
+            parts: r.parts.clone(),
+            open: OnceLock::new(),
+        })
+        .collect();
     let index = Index {
         root,
-        shelf: Shelf::new(manifest.packs.len()),
+        shelf: Shelf::new(manifest.part_count()),
         cache: Arc::new(PageCache::default()),
+        routings,
         order,
         manifest,
     };
@@ -1285,7 +1489,7 @@ struct Rows {
 pub fn list(root: &Path, digest: &str) -> Res<()> {
     const BLOCKS: usize = 4;
     let manifest = Manifest::load(root, digest)?;
-    let n = manifest.packs.len() - 1;
+    let n = manifest.part_count();
     let shelf = Shelf::new(n);
     let mut parts: Vec<Rows> = (0..n).map(|_| Rows::default()).collect();
     let mut heap = BinaryHeap::new();
