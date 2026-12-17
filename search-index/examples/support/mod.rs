@@ -90,14 +90,14 @@ impl From<i64> for Cell {
 }
 
 pub struct Table {
-    columns: &'static Columns,
+    columns: Vec<(&'static str, bool)>,
     writer: SerializedFileWriter<BufWriter<File>>,
     rows: Vec<Vec<Cell>>,
     bytes: usize,
     total: usize,
 }
 impl Table {
-    pub fn create(path: &Path, columns: &'static Columns) -> Result<Self> {
+    pub fn create(path: &Path, columns: &Columns) -> Result<Self> {
         let fields: String = columns
             .iter()
             .map(|(name, text)| match text {
@@ -111,7 +111,7 @@ impl Table {
             .build();
         let file = BufWriter::new(File::create(path)?);
         Ok(Self {
-            columns,
+            columns: columns.to_vec(),
             writer: SerializedFileWriter::new(file, schema, Arc::new(props))?,
             rows: vec![],
             bytes: 0,

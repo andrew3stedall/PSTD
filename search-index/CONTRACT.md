@@ -26,8 +26,9 @@ Each of the four entries has `path`, `rows`, `bytes` and `sha256`. `kind` is
 `work_count` is the total number of head rows.
 
 Columns are read by name. Strings are UTF-8 BYTE_ARRAY. Integers are INT32 or
-INT64. Columns are OPTIONAL in Parquet. Only those marked `?` may hold nulls.
-Extra columns are ignored.
+INT64. Pages are uncompressed or Snappy. Columns may be OPTIONAL in Parquet. Only those
+marked `?` may hold nulls. Extra columns are ignored. A column of another type is an
+error, also in an empty table.
 
 | Table | Columns | Order |
 |---|---|---|
@@ -161,7 +162,7 @@ in order. All given filters must hold.
 | limit | 1 to 50, default 50 |
 
 Addresses compare exactly, except that the domain part is lowercased. A message with
-no sent time never matches a date_range.
+no sent time never matches a date_range. Digits beyond microseconds count.
 
 A text clause has exactly one of:
 
@@ -195,7 +196,7 @@ else an empty string. `matched_attachments` lists, in key order, every attachmen
 attachment clause, and is empty without one. `stats` counts range reads of packs.
 
 Bad queries give `{"error":{"code":C,"message":"..."}}` and the command goes on.
-Codes: `invalid_query` (unknown key or mode, empty list or clause, no filter, no words
+Codes: `invalid_query` (unknown or repeated key, unknown mode, empty list or clause, no filter, no words
 in ordered, all or broad, time without offset, language other than en) and
 `unsupported_query` (a phrase with no word in it). Nothing is silently relaxed.
 

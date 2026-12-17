@@ -1,0 +1,1382 @@
+//! The reference reader: parses queries, searches parts newest first, prints hits.
+use crate::{
+    bits::Fields,
+    flow::{lock, parallel},
+    part::*,
+    read::*,
+    store::{Manifest, LEMMAS},
+    text::{folded, split},
+    Res,
+};
+use serde::{
+    de::{Error as _, MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, BinaryHeap, HashMap},
+    fs::File,
+    io::{BufRead, BufReader, BufWriter, Write},
+    path::Path,
+    sync::{Arc, LazyLock, Mutex},
+};
+
+// Parsing --------------------------------------------------------------------
+
+/// A JSON value. Unlike other parsers it does not drop repeated keys silently.
+enum Json {
+    Text(String),
+    Whole(u64),
+    True,
+    List(Vec<Json>),
+    Object(Vec<(String, Json)>),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Json {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Json;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Json, E> {
+                Ok(Json::Text(v.into()))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Json, E> {
+                Ok(Json::Whole(v))
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Json, E> {
+                Ok(if v { Json::True } else { Json::Other })
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Json, E> {
+                Ok(Json::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Json, E> {
+                Ok(Json::Other)
+            }
+            fn visit_unit<E>(self) -> Result<Json, E> {
+                Ok(Json::Other)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Json, A::Error> {
+                let mut out = vec![];
+                while let Some(v) = a.next_element()? {
+                    out.push(v);
+                }
+                Ok(Json::List(out))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Json, A::Error> {
+                let mut out: Vec<(String, Json)> = vec![];
+                while let Some((k, v)) = a.next_entry()? {
+                    if out.iter().any(|o| o.0 == k) {
+                        return Err(A::Error::custom("a key is repeated"));
+                    }
+                    out.push((k, v));
+                }
+                Ok(Json::Object(out))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Why a query is refused.
+enum Refusal {
+    Invalid(String),
+    Unsupported(String),
+}
+
+type Parsed<T> = Result<T, Refusal>;
+
+fn invalid<T>(message: impl Into<String>) -> Parsed<T> {
+    Err(Refusal::Invalid(message.into()))
+}
+
+/// Words that must occur in one source.
+enum Clause {
+    /// One word of every group.
+    All(Vec<Vec<String>>),
+    /// Words in order with at most `extra` others between them. A phrase also fixes the
+    /// text before, between and after them.
+    Near {
+        words: Vec<String>,
+        gaps: Option<Vec<Vec<u8>>>,
+        extra: u64,
+    },
+}
+
+#[derive(Default)]
+struct Query {
+    /// Facets of which one must hold, for each filter.
+    facets: Vec<Vec<Vec<u8>>>,
+    /// Time range from inclusive, before exclusive.
+    range: Option<(Option<i64>, Option<i64>)>,
+    /// Field and clause.
+    text: Vec<(usize, Clause)>,
+    files: Option<Files>,
+    limit: usize,
+}
+
+/// Conditions for one attachment.
+#[derive(Default)]
+struct Files {
+    facets: Vec<Vec<u8>>,
+    text: Vec<(usize, Clause)>,
+}
+
+fn facet(kind: u8, value: &str) -> Vec<u8> {
+    [&[kind], value.as_bytes()].concat()
+}
+
+fn strings<'a>(name: &str, v: &'a Json) -> Parsed<Vec<&'a str>> {
+    let Json::List(list) = v else {
+        return invalid(format!("{name} must be a list"));
+    };
+    if list.is_empty() {
+        return invalid(format!("{name} must not be empty"));
+    }
+    let text = |v: &'a Json| match v {
+        Json::Text(s) => Ok(&s[..]),
+        _ => invalid(format!("{name} must hold strings")),
+    };
+    list.iter().map(text).collect()
+}
+
+fn object<'a>(name: &str, v: &'a Json) -> Parsed<&'a [(String, Json)]> {
+    match v {
+        Json::Object(o) if !o.is_empty() => Ok(o),
+        Json::Object(_) => invalid(format!("{name} must not be empty")),
+        _ => invalid(format!("{name} must be an object")),
+    }
+}
+
+fn string<'a>(name: &str, v: &'a Json) -> Parsed<&'a str> {
+    match v {
+        Json::Text(s) => Ok(s),
+        _ => invalid(format!("{name} must be a string")),
+    }
+}
+
+static LEMMA_GROUPS: LazyLock<HashMap<&str, BTreeSet<&str>>> = LazyLock::new(|| {
+    let mut groups: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for line in LEMMAS.lines().filter(|l| !l.starts_with('#')) {
+        for word in line.split_whitespace() {
+            groups
+                .entry(word)
+                .or_default()
+                .extend(line.split_whitespace());
+        }
+    }
+    groups
+});
+
+/// Every word once, so that repeated ones cost nothing.
+fn groups(words: Vec<String>, mode: &str) -> Parsed<Clause> {
+    if words.is_empty() {
+        return invalid(format!("{mode} has no words"));
+    }
+    let words: BTreeSet<String> = words.into_iter().collect();
+    Ok(Clause::All(words.into_iter().map(|w| vec![w]).collect()))
+}
+
+fn clause(mode: &str, v: &Json) -> Parsed<Clause> {
+    match mode {
+        "phrase" => {
+            let (words, gaps) = split(string(mode, v)?);
+            if words.is_empty() {
+                if gaps.iter().all(Vec::is_empty) {
+                    return invalid("phrase is empty");
+                }
+                return Err(Refusal::Unsupported("a phrase needs a word".into()));
+            }
+            if words.len() == 1 && gaps.iter().all(Vec::is_empty) {
+                return groups(words, mode);
+            }
+            Ok(Clause::Near {
+                words,
+                gaps: Some(gaps),
+                extra: 0,
+            })
+        }
+        "ordered" => {
+            let (mut text, mut extra) = (None, 0);
+            for (k, v) in object(mode, v)? {
+                match (&k[..], v) {
+                    ("text", v) => text = Some(string("text", v)?),
+                    ("max_extra_words", Json::Whole(n)) => extra = *n,
+                    ("max_extra_words", _) => {
+                        return invalid("max_extra_words must be a whole number from 0 up")
+                    }
+                    _ => return invalid("ordered has an unknown key"),
+                }
+            }
+            let Some(text) = text else {
+                return invalid("ordered needs text");
+            };
+            let words = split(text).0;
+            match words.len() {
+                0 | 1 => groups(words, mode),
+                _ => Ok(Clause::Near {
+                    words,
+                    gaps: None,
+                    extra,
+                }),
+            }
+        }
+        "all" => groups(
+            strings(mode, v)?
+                .into_iter()
+                .flat_map(|s| split(s).0)
+                .collect(),
+            mode,
+        ),
+        "broad" => {
+            let (mut text, mut language, mut lemma) = (None, false, false);
+            for (k, v) in object(mode, v)? {
+                match (&k[..], v) {
+                    ("text", v) => text = Some(string("text", v)?),
+                    ("language", Json::Text(l)) if l == "en" => language = true,
+                    ("lemma", Json::True) => lemma = true,
+                    ("language", _) => return invalid("language must be en"),
+                    ("lemma", _) => return invalid("lemma must be true"),
+                    _ => return invalid("broad has an unknown key"),
+                }
+            }
+            let (Some(text), true, true) = (text, language, lemma) else {
+                return invalid("broad needs text, language and lemma");
+            };
+            let mut clause = groups(split(text).0, mode)?;
+            if let Clause::All(groups) = &mut clause {
+                for group in groups {
+                    if let Some(same) = LEMMA_GROUPS.get(&group[0][..]) {
+                        *group = same.iter().map(|&w| w.into()).collect();
+                    }
+                }
+            }
+            Ok(clause)
+        }
+        _ => invalid("a text clause has an unknown mode"),
+    }
+}
+
+fn text_clause(name: &str, v: &Json) -> Parsed<Clause> {
+    match object(name, v)? {
+        [(mode, v)] => clause(mode, v),
+        _ => invalid(format!("{name} must have exactly one mode")),
+    }
+}
+
+/// The address with its domain part in lower case.
+fn address(s: &str) -> String {
+    let at = s.rfind('@').map_or(0, |at| at + 1);
+    format!("{}{}", &s[..at], s[at..].to_lowercase())
+}
+
+/// Microseconds since the epoch, rounded up. Stored times are whole, so this keeps the
+/// meaning of both ends of a range.
+fn micros(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    let number = |from: usize, to: usize| -> Option<i64> {
+        let part = b.get(from..to)?;
+        part.iter().all(u8::is_ascii_digit).then_some(())?;
+        Some(part.iter().fold(0, |n, d| n * 10 + i64::from(d - b'0')))
+    };
+    let mark = |at: usize, want: &[u8]| b.get(at).filter(|c| want.contains(c)).map(|_| ());
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    for (at, want) in [
+        (4, b"-" as &[u8]),
+        (7, b"-"),
+        (10, b"Tt "),
+        (13, b":"),
+        (16, b":"),
+    ] {
+        mark(at, want)?;
+    }
+    let leap = year % 4 == 0 && year % 100 != 0 || year % 400 == 0;
+    let days = match month {
+        2 => 28 + i64::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=days).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let (mut at, mut fraction) = (19, 0);
+    if mark(at, b".").is_some() {
+        let len = b[at + 1..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        let digits = &b[at + 1..at + 1 + len];
+        (len > 0).then_some(())?;
+        let kept = digits.iter().chain(b"000000").take(6);
+        fraction = kept.fold(0, |n, d| n * 10 + i64::from(d - b'0'));
+        fraction += i64::from(digits.iter().skip(6).any(|&d| d > b'0'));
+        at += 1 + len;
+    }
+    let offset = match b.get(at)? {
+        b'Z' | b'z' if b.len() == at + 1 => 0,
+        sign @ (b'+' | b'-') if b.len() == at + 6 => {
+            let (h, m) = (number(at + 1, at + 3)?, number(at + 4, at + 6)?);
+            mark(at + 3, b":")?;
+            (h < 24 && m < 60).then_some(())?;
+            (h * 60 + m) * if *sign == b'-' { -60 } else { 60 }
+        }
+        _ => return None,
+    };
+    // Days since 1970-01-01, counting years from March.
+    let (y, m) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days =
+        y * 365 + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (m * 153 + 2) / 5 + day
+            - 719_469;
+    Some((days * 86_400 + hour * 3600 + minute * 60 + second - offset) * 1_000_000 + fraction)
+}
+
+fn files(v: &Json) -> Parsed<Files> {
+    let mut out = Files::default();
+    for (k, v) in object("attachment", v)? {
+        match &k[..] {
+            "content" => out.text.push((CONTENT, text_clause("content", v)?)),
+            "name" => {
+                let mut clauses = 0;
+                for (mode, v) in object("name", v)? {
+                    match &mode[..] {
+                        "exact" => {
+                            let name = folded(string(mode, v)?);
+                            out.facets.push(facet(FACET_BASENAME, &name));
+                        }
+                        "extension" => {
+                            let name = folded(string(mode, v)?);
+                            out.facets.push(facet(FACET_EXTENSION, &name));
+                        }
+                        _ => {
+                            out.text.push((NAME, clause(mode, v)?));
+                            clauses += 1;
+                        }
+                    }
+                }
+                if clauses > 1 {
+                    return invalid("name must have at most one text mode");
+                }
+            }
+            _ => return invalid("attachment has an unknown key"),
+        }
+    }
+    Ok(out)
+}
+
+fn parse(line: &[u8]) -> Parsed<Query> {
+    let Ok(json) = serde_json::from_slice::<Json>(line) else {
+        return invalid("the query is not valid JSON");
+    };
+    let mut q = Query {
+        limit: 50,
+        ..Query::default()
+    };
+    let mut unsupported = None;
+    let mut filters = 0;
+    for (k, v) in object("the query", &json)? {
+        let mut step = || -> Parsed<()> {
+            match &k[..] {
+                "sender" | "recipient" | "cc" | "any_participant" => {
+                    let roles = match &k[..] {
+                        "sender" => 0..1,
+                        "recipient" => 1..2,
+                        "cc" => 2..3,
+                        _ => 0..3,
+                    };
+                    let list = strings(k, v)?
+                        .into_iter()
+                        .map(address)
+                        .collect::<BTreeSet<_>>();
+                    let roles = roles.map(|r| FACET_ROLE + r);
+                    q.facets.push(
+                        roles
+                            .flat_map(|r| list.iter().map(move |a| facet(r, a)))
+                            .collect(),
+                    );
+                }
+                "domain" => {
+                    let (mut exact, mut roles) = (None, 0..3);
+                    for (k, v) in object(k, v)? {
+                        match &k[..] {
+                            "exact" => exact = Some(string(k, v)?.to_lowercase()),
+                            "role" => {
+                                roles = match string(k, v)? {
+                                    "from" => 0..1,
+                                    "to" => 1..2,
+                                    "cc" => 2..3,
+                                    _ => return invalid("role must be from, to or cc"),
+                                }
+                            }
+                            _ => return invalid("domain has an unknown key"),
+                        }
+                    }
+                    let Some(exact) = exact else {
+                        return invalid("domain needs exact");
+                    };
+                    q.facets
+                        .push(roles.map(|r| facet(FACET_DOMAIN + r, &exact)).collect());
+                }
+                "date_range" => {
+                    let (mut from, mut before) = (None, None);
+                    for (k, v) in object(k, v)? {
+                        let Some(t) = micros(string(k, v)?) else {
+                            return invalid("a time must be RFC 3339 with an offset");
+                        };
+                        match &k[..] {
+                            "from" => from = Some(t),
+                            "before" => before = Some(t),
+                            _ => return invalid("date_range has an unknown key"),
+                        }
+                    }
+                    q.range = Some((from, before));
+                }
+                "scopes" => {
+                    let list: BTreeSet<&str> = strings(k, v)?.into_iter().collect();
+                    q.facets
+                        .push(list.into_iter().map(|s| facet(FACET_SCOPE, s)).collect());
+                }
+                "subject" => q.text.push((SUBJECT, text_clause(k, v)?)),
+                "body" => q.text.push((BODY, text_clause(k, v)?)),
+                "attachment" => q.files = Some(files(v)?),
+                "limit" => match v {
+                    Json::Whole(n @ 1..=50) => q.limit = *n as usize,
+                    _ => return invalid("limit must be a whole number from 1 to 50"),
+                },
+                _ => return invalid("the query has an unknown key"),
+            }
+            filters += usize::from(k != "limit");
+            Ok(())
+        };
+        match step() {
+            Err(Refusal::Unsupported(m)) => unsupported = Some(m),
+            other => other?,
+        }
+    }
+    // A query with both kinds of error is invalid.
+    match unsupported {
+        Some(m) => Err(Refusal::Unsupported(m)),
+        None if filters == 0 => invalid("the query has no filter"),
+        None => Ok(q),
+    }
+}
+
+// Searching one part -----------------------------------------------------------
+
+/// A part being searched for one query.
+#[derive(Clone, Copy)]
+struct View<'a> {
+    part: &'a Part,
+    reads: &'a Reads,
+}
+
+/// First value from `v` on in any of the lists.
+fn seek(cursors: &mut [Cursor], v: u32) -> Res<Option<u32>> {
+    let mut least = None;
+    for c in cursors {
+        if let Some(x) = c.seek(v).ok_or_else(damaged)? {
+            least = Some(least.map_or(x, |l: u32| l.min(x)));
+        }
+    }
+    Ok(least)
+}
+
+fn total(cursors: &[Cursor]) -> u64 {
+    cursors.iter().map(|c| u64::from(c.count)).sum()
+}
+
+/// A condition on messages or attachments, both numbered within the part.
+enum Filter {
+    /// Any of these lists.
+    Units(Vec<Cursor>),
+    /// One word of each group in the same source of the field that starts at source `.0`.
+    Words(u32, Vec<Vec<Cursor>>),
+    Near(Box<Near>),
+    /// One attachment of the message meets all conditions.
+    Files(Vec<Filter>),
+}
+
+impl Filter {
+    fn text(view: View, field: usize, clause: &Clause) -> Res<Option<Self>> {
+        let View { part, reads } = view;
+        let base = part.field(field);
+        let windows = part.counts().windows;
+        match clause {
+            Clause::All(groups) => {
+                let mut out = vec![];
+                for group in groups {
+                    let mut cursors = vec![];
+                    for word in group {
+                        if let Some(found) = part.find_word(word.as_bytes(), reads)? {
+                            cursors.push(part.cursor(&found, true, windows, reads)?);
+                        }
+                    }
+                    if cursors.is_empty() {
+                        return Ok(None);
+                    }
+                    out.push(cursors);
+                }
+                out.sort_by_key(|g| total(g));
+                Ok(Some(Self::Words(base, out)))
+            }
+            Clause::Near { words, gaps, extra } => {
+                let mut terms: Vec<Term> = vec![];
+                let mut order = vec![];
+                for (i, word) in words.iter().enumerate() {
+                    let known = words[..i].iter().position(|w| w == word);
+                    if let Some(first) = known {
+                        order.push(order[first]);
+                        continue;
+                    }
+                    let Some(found) = part.find_word(word.as_bytes(), reads)? else {
+                        return Ok(None);
+                    };
+                    // An occurrence starting in window w has this word at most `reach`
+                    // windows later.
+                    let reach = (i as u64)
+                        .saturating_add(*extra)
+                        .saturating_add(WINDOW as u64 - 1)
+                        / WINDOW as u64;
+                    order.push(terms.len());
+                    terms.push(Term {
+                        cursor: part.cursor(&found, true, windows, reads)?,
+                        reach: if i == 0 {
+                            0
+                        } else {
+                            reach.min(u32::MAX.into()) as u32
+                        },
+                        word: word.clone(),
+                        found,
+                    });
+                }
+                let mut rank: Vec<usize> = (0..terms.len()).collect();
+                rank.sort_by_key(|&i| terms[i].cursor.count);
+                let span = (words.len() as u64).saturating_add(*extra);
+                Ok(Some(Self::Near(Box::new(Near {
+                    base,
+                    terms,
+                    rank,
+                    order,
+                    gaps: gaps.clone(),
+                    span,
+                    codes: vec![],
+                    phrase: None,
+                    text: TextReader::new(),
+                    ids: vec![],
+                    block: None,
+                }))))
+            }
+        }
+    }
+
+    fn facets(view: View, names: &[Vec<u8>]) -> Res<Option<Self>> {
+        let View { part, reads } = view;
+        let c = part.counts();
+        let mut cursors = vec![];
+        for name in names {
+            if let Some(found) = part.find_facet(name, reads)? {
+                let universe = facet_universe(name, c.docs, c.attachments);
+                cursors.push(part.cursor(&found, false, universe, reads)?);
+            }
+        }
+        Ok((!cursors.is_empty()).then_some(Self::Units(cursors)))
+    }
+
+    /// At most about this many units pass.
+    fn estimate(&self) -> u64 {
+        match self {
+            Self::Units(c) => total(c),
+            Self::Words(_, groups) => total(&groups[0]),
+            Self::Near(n) => n.terms[n.rank[0]].cursor.count.into(),
+            Self::Files(f) => f[0].estimate(),
+        }
+    }
+
+    /// Whether the filter reads text. It is then asked about single units, not for the
+    /// next one that passes.
+    fn reads_text(&self) -> bool {
+        match self {
+            Self::Near(_) => true,
+            Self::Files(f) => f.iter().any(Self::reads_text),
+            _ => false,
+        }
+    }
+
+    /// First unit from `from` up to `limit`, exclusive, that passes.
+    fn next(&mut self, view: View, from: u32, limit: u32) -> Res<Option<u32>> {
+        match self {
+            Self::Units(cursors) => Ok(seek(cursors, from)?.filter(|&v| v < limit)),
+            Self::Words(base, groups) => {
+                let windows = &view.part.sources(view.reads)?.windows;
+                let end = windows[(*base + limit) as usize];
+                let mut source = *base + from;
+                'next: loop {
+                    for group in groups.iter_mut() {
+                        match seek(group, windows[source as usize])? {
+                            Some(w) if w < end => {
+                                let found = source_of(windows, source, w);
+                                if found > source {
+                                    source = found;
+                                    continue 'next;
+                                }
+                            }
+                            _ => return Ok(None),
+                        }
+                    }
+                    return Ok(Some(source - *base));
+                }
+            }
+            Self::Near(near) => near.next(view, from, limit),
+            Self::Files(filters) => {
+                let docs = view.part.docs(view.reads)?;
+                let (a, b) = (
+                    docs.attachments[from as usize],
+                    docs.attachments[limit as usize],
+                );
+                let found = all(filters, view, a, b)?;
+                Ok(found.map(|a| docs.attachments.partition_point(|&x| x <= a) as u32 - 1))
+            }
+        }
+    }
+}
+
+/// Source that holds window or word `w`, which is not before source `from`.
+fn source_of(windows: &[u32], from: u32, w: u32) -> u32 {
+    let from = from as usize;
+    let mut step = 1;
+    while windows.get(from + step).is_some_and(|&x| x <= w) {
+        step *= 2;
+    }
+    let part = &windows[from + step / 2..windows.len().min(from + step)];
+    (from + step / 2 + part.partition_point(|&x| x <= w)) as u32 - 1
+}
+
+/// Cheapest first, those that read text last unless they are the most selective.
+fn arrange(filters: &mut [Filter]) {
+    filters.sort_by_key(Filter::estimate);
+    if let Some((_, rest)) = filters.split_first_mut() {
+        rest.sort_by_key(|f| (f.reads_text(), f.estimate()));
+    }
+}
+
+/// First unit from `from` up to `limit` that passes all filters.
+fn all(filters: &mut [Filter], view: View, from: u32, limit: u32) -> Res<Option<u32>> {
+    let mut unit = from;
+    'next: while unit < limit {
+        for (i, f) in filters.iter_mut().enumerate() {
+            let single = i > 0 && f.reads_text();
+            let end = if single { unit + 1 } else { limit };
+            match f.next(view, unit, end)? {
+                Some(u) if u == unit => {}
+                Some(u) if i == 0 => unit = u,
+                Some(u) => {
+                    unit = u;
+                    continue 'next;
+                }
+                None if single => {
+                    unit += 1;
+                    continue 'next;
+                }
+                None => return Ok(None),
+            }
+        }
+        return Ok(Some(unit));
+    }
+    Ok(None)
+}
+
+struct Term {
+    cursor: Cursor,
+    reach: u32,
+    word: String,
+    found: Found,
+}
+
+/// A phrase or ordered clause.
+struct Near {
+    base: u32,
+    /// Each distinct word at its first place in the clause.
+    terms: Vec<Term>,
+    /// Terms, rarest first.
+    rank: Vec<usize>,
+    /// Term at each place in the clause.
+    order: Vec<usize>,
+    gaps: Option<Vec<Vec<u8>>>,
+    /// Most words from the first to the last one.
+    span: u64,
+    /// Numbers of the clause's words in the text code, once needed.
+    codes: Vec<u32>,
+    /// The codes of a phrase whose words are too common to look for through postings.
+    phrase: Option<Phrase>,
+    text: TextReader,
+    ids: Vec<u32>,
+    /// The last block of separators read.
+    block: Option<(u32, Vec<(u32, u32)>)>,
+}
+
+/// A phrase whose words all occur in more than one in this many windows is searched in
+/// the encoded text if its code has the second number of bits.
+const SPARSE: f64 = 64.0;
+const LONG_CODE: u32 = 14;
+/// With a longer reach than this many windows, the whole source is checked at once.
+const FAR: u64 = 8;
+
+impl Near {
+    fn next(&mut self, view: View, from: u32, limit: u32) -> Res<Option<u32>> {
+        self.prepare(view)?;
+        if self.phrase.is_some() {
+            return self.scan(view, from, limit);
+        }
+        let windows = &view.part.sources(view.reads)?.windows;
+        let end = windows[(self.base + limit) as usize];
+        let mut source = self.base + from;
+        let mut at = windows[source as usize];
+        // `at` moves to the next window where a match can start.
+        'next: while at < end {
+            for &i in &self.rank {
+                let term = &mut self.terms[i];
+                let Some(w) = term
+                    .cursor
+                    .seek(at)
+                    .ok_or_else(damaged)?
+                    .filter(|&w| w < end)
+                else {
+                    return Ok(None);
+                };
+                let first = if i == 0 {
+                    w
+                } else {
+                    w.saturating_sub(term.reach)
+                };
+                if first > at {
+                    at = first;
+                    continue 'next;
+                }
+            }
+            source = source_of(windows, source, at);
+            let (found, whole) = self.check(view, source, at)?;
+            if found {
+                return Ok(Some(source - self.base));
+            }
+            at = if whole {
+                windows[source as usize + 1]
+            } else {
+                at + 1
+            };
+        }
+        Ok(None)
+    }
+
+    /// Looks up the codes of the words and decides how to search.
+    fn prepare(&mut self, View { part, reads }: View) -> Res<()> {
+        if !self.codes.is_empty() {
+            return Ok(());
+        }
+        let codes = self
+            .terms
+            .iter()
+            .map(|t| part.code(t.word.as_bytes(), &t.found, reads));
+        let codes = codes.collect::<Res<Vec<u32>>>()?;
+        self.codes = self.order.iter().map(|&i| codes[i]).collect();
+        let windows = f64::from(part.counts().windows);
+        let common: f64 = self
+            .terms
+            .iter()
+            .map(|t| f64::from(t.cursor.count) / windows)
+            .product();
+        if self.gaps.is_some() && common * SPARSE > 1.0 {
+            let phrase = Phrase::new(part, &self.codes)?;
+            self.phrase = Some(phrase).filter(|p| p.bits() >= LONG_CODE);
+        }
+        Ok(())
+    }
+
+    /// Like `next`, but goes through the encoded text.
+    fn scan(&mut self, view: View, from: u32, limit: u32) -> Res<Option<u32>> {
+        let View { part, reads } = view;
+        let words = &part.sources(reads)?.words;
+        let end = words[(self.base + limit) as usize];
+        let mut source = self.base + from;
+        let mut at = words[source as usize];
+        while let Some(phrase) = &self.phrase {
+            let Some(word) = self.text.find(part, at..end, phrase, reads)? else {
+                break;
+            };
+            source = source_of(words, source, word);
+            let (first, last) = (words[source as usize], words[source as usize + 1]);
+            let behind = word + self.codes.len() as u32;
+            if behind <= last
+                && self.separators(view, word + source, (word == first, behind == last))?
+            {
+                return Ok(Some(source - self.base));
+            }
+            at = word + 1;
+        }
+        Ok(None)
+    }
+
+    /// Whether a match starts in window `at` of a source. The second result tells that
+    /// the answer holds for the whole source.
+    fn check(&mut self, view: View, source: u32, at: u32) -> Res<(bool, bool)> {
+        let View { part, reads } = view;
+        let sources = part.sources(reads)?;
+        let (start, end) = (
+            sources.words[source as usize],
+            sources.words[source as usize + 1],
+        );
+        let whole = self.span > FAR * WINDOW as u64;
+        let range = if whole {
+            start..end
+        } else {
+            let from = start + (at - sources.windows[source as usize]) * WINDOW as u32;
+            from..end.min(from.saturating_add(WINDOW as u32 + self.span as u32 - 1))
+        };
+        let first = range.start;
+        self.text.get(part, range, &mut self.ids, reads)?;
+        let n = self.codes.len();
+        if self.gaps.is_none() {
+            return Ok((ordered(&self.ids, &self.codes, self.span), whole));
+        }
+        for i in 0..(self.ids.len() + 1).saturating_sub(n) {
+            if self.ids[i] == self.codes[0] && self.ids[i..i + n] == self.codes {
+                let word = first + i as u32;
+                let ends = (word == start, word + n as u32 == end);
+                if self.separators(view, word + source, ends)? {
+                    return Ok((true, whole));
+                }
+            }
+        }
+        Ok((false, whole))
+    }
+
+    /// Compares the separators from slot `slot` on with those of the phrase. `ends`
+    /// tells whether the first and the last one end the source.
+    fn separators(&mut self, view: View, slot: u32, ends: (bool, bool)) -> Res<bool> {
+        let gaps = self.gaps.as_deref().unwrap_or_default();
+        let last = gaps.len() - 1;
+        for (i, want) in gaps.iter().enumerate() {
+            let outer = i == 0 || i == last;
+            if outer && want.is_empty() {
+                continue;
+            }
+            let slot = slot + i as u32;
+            let number = slot / GAP_BLOCK as u32;
+            if self.block.as_ref().is_none_or(|b| b.0 != number) {
+                self.block = Some((number, view.part.gaps(number, view.reads)?));
+            }
+            let block = self.block.as_ref().map(|b| &b.1[..]).unwrap_or_default();
+            let have = match block.binary_search_by_key(&slot, |g| g.0) {
+                Ok(at) => {
+                    let names = view.part.gap_names(view.reads)?;
+                    names.get(block[at].1 as usize).ok_or_else(damaged)?
+                }
+                Err(_) if i == 0 && ends.0 || i == last && ends.1 => b"",
+                Err(_) => b" ",
+            };
+            let same = match i {
+                0 => have.ends_with(want),
+                _ if i == last => have.starts_with(want),
+                _ => have == want,
+            };
+            if !same {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Whether `words` occur in order within `span` words.
+fn ordered(text: &[u32], words: &[u32], span: u64) -> bool {
+    // For each number of words, the latest start of such a sequence so far.
+    let mut starts = vec![None; words.len()];
+    for (i, id) in text.iter().enumerate() {
+        for j in (0..words.len()).rev() {
+            if words[j] != *id {
+                continue;
+            }
+            starts[j] = if j == 0 { Some(i) } else { starts[j - 1] };
+            if j + 1 == words.len() && starts[j].is_some_and(|s| ((i - s) as u64) < span) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Searching a generation ---------------------------------------------------------
+
+/// Sort key of a sent time: newest first, none last.
+type Age = (bool, Reverse<Option<i64>>);
+
+fn age(sent: Option<i64>) -> Age {
+    (sent.is_none(), Reverse(sent))
+}
+
+/// A matching message whose card is not read yet.
+struct Candidate {
+    age: Age,
+    part: usize,
+    doc: u32,
+    states: Vec<u8>,
+    /// Places of the matching attachments in the message.
+    matched: Vec<u32>,
+}
+
+#[derive(Serialize)]
+struct Hit {
+    key: String,
+    rev: String,
+    scope: String,
+    sent_us: Option<i64>,
+    subject: Option<String>,
+    from: Vec<String>,
+    attachments: Vec<FileOut>,
+    matched_attachments: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct FileOut {
+    key: String,
+    name: Option<String>,
+    state: &'static str,
+}
+
+#[derive(Serialize)]
+struct Stats {
+    reads: u64,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct Answer {
+    hits: Vec<Hit>,
+    stats: Stats,
+}
+
+struct Index<'a> {
+    root: &'a Path,
+    manifest: Manifest,
+    shelf: Shelf<Part>,
+    /// Parts by their newest message.
+    order: Vec<usize>,
+}
+
+impl Index<'_> {
+    fn open(&self, i: usize, reads: &Reads) -> Res<Arc<Part>> {
+        let part = self
+            .shelf
+            .get(i, || self.manifest.open(self.root, i, &Reads::default()))?;
+        reads.enter(&part);
+        Ok(part)
+    }
+
+    fn search(&self, q: &Query) -> Res<Answer> {
+        let reads = Reads::default();
+        let mut found: Vec<Candidate> = vec![];
+        for &i in &self.order {
+            let Some(entry) = &self.manifest.packs[i].part else {
+                continue;
+            };
+            // Later parts matter only if they hold something as new as the last hit.
+            let cutoff = found.get(q.limit - 1).map(|c| c.age);
+            if cutoff.is_some_and(|c| age(entry.newest) > c) {
+                break;
+            }
+            if let Some((from, before)) = q.range {
+                let (Some(newest), Some(_)) = (entry.newest, Some(())) else {
+                    break;
+                };
+                // `oldest` is missing when the part has messages without a time.
+                let late = before
+                    .zip(entry.oldest)
+                    .is_some_and(|(b, oldest)| oldest >= b);
+                if late || from.is_some_and(|f| newest < f) {
+                    continue;
+                }
+            }
+            let part = self.open(i, &reads)?;
+            self.search_part(
+                q,
+                i,
+                View {
+                    part: &part,
+                    reads: &reads,
+                },
+                cutoff,
+                &mut found,
+            )?;
+            found.sort_by_key(|c| c.age);
+        }
+        // Messages sent at the time of the last hit compete by key.
+        if let Some(last) = found.get(q.limit - 1).map(|c| c.age) {
+            found.retain(|c| c.age <= last);
+        }
+        let mut hits = self.cards(found, &reads)?;
+        hits.sort_by(|a, b| (age(a.sent_us), &a.key).cmp(&(age(b.sent_us), &b.key)));
+        hits.truncate(q.limit);
+        Ok(Answer {
+            hits,
+            stats: Stats {
+                reads: reads.count.get(),
+                bytes: reads.bytes.get(),
+            },
+        })
+    }
+
+    /// Adds the first matches of a part, up to the limit.
+    fn search_part(
+        &self,
+        q: &Query,
+        index: usize,
+        view: View,
+        cutoff: Option<Age>,
+        found: &mut Vec<Candidate>,
+    ) -> Res<()> {
+        let View { part, reads } = view;
+        let mut filters = vec![];
+        for names in &q.facets {
+            let Some(f) = Filter::facets(view, names)? else {
+                return Ok(());
+            };
+            filters.push(f);
+        }
+        for (field, clause) in &q.text {
+            let Some(f) = Filter::text(view, *field, clause)? else {
+                return Ok(());
+            };
+            filters.push(f);
+        }
+        if let Some(files) = &q.files {
+            let mut inner = vec![];
+            for name in &files.facets {
+                let Some(f) = Filter::facets(view, std::slice::from_ref(name))? else {
+                    return Ok(());
+                };
+                inner.push(f);
+            }
+            for (field, clause) in &files.text {
+                let Some(f) = Filter::text(view, *field, clause)? else {
+                    return Ok(());
+                };
+                inner.push(f);
+            }
+            arrange(&mut inner);
+            filters.push(Filter::Files(inner));
+        }
+        arrange(&mut filters);
+        let docs = part.docs(reads)?;
+        let mut next = 0;
+        let mut end = docs.sent.len();
+        if let Some((from, before)) = q.range {
+            let timed = docs.sent.partition_point(Option::is_some);
+            let sent = &docs.sent[..timed];
+            next = before.map_or(0, |b| sent.partition_point(|&t| t >= Some(b)));
+            end = from.map_or(timed, |f| sent.partition_point(|&t| t >= Some(f)));
+        }
+        if let Some(cutoff) = cutoff {
+            end = end.min(docs.sent.partition_point(|&t| age(t) <= cutoff));
+        }
+        let (mut next, end) = (next as u32, end as u32);
+        let mut left = q.limit;
+        while left > 0 {
+            let Some(doc) = all(&mut filters, view, next, end)? else {
+                break;
+            };
+            next = doc + 1;
+            if part.is_dead(doc) {
+                continue;
+            }
+            left -= 1;
+            let (a, b) = (
+                docs.attachments[doc as usize],
+                docs.attachments[doc as usize + 1],
+            );
+            let mut matched = vec![];
+            for f in &mut filters {
+                let Filter::Files(inner) = f else { continue };
+                let mut from = a;
+                while let Some(x) = all(inner, view, from, b)? {
+                    matched.push(x - a);
+                    from = x + 1;
+                }
+            }
+            found.push(Candidate {
+                age: age(docs.sent[doc as usize]),
+                part: index,
+                doc,
+                states: docs.states[a as usize..b as usize].to_vec(),
+                matched,
+            });
+        }
+        Ok(())
+    }
+
+    /// Reads the cards of messages. Those in the same block share a read.
+    fn cards(&self, mut found: Vec<Candidate>, reads: &Reads) -> Res<Vec<Hit>> {
+        found.sort_by_key(|c| (c.part, c.doc));
+        let mut hits = vec![];
+        for group in found.chunk_by(|a, b| a.part == b.part) {
+            let i = group[0].part;
+            let part = self
+                .shelf
+                .get(i, || self.manifest.open(self.root, i, &Reads::default()))?;
+            let same = |a: &Candidate, b: &Candidate| {
+                a.doc as usize / CARD_BLOCK == b.doc as usize / CARD_BLOCK
+            };
+            for group in group.chunk_by(same) {
+                let number = group[0].doc / CARD_BLOCK as u32;
+                let data = part.cards(number, reads)?;
+                let mut f = Fields(&data);
+                let mut at = number * CARD_BLOCK as u32;
+                for c in group {
+                    while at < c.doc {
+                        card(&mut f, None).ok_or_else(damaged)?;
+                        at += 1;
+                    }
+                    let hit = card(&mut f, Some(c)).flatten().ok_or_else(damaged)?;
+                    at += 1;
+                    hits.push(hit);
+                }
+            }
+        }
+        Ok(hits)
+    }
+}
+
+/// Reads a card, or skips it without a candidate. The outer `None` means damage.
+fn card(f: &mut Fields, c: Option<&Candidate>) -> Option<Option<Hit>> {
+    let string = |b: &[u8]| String::from_utf8(b.to_vec()).ok();
+    let (key, rev, scope) = (f.bytes()?, f.bytes()?, f.bytes()?);
+    let option = |f: &mut Fields| -> Option<Option<Vec<u8>>> {
+        Some(match f.size()? {
+            0 => None,
+            n => Some(f.take(n - 1)?.to_vec()),
+        })
+    };
+    let subject = option(f)?;
+    let from = (0..f.size()?)
+        .map(|_| f.bytes())
+        .collect::<Option<Vec<_>>>()?;
+    let mut files = vec![];
+    for _ in 0..f.size()? {
+        files.push((f.bytes()?, option(f)?));
+    }
+    let Some(c) = c else { return Some(None) };
+    if files.len() != c.states.len() {
+        return None;
+    }
+    let text = |v: Option<Vec<u8>>| v.map_or(Some(None), |v| String::from_utf8(v).ok().map(Some));
+    let keys = files
+        .iter()
+        .map(|f| string(f.0))
+        .collect::<Option<Vec<_>>>()?;
+    let mut attachments = vec![];
+    for ((key, (_, name)), &state) in keys.iter().zip(files).zip(&c.states) {
+        attachments.push(FileOut {
+            key: key.clone(),
+            name: text(name)?,
+            state: STATES.get(state as usize)?,
+        });
+    }
+    Some(Some(Hit {
+        key: string(key)?,
+        rev: string(rev)?,
+        scope: string(scope)?,
+        sent_us: c.age.1 .0,
+        subject: text(subject)?,
+        from: from.into_iter().map(string).collect::<Option<_>>()?,
+        attachments,
+        matched_attachments: c
+            .matched
+            .iter()
+            .map(|&m| keys.get(m as usize).cloned())
+            .collect::<Option<_>>()?,
+    }))
+}
+
+// Commands ---------------------------------------------------------------------
+
+/// Queries answered before their results are printed.
+const GROUP: usize = 256;
+
+fn answer(index: &Index, line: &[u8]) -> Res<Vec<u8>> {
+    let mut out = match parse(line) {
+        Ok(q) => serde_json::to_vec(&index.search(&q)?)?,
+        Err(refusal) => {
+            let (code, message) = match refusal {
+                Refusal::Invalid(m) => ("invalid_query", m),
+                Refusal::Unsupported(m) => ("unsupported_query", m),
+            };
+            serde_json::to_vec(&serde_json::json!({"error": {"code": code, "message": message}}))?
+        }
+    };
+    out.push(b'\n');
+    Ok(out)
+}
+
+pub fn run(root: &Path, digest: &str, queries: &Path) -> Res<()> {
+    let manifest = Manifest::load(root, digest)?;
+    let newest = |i: usize| manifest.packs[i].part.as_ref().map(|p| age(p.newest));
+    let live = |i: &usize| {
+        manifest.packs[*i]
+            .part
+            .as_ref()
+            .is_some_and(|p| p.live() > 0)
+    };
+    let mut order: Vec<usize> = (0..manifest.packs.len()).filter(live).collect();
+    order.sort_by_key(|&i| newest(i));
+    let index = Index {
+        root,
+        shelf: Shelf::new(manifest.packs.len()),
+        order,
+        manifest,
+    };
+    let file = File::open(queries).map_err(|e| format!("cannot read the queries: {e}"))?;
+    let mut lines = BufReader::new(file).split(b'\n');
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut out = std::io::stdout().lock();
+    loop {
+        let group = lines.by_ref().take(GROUP).collect::<Result<Vec<_>, _>>()?;
+        if group.is_empty() {
+            return Ok(());
+        }
+        let answers = Mutex::new(vec![vec![]; group.len()]);
+        parallel(threads, group.len(), |i| {
+            let answer = answer(&index, &group[i])?;
+            lock(&answers)[i] = answer;
+            Ok(())
+        })?;
+        for a in lock(&answers).iter() {
+            out.write_all(a)?;
+        }
+        out.flush()?;
+    }
+}
+
+#[derive(Serialize)]
+struct Listed<'a> {
+    key: &'a str,
+    rev: &'a str,
+    source_seq: i64,
+}
+
+/// Live keys of one part that are not printed yet.
+#[derive(Default)]
+struct Rows {
+    block: usize,
+    /// In reverse order.
+    rows: Vec<(Vec<u8>, Vec<u8>, i64)>,
+}
+
+/// Prints the live messages in key order.
+pub fn list(root: &Path, digest: &str) -> Res<()> {
+    const BLOCKS: usize = 4;
+    let manifest = Manifest::load(root, digest)?;
+    let n = manifest.packs.len() - 1;
+    let shelf = Shelf::new(n);
+    let mut parts: Vec<Rows> = (0..n).map(|_| Rows::default()).collect();
+    let mut heap = BinaryHeap::new();
+    let next = |i: usize, rows: &mut Rows| -> Res<Option<_>> {
+        while rows.rows.is_empty() {
+            let reads = Reads::default();
+            let part = shelf.get(i, || manifest.open(root, i, &reads))?;
+            let end = part.key_blocks().min(rows.block + BLOCKS);
+            if rows.block == end {
+                return Ok(None);
+            }
+            let docs = part.counts().docs;
+            part.keys(rows.block..end, &reads, |row| {
+                if row.place < docs && !part.is_dead(row.place) {
+                    rows.rows
+                        .push((row.key.into(), row.rev.into(), row.revision.seq));
+                }
+            })?;
+            rows.rows.reverse();
+            rows.block = end;
+        }
+        Ok(rows.rows.pop().map(|row| Reverse((row, i))))
+    };
+    for (i, rows) in parts.iter_mut().enumerate() {
+        heap.extend(next(i, rows)?);
+    }
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    let mut last: Option<Vec<u8>> = None;
+    while let Some(Reverse(((key, rev, source_seq), i))) = heap.pop() {
+        if last.as_ref() == Some(&key) {
+            return Err("a message is live twice".into());
+        }
+        let (k, rev) = (std::str::from_utf8(&key)?, std::str::from_utf8(&rev)?);
+        serde_json::to_writer(
+            &mut out,
+            &Listed {
+                key: k,
+                rev,
+                source_seq,
+            },
+        )?;
+        out.write_all(b"\n")?;
+        last = Some(key);
+        heap.extend(next(i, &mut parts[i])?);
+    }
+    out.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times() {
+        assert_eq!(micros("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(micros("1970-01-01T10:00:01+10:00"), Some(1_000_000));
+        assert_eq!(
+            micros("2024-02-29T23:59:59.1234561-00:30"),
+            Some(1_709_253_000_123_457 - 1_000_000)
+        );
+        assert_eq!(
+            micros("0000-03-01T00:00:00Z"),
+            Some(-719_468 * 86_400_000_000)
+        );
+        for bad in [
+            "",
+            "1970-01-01",
+            "1970-01-01T00:00:00",
+            "2023-02-29T00:00:00Z",
+            "1970-01-01T24:00:00Z",
+            "1970-01-01T00:00:00.Z",
+            "1970-01-01T00:00:00+1000",
+            "1970-01-01T00:00:00Z ",
+            "+970-01-01T00:00:00Z",
+        ] {
+            assert_eq!(micros(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn ordered_words() {
+        assert!(ordered(&[1, 9, 1, 2, 9, 3], &[1, 2, 3], 4));
+        assert!(!ordered(&[1, 9, 1, 2, 9, 3], &[1, 2, 3], 3));
+        assert!(ordered(&[1, 1], &[1, 1], 2));
+        assert!(!ordered(&[1], &[1, 1], 9));
+    }
+
+    #[test]
+    fn window_to_source() {
+        let windows = [0, 0, 3, 3, 4, 9, 9];
+        for (w, want) in [(0, 1), (2, 1), (3, 3), (4, 4), (8, 4)] {
+            for from in 0..=want {
+                assert_eq!(source_of(&windows, from, w), want);
+            }
+        }
+    }
+}

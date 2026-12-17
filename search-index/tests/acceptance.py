@@ -454,6 +454,22 @@ class Search(Base):
             {"date_range": {"from": "1970-01-01T01:00:00Z", "before": "1970-01-01T01:01:00Z"}},
             {"scopes": ["t1"]}, {"subject": {"all": ["missing"]}}])
 
+    def test_more_attachments_than_16_bits(self):
+        files = [attached(f"a{i:05}", "no.txt") for i in range(65536)]
+        files.append(attached("zz", "last.pdf", ["needle exact"]))
+        sha = self.build(self.export(self.spec([[message("m", files=files)]])))
+        for q in ({"content": {"all": ["needle"]}}, {"name": {"exact": "last.pdf"}}):
+            row, = self.query(sha, [{"attachment": q}])
+            self.assertEqual(row["hits"][0]["matched_attachments"], ["zz"])
+
+    def test_times_finer_than_a_microsecond(self):
+        mail = [message("c", 1), message("b", 0), message("a", -10**6)]
+        sha = self.build(self.export(self.spec([mail])))
+        for digits in ("0000001", "0000000001"):
+            t = f"1970-01-01T00:00:00.{digits}Z"
+            self.assertEqual(self.keys(sha, {"date_range": {"from": t}}), ["c"])
+            self.assertEqual(self.keys(sha, {"date_range": {"before": t}}), ["b", "a"])
+
     def test_bad_queries(self):
         sha = self.build(self.export(self.spec([[message("a", body=["C++ x"])]])))
         bad = [{}, {"limit": 5}, {"bcc": ["a@b.example"]}, {"sender": []}, {"body": {}}, {"body": {"phrase": " "}},
@@ -543,6 +559,23 @@ class Generations(Base):
         self.build(delta([message("c", seq=1)], dead, watermark=2), fails=True)
         self.build(delta([message("c", seq=1)], dead, watermark=4, epoch=0), fails=True)
 
+    def test_equal_sequence_compares_each_field(self):
+        a = dict(message("a", rev="x"), payload_hash="y\0UPSERT\0z")
+        sha = self.build(self.export(self.spec([[a]])))
+        b = dict(a, rev="x\0UPSERT\0y", payload_hash="z")
+        self.build(self.export(self.spec([[b]], sha, watermark=2)), fails=True)
+
+    def test_compaction_of_many_scopes(self):
+        """The scopes of two segments together need more than 16 bits."""
+        shards = [[message(f"{s}{i:05}", -i, scope=f"{s}{i:05}") for i in range(35000)] for s in "ab"]
+        sha = self.build(self.export(self.spec(shards)))
+        gone = [deleted(f"{s}{i:05}", 2) for i in range(15000) for s in "ab"]
+        sha = self.build(self.export(self.spec([gone], sha, watermark=2)))
+        sha = self.compact(sha)
+        for key in ("a15000", "a34999", "b15000", "b30536", "b34999"):
+            self.assertEqual(self.keys(sha, {"scopes": [key]}), [key])
+        self.assertEqual(self.keys(sha, {"scopes": ["a00000"]}), [])
+
     def test_delta_reuses_packs(self):
         make = Maker(5)
         mail = [make.mail(f"k{i}") for i in range(600)]
@@ -616,6 +649,10 @@ class Safety(Base):
             "work count": lambda s: s.update(work_count=3), "version": lambda s: s.update(version=2),
             "bootstrap with parent": lambda s: s.update(parent="0" * 64),
             "delta without parent": lambda s: s.update(kind="delta"),
+            "huge part count": edit("head", 1, body_parts=2**32 + 1),
+            "huge part_no": edit("chunk", -1, part_no=2**32),
+            "type of an empty column": lambda s: (
+                s.update(shards=[tables([message("a")])], work_count=1, wrong_type="role_name")),
             "repeated key": lambda s: s["shards"].append(tables([message("a", 1)])) or s.update(work_count=3),
         }
         for name, change in cases.items():
@@ -627,8 +664,23 @@ class Safety(Base):
         self.assertFalse(list((self.root / "manifests").glob("*")) if (self.root / "manifests").exists() else [])
         self.build(self.export(self.spec([mail()])))
 
+    def test_ordinals_can_start_anywhere(self):
+        spec = self.spec([[message("a", people=[person("FROM", "x@a.example"), person("TO", "y@a.example")])]])
+        for row, n in zip(spec["shards"][0]["participant"], (-5, 7)):
+            row["ordinal_no"] = n
+        self.build(self.export(spec))
+
+    def test_damaged_pack_at_its_final_path(self):
+        out = self.export(self.spec([[message("a", body=["text"])]]))
+        sha = self.build(out)
+        pack = self.root / self.manifest(sha)["packs"][0]["path"]
+        (self.root / "manifests" / f"{sha}.json").unlink()
+        pack.chmod(0o644)
+        pack.write_bytes(bytes(pack.stat().st_size))
+        self.build(out, fails=True)
+
     def test_rejects_changed_files(self):
-        for change in ("flip", "cut", "missing", "rows", "escape"):
+        for change in ("digest", "flip", "cut", "missing", "rows", "escape"):
             with self.subTest(change):
                 out = self.export(self.spec([[message("a", body=["text " * 50])]]))
                 f = out / "s0" / "chunk.parquet"
@@ -642,7 +694,9 @@ class Safety(Base):
                     f.unlink()
                 else:
                     spec = json.loads((out / "export.json").read_text())
-                    if change == "rows":
+                    if change == "digest":
+                        spec["shards"][0]["chunk"]["sha256"] = "0" * 64
+                    elif change == "rows":
                         spec["shards"][0]["chunk"]["rows"] = 2
                     else:
                         shutil.copy(f, self.tmp / "outside.parquet")
@@ -718,12 +772,24 @@ class Safety(Base):
 
         def peak(*args):
             p = subprocess.Popen([EXE, *map(str, args), "--memory-mb", "256"], stdout=subprocess.PIPE)
-            out = p.stdout.read()
+            with p.stdout:
+                out = p.stdout.read()
             _, status, usage = os.wait4(p.pid, 0)
             p.returncode = status
             self.assertEqual(status, 0)
             self.assertLess(usage.ru_maxrss / 1024, 256 * 1.25 + 64)
             return json.loads(out)["manifest"]
+        crowd = self.path("crowd")
+        subprocess.run([CORPUS, "crowd", crowd, "65536"], check=True)
+        peak("build", "--input", crowd, "--root", self.root)
+        # Large messages of short numbers, then of separators that do not repeat.
+        marks = "!#$%&()*+,-./:;<=>?@[]^_{|}~"
+        odd = "".join("a" + "".join(marks[i // 28**k % 28] for k in range(5)) for i in range(5_400_000))
+        for text in ("1,2;3.4-" * 4_000_000, odd):
+            cuts = [text[i:i + 2**20] for i in range(0, len(text), 2**20)]
+            large = self.export(self.spec([[message(f"k{i}", i, body=cuts) for i in range(3)]]))
+            peak("build", "--input", large, "--root", self.root)
+        del text, odd, cuts
         sha = peak("build", "--input", export, "--root", self.root)
         q = [{"body": {"phrase": "to the"}}, {"body": {"all": ["please", "review"]}}]
         want = [row["hits"] for row in self.query(sha, q)]

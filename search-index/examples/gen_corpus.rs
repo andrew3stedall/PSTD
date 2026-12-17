@@ -1,6 +1,7 @@
 //! Synthetic mail for benchmarks. Not a model of any real mailbox.
 //! `gen_corpus bootstrap OUT SHARDS DOCS_PER_SHARD`
 //! `gen_corpus delta OUT BASE_DOCS CHANGES PARENT_SHA`
+//! `gen_corpus crowd OUT DOCS` gives short messages with 60 recipients
 //!
 //! Per message on average: about 1,300 words over body and attachment text, 0.6
 //! attachments, 5 participants. Words follow a Zipf law over 400,000 forms, and 2%
@@ -99,6 +100,60 @@ fn chunks(s: &str) -> Vec<&str> {
 }
 
 const STEP: i64 = 7_000_000;
+fn crowd(out: &Path, docs: usize) -> Result<serde_json::Value> {
+    fs::create_dir_all(out.join("s0"))?;
+    let mut entry = serde_json::Map::new();
+    for (name, columns) in TABLES {
+        let path = format!("s0/{name}.parquet");
+        let mut table = Table::create(&out.join(&path), columns)?;
+        for doc in 0..docs {
+            let ids = [
+                (doc as i64).into(),
+                format!("msg-{doc:010}").into(),
+                "1".into(),
+            ];
+            let row = |rest: Vec<Cell>| ids.iter().cloned().chain(rest).collect::<Vec<Cell>>();
+            match name {
+                "head" => table.push(row(vec![
+                    1.into(),
+                    "UPSERT".into(),
+                    "h".into(),
+                    "scope".into(),
+                    (-(doc as i64)).into(),
+                    "hi".into(),
+                    60.into(),
+                    0.into(),
+                    1.into(),
+                ]))?,
+                "participant" => {
+                    for p in 0..60 {
+                        let who = (doc * 60 + p) % 2_000_003;
+                        let domain = format!("department{}.example.com", who % 900);
+                        table.push(row(vec![
+                            (p as i64).into(),
+                            "TO".into(),
+                            format!("Person {who}").into(),
+                            "SMTP".into(),
+                            format!("person.{who}@{domain}").into(),
+                            domain.into(),
+                        ]))?;
+                    }
+                }
+                "chunk" => table.push(row(vec![
+                    "BODY".into(),
+                    Cell::Null,
+                    0.into(),
+                    "see you there".into(),
+                ]))?,
+                _ => {}
+            }
+        }
+        let rows = table.close()?;
+        entry.insert(name.into(), file_entry(out, &path, rows)?);
+    }
+    Ok(entry.into())
+}
+
 /// Writes one message. `id` fixes its key, time and text. `seq` changes the text.
 fn message(
     tables: &mut [Table],
@@ -254,7 +309,8 @@ fn main() -> Result<()> {
             work.extend((0..changes / 5).map(|i| (base + i, 2, false)));
             ("delta", Some(&args[5]), vec![work])
         }
-        _ => return Err("bootstrap or delta".into()),
+        "crowd" => ("bootstrap", None, vec![]),
+        _ => return Err("bootstrap, delta or crowd".into()),
     };
     let threads = std::thread::available_parallelism()?.get().min(6);
     let mut shards = vec![];
@@ -272,7 +328,11 @@ fn main() -> Result<()> {
         })?;
         shards.extend(done);
     }
-    let count: usize = plan.iter().map(Vec::len).sum();
+    let mut count: usize = plan.iter().map(Vec::len).sum();
+    if args[1] == "crowd" {
+        count = num(3);
+        shards.push(crowd(out, count)?);
+    }
     let spec = serde_json::json!({
         "version":1,"run":kind,"kind":kind,"parent":parent,"policy_epoch":1,
         "watermark":if parent.is_some() {2} else {1},"work_count":count,"shards":shards});

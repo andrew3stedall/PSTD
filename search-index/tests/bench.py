@@ -1,4 +1,6 @@
-"""Times bootstrap, delta, compaction and queries for one or more builds in rotation.
+"""Times bootstrap, deltas, compaction and queries for one or more builds in rotation.
+
+`read_mb` and `reads` come from the operating system, as a stage mount would see them.
 
     python3 tests/bench.py WORK_DIR SHARDS DOCS RUNS NAME=EXE [NAME=EXE ...]
 
@@ -53,19 +55,27 @@ def queries():
                           "date_range": {"from": "2023-11-01T00:00:00Z", "before": "2023-11-13T00:00:00Z"},
                           "body": {"all": [pick(0, 300)]}},
     }
-    return {name: [make() for _ in range(30)] for name, make in sets.items()}
+    out = {name: [make() for _ in range(30)] for name, make in sets.items()}
+    # Nothing matches, so every segment must be ruled out.
+    out["miss"] = [q for i in range(10) for q in (
+        {"body": {"all": [f"qqmissing{i}"]}}, {"sender": [f"missing.{i}@org1.example"]},
+        {"attachment": {"name": {"exact": f"qqmissing {i}.pdf"}}})]
+    return out
 
 
 def run(*args):
     start = time.perf_counter()
     p = subprocess.Popen([str(a) for a in args], stdout=subprocess.PIPE)
     out = p.stdout.read()
+    os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+    io = dict(s.split(": ") for s in Path(f"/proc/{p.pid}/io").read_text().splitlines())
     _, status, use = os.wait4(p.pid, 0)
     p.returncode = status
     if status:
         raise SystemExit(f"failed: {args}")
     return out, {"wall": time.perf_counter() - start, "cpu": use.ru_utime + use.ru_stime,
-                 "rss_mb": use.ru_maxrss / 1024}
+                 "rss_mb": use.ru_maxrss / 1024, "reads": int(io["syscr"]),
+                 "read_mb": int(io["rchar"]) / 1e6}
 
 
 def size(root, sha):
@@ -81,13 +91,20 @@ def search(exe, root, sha, work, result, hits):
         out, use = run(exe, "query", "--root", root, "--manifest", sha, "--queries", f)
         rows = [json.loads(s) for s in out.splitlines()]
         result["query." + name] = {
-            "wall": use["wall"], "rss_mb": use["rss_mb"],
-            "reads": sum(r["stats"]["reads"] for r in rows),
-            "read_mb": sum(r["stats"]["bytes"] for r in rows) / 1e6}
+            k: use[k] for k in ("wall", "rss_mb", "reads", "read_mb")}
         hits.append(hashlib.sha256(json.dumps([r["hits"] for r in rows], sort_keys=True).encode()).hexdigest())
 
 
-def once(exe, work, base, delta):
+def change(exe, root, delta, parent):
+    spec = json.loads((delta / "export.json").read_text())
+    spec["parent"] = parent
+    (delta / "export.json").write_text(json.dumps(spec))
+    os.sync()
+    out, use = run(exe, "build", "--input", delta, "--root", root)
+    return json.loads(out)["manifest"], use
+
+
+def once(exe, work, base, tiny, delta):
     root = work / "root"
     shutil.rmtree(root, ignore_errors=True)
     root.mkdir()
@@ -97,12 +114,8 @@ def once(exe, work, base, delta):
     sha = json.loads(out)["manifest"]
     result["build"]["index_mb"] = size(root, sha) / 1e6
     search(exe, root, sha, work, result, hits)
-    spec = json.loads((delta / "export.json").read_text())
-    spec["parent"] = sha
-    (delta / "export.json").write_text(json.dumps(spec))
-    os.sync()
-    out, result["delta"] = run(exe, "build", "--input", delta, "--root", root)
-    sha = json.loads(out)["manifest"]
+    _, result["tiny"] = change(exe, root, tiny, sha)
+    sha, result["delta"] = change(exe, root, delta, sha)
     os.sync()
     out, result["compact"] = run(exe, "compact", "--root", root, "--manifest", sha, "--run", "c")
     sha = json.loads(out)["manifest"]
@@ -117,17 +130,20 @@ def main():
     builds = dict(a.split("=", 1) for a in sys.argv[5:])
     work.mkdir(parents=True, exist_ok=True)
     tag = f"{shards}x{docs}"
-    base, delta = work / f"base-{tag}", work / f"delta-{tag}"
-    if not (delta / "export.json").exists():
-        subprocess.run([CORPUS, "bootstrap", base, str(shards), str(docs)], check=True)
-        subprocess.run([CORPUS, "delta", delta, str(shards * docs), "5000", "0" * 64], check=True)
-    for f in [*base.rglob("*.parquet"), *delta.rglob("*.parquet")]:
+    base, tiny, delta = (work / f"{name}-{tag}" for name in ("base", "tiny", "delta"))
+    total = shards * docs
+    for out, args in ((base, ["bootstrap", base, shards, docs]),
+                      (tiny, ["delta", tiny, total, 10, "0" * 64]),
+                      (delta, ["delta", delta, total, 5000, "0" * 64])):
+        if not (out / "export.json").exists():
+            subprocess.run([CORPUS, *map(str, args)], check=True)
+    for f in [p for d in (base, tiny, delta) for p in d.rglob("*.parquet")]:
         # Fill the page cache from another process. A child's peak memory starts at ours.
         subprocess.run(["cat", f], stdout=subprocess.DEVNULL, check=True)
     all_runs, expected = {name: [] for name in builds}, None
     for i in range(runs):
         for name, exe in builds.items():
-            result, hits = once(exe, work, base, delta)
+            result, hits = once(exe, work, base, tiny, delta)
             expected = expected or hits
             if hits != expected:
                 raise SystemExit(f"{name}: hits differ from {next(iter(builds))}")
