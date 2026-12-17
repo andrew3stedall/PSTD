@@ -1045,6 +1045,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
         );
     }
     let bootstrap = parent.is_none();
+    #[allow(deprecated)] // fetch_update remains supported by the crate's local toolchain.
     let claim_worker = || {
         extra_worker_slots
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))

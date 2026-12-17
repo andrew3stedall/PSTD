@@ -88,7 +88,7 @@ fn padding(tail: &[u8], len: u64) -> Vec<u8> {
 
 fn digest(state: &[u32; 8]) -> Digest {
     let mut out = [0; 32];
-    for (o, w) in out.chunks_exact_mut(4).zip(state) {
+    for (o, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         o.copy_from_slice(&w.to_be_bytes());
     }
     out
