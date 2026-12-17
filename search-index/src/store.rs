@@ -2,7 +2,7 @@
 use crate::{
     bits::{put_varint, Fields},
     part::{Summary, STATES},
-    read::{damaged, PackRef, Part, Reads},
+    read::{damaged, PackRef, PageCache, Part, Reads},
     sha::{hex, sha256},
     text::UNICODE,
     Res,
@@ -183,6 +183,16 @@ impl Manifest {
     }
 
     pub fn open(&self, root: &Path, index: usize, reads: &Reads) -> Res<Part> {
+        self.open_cached(root, index, None, reads)
+    }
+
+    pub fn open_cached(
+        &self,
+        root: &Path,
+        index: usize,
+        cache: Option<std::sync::Arc<PageCache>>,
+        reads: &Reads,
+    ) -> Res<Part> {
         let pack = &self.packs[index];
         let part = pack.part.as_ref().ok_or_else(damaged)?;
         let want = PackRef {
@@ -194,6 +204,7 @@ impl Manifest {
             &root.join(&pack.path),
             want,
             self.dead(root, index, reads)?,
+            cache.map(|c| (index as u64, c)),
             reads,
         )?;
         let c = opened.counts();

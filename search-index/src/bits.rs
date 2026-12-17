@@ -15,6 +15,16 @@ impl BitWriter {
         (self.pos, self.acc, self.used) = (0, 0, 0);
     }
 
+    /// Ensures room for at least `more` more bytes without growing.
+    #[inline]
+    pub fn reserve(&mut self, more: usize) {
+        let need = self.pos + more + 8;
+        if need > self.buf.len() {
+            let len = need.next_power_of_two().max(4096);
+            self.buf.resize(len, 0);
+        }
+    }
+
     /// Adds the low `len` bits of `value`. `len` is at most 56 and other bits are zero.
     #[inline(always)]
     pub fn put(&mut self, value: u64, len: u32) {
@@ -30,6 +40,14 @@ impl BitWriter {
         self.pos += bytes as usize;
         self.acc >>= bytes * 8;
         self.used &= 7;
+    }
+
+    /// Appends raw aligned bytes directly. Caller must have aligned first.
+    pub fn extend_bytes(&mut self, data: &[u8]) {
+        debug_assert_eq!(self.used, 0);
+        self.reserve(data.len());
+        self.buf[self.pos..self.pos + data.len()].copy_from_slice(data);
+        self.pos += data.len();
     }
 
     /// Writes `v >> k` in unary, then the low `k` bits.

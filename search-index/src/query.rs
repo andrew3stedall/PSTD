@@ -724,7 +724,7 @@ struct Near {
 
 /// A phrase whose words all occur in more than one in this many windows is searched in
 /// the encoded text if its code has the second number of bits.
-const SPARSE: f64 = 64.0;
+const SPARSE: f64 = 2.0;
 const LONG_CODE: u32 = 14;
 /// With a longer reach than this many windows, the whole source is checked at once.
 const FAR: u64 = 8;
@@ -966,15 +966,17 @@ struct Index<'a> {
     root: &'a Path,
     manifest: Manifest,
     shelf: Shelf<Part>,
+    cache: Arc<PageCache>,
     /// Parts by their newest message.
     order: Vec<usize>,
 }
 
 impl Index<'_> {
     fn open(&self, i: usize, reads: &Reads) -> Res<Arc<Part>> {
-        let part = self
-            .shelf
-            .get(i, || self.manifest.open(self.root, i, &Reads::default()))?;
+        let part = self.shelf.get(i, || {
+            self.manifest
+                .open_cached(self.root, i, Some(self.cache.clone()), &Reads::default())
+        })?;
         reads.enter(&part);
         Ok(part)
     }
@@ -1126,9 +1128,10 @@ impl Index<'_> {
         let mut hits = vec![];
         for group in found.chunk_by(|a, b| a.part == b.part) {
             let i = group[0].part;
-            let part = self
-                .shelf
-                .get(i, || self.manifest.open(self.root, i, &Reads::default()))?;
+            let part = self.shelf.get(i, || {
+                self.manifest
+                    .open_cached(self.root, i, Some(self.cache.clone()), &Reads::default())
+            })?;
             let same = |a: &Candidate, b: &Candidate| {
                 a.doc as usize / CARD_BLOCK == b.doc as usize / CARD_BLOCK
             };
@@ -1237,6 +1240,7 @@ pub fn run(root: &Path, digest: &str, queries: &Path) -> Res<()> {
     let index = Index {
         root,
         shelf: Shelf::new(manifest.packs.len()),
+        cache: Arc::new(PageCache::default()),
         order,
         manifest,
     };

@@ -87,16 +87,37 @@ impl Source {
         Fields(self.card(doc)).bytes().unwrap_or_default()
     }
 
-    /// Appends source `i` of the part to a field of the new one.
-    fn copy(&self, i: u32, out: &mut crate::text::Stream, reads: &Reads) -> Res<()> {
+    /// Appends source `i` of the part to a field of the new one. `cursor` advances linearly
+    /// when sources are copied in ascending order.
+    fn copy(
+        &self,
+        i: u32,
+        out: &mut crate::text::Stream,
+        cursor: &mut usize,
+        reads: &Reads,
+    ) -> Res<()> {
         let words = &self.part.sources(reads)?.words;
         let (a, b) = (words[i as usize], words[i as usize + 1]);
         // A source of n words has n + 1 slots.
         let (first, last) = (a + i, b + i);
         let start = out.slots() as u32;
-        let from = self.gaps.partition_point(|g| g.0 < first);
-        let gaps = self.gaps[from..].iter().take_while(|g| g.0 <= last);
-        out.gaps.extend(gaps.map(|g| (start + g.0 - first, g.1)));
+        let mut from = *cursor;
+        if from == usize::MAX
+            || from > self.gaps.len()
+            || (from > 0 && self.gaps[from - 1].0 >= first)
+        {
+            from = self.gaps.partition_point(|g| g.0 < first);
+        } else {
+            while from < self.gaps.len() && self.gaps[from].0 < first {
+                from += 1;
+            }
+        }
+        while from < self.gaps.len() && self.gaps[from].0 <= last {
+            out.gaps
+                .push((start + self.gaps[from].0 - first, self.gaps[from].1));
+            from += 1;
+        }
+        *cursor = from;
         out.ids
             .extend_from_slice(&self.words[a as usize..b as usize]);
         out.lens.push(b - a);
@@ -144,16 +165,37 @@ fn merge(b: &mut PartBuilder, parts: Vec<Part>) -> Res<()> {
         docs.push(vec![GONE; s.part.counts().docs as usize]);
         files.push(vec![GONE; s.part.counts().attachments as usize]);
     }
+    let mut gap_cursors: Vec<[usize; 4]> = vec![[usize::MAX; 4]; sources.len()];
     for &(s, d, sent) in &order {
         let source = &sources[s];
         let part = &source.part;
         let old = part.docs(reads)?;
         let (from, to) = (old.attachments[d as usize], old.attachments[d as usize + 1]);
-        source.copy(part.field(SUBJECT) + d, &mut b.fields[SUBJECT], reads)?;
-        source.copy(part.field(BODY) + d, &mut b.fields[BODY], reads)?;
+        source.copy(
+            part.field(SUBJECT) + d,
+            &mut b.fields[SUBJECT],
+            &mut gap_cursors[s][SUBJECT],
+            reads,
+        )?;
+        source.copy(
+            part.field(BODY) + d,
+            &mut b.fields[BODY],
+            &mut gap_cursors[s][BODY],
+            reads,
+        )?;
         for a in from..to {
-            source.copy(part.field(NAME) + a, &mut b.fields[NAME], reads)?;
-            source.copy(part.field(CONTENT) + a, &mut b.fields[CONTENT], reads)?;
+            source.copy(
+                part.field(NAME) + a,
+                &mut b.fields[NAME],
+                &mut gap_cursors[s][NAME],
+                reads,
+            )?;
+            source.copy(
+                part.field(CONTENT) + a,
+                &mut b.fields[CONTENT],
+                &mut gap_cursors[s][CONTENT],
+                reads,
+            )?;
             files[s][a as usize] = b.states.len() as u32;
             b.states.push(old.states[a as usize]);
         }

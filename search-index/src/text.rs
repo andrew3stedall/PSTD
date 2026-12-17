@@ -686,26 +686,65 @@ impl Terms {
         if !self.order.is_empty() {
             return self.order.clone();
         }
-        let mut order: Vec<(u64, u32)> = self
-            .keys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| (k.0.swap_bytes(), i as u32))
-            .collect();
-        order.sort_unstable();
-        // Only words with the same first eight bytes still need comparing.
-        let mut at = 0;
-        while at < order.len() {
-            let same = order[at..]
+        let n = self.keys.len();
+        if n <= 1024 {
+            let mut order: Vec<(u64, u32)> = self
+                .keys
                 .iter()
-                .take_while(|o| o.0 == order[at].0)
-                .count();
-            if same > 1 {
-                order[at..at + same].sort_unstable_by(|a, b| self.compare(a.1, b.1));
+                .enumerate()
+                .map(|(i, k)| (k.0.swap_bytes(), i as u32))
+                .collect();
+            order.sort_unstable();
+            self.resolve_ties(&mut order);
+            return order.into_iter().map(|o| o.1).collect();
+        }
+        // Order-preserving 12-bit bucket sort on the first 12 bits of the key.
+        const BUCKETS: usize = 4096;
+        let mut counts = [0u32; BUCKETS];
+        for k in &self.keys {
+            let b = (k.0.swap_bytes() >> 52) as usize;
+            counts[b] += 1;
+        }
+        let mut offsets = [0u32; BUCKETS];
+        let mut sum = 0u32;
+        for (o, &c) in offsets.iter_mut().zip(&counts) {
+            *o = sum;
+            sum += c;
+        }
+        let mut cursors = offsets;
+        let mut order = vec![(0u64, 0u32); n];
+        for (i, k) in self.keys.iter().enumerate() {
+            let key = k.0.swap_bytes();
+            let b = (key >> 52) as usize;
+            let pos = cursors[b] as usize;
+            cursors[b] += 1;
+            order[pos] = (key, i as u32);
+        }
+        for b in 0..BUCKETS {
+            let c = counts[b] as usize;
+            if c > 1 {
+                let start = offsets[b] as usize;
+                let slice = &mut order[start..start + c];
+                slice.sort_unstable();
+                self.resolve_ties(slice);
             }
-            at += same;
         }
         order.into_iter().map(|o| o.1).collect()
+    }
+
+    fn resolve_ties(&self, order: &mut [(u64, u32)]) {
+        let mut at = 0;
+        while at < order.len() {
+            let key = order[at].0;
+            let mut end = at + 1;
+            while end < order.len() && order[end].0 == key {
+                end += 1;
+            }
+            if end - at > 1 {
+                order[at..end].sort_unstable_by(|a, b| self.compare(a.1, b.1));
+            }
+            at = end;
+        }
     }
 }
 

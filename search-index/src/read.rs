@@ -8,12 +8,66 @@ use crate::{
 };
 use std::{
     cell::Cell,
+    collections::{HashMap, VecDeque},
     fs::File,
     ops::Range,
     os::unix::fs::FileExt,
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
+
+/// Bounded, thread-safe cache of CRC-verified 4 KiB pack pages.
+/// Never preloads whole packs: pages enter only after an explicit read passes CRC-32.
+pub struct PageCache {
+    shards: [Mutex<CacheShard>; 64],
+}
+
+const CACHE_SHARD_CAP: usize = 128; // 64 * 128 * 4 KiB = 32 MiB max
+
+#[derive(Default)]
+struct CacheShard {
+    map: HashMap<(u64, u32), Arc<[u8]>>,
+    order: VecDeque<(u64, u32)>,
+}
+
+impl Default for PageCache {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(CacheShard::default())),
+        }
+    }
+}
+
+impl PageCache {
+    fn shard(&self, pack_id: u64, page: u32) -> &Mutex<CacheShard> {
+        let h = pack_id
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(u64::from(page).wrapping_mul(0xd1b5_4a32_d192_ed03));
+        &self.shards[((h >> 58) as usize) & 63]
+    }
+
+    pub fn get(&self, pack_id: u64, page: u32) -> Option<Arc<[u8]>> {
+        crate::flow::lock(self.shard(pack_id, page))
+            .map
+            .get(&(pack_id, page))
+            .cloned()
+    }
+
+    pub fn insert(&self, pack_id: u64, page: u32, data: Arc<[u8]>) {
+        let mut s = crate::flow::lock(self.shard(pack_id, page));
+        let key = (pack_id, page);
+        if s.map.contains_key(&key) {
+            return;
+        }
+        if s.map.len() >= CACHE_SHARD_CAP {
+            if let Some(old) = s.order.pop_front() {
+                s.map.remove(&old);
+            }
+        }
+        s.map.insert(key, data);
+        s.order.push_back(key);
+    }
+}
 
 /// What the manifest says about a pack.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -70,10 +124,16 @@ pub struct Pack {
     books: Vec<u8>,
     /// Checksum of every page.
     crcs: Vec<u8>,
+    cache: Option<(u64, Arc<PageCache>)>,
 }
 
 impl Pack {
-    pub fn open(path: &Path, want: PackRef, reads: &Reads) -> Res<Self> {
+    pub fn open(
+        path: &Path,
+        want: PackRef,
+        cache: Option<(u64, Arc<PageCache>)>,
+        reads: &Reads,
+    ) -> Res<Self> {
         let file = File::open(path).map_err(|e| format!("cannot open a pack: {e}"))?;
         if file.metadata()?.len() != want.bytes || u64::from(want.footer_len) > want.bytes {
             return Err(damaged());
@@ -105,6 +165,7 @@ impl Pack {
             footer,
             books,
             crcs: buf,
+            cache,
         })
     }
 
@@ -124,13 +185,56 @@ impl Pack {
         let page = PAGE as u64;
         let first = start / page * page;
         let last = end.next_multiple_of(page).min(self.footer.data_len());
+        let first_page = (first / page) as u32;
+        let num_pages = (last - first).div_ceil(page) as usize;
         let mut buf = vec![0; (last - first) as usize];
-        self.file.read_exact_at(&mut buf, first)?;
         reads.add(1, last - first);
-        let crcs = self.crcs.as_chunks::<4>().0[(first / page) as usize..].iter();
-        for (data, crc) in buf.chunks(PAGE).zip(crcs) {
-            if crc32fast::hash(data) != u32::from_le_bytes(*crc) {
-                return Err(damaged());
+        let crcs = self.crcs.as_chunks::<4>().0;
+
+        if let Some((pack_id, cache)) = &self.cache {
+            let mut miss_start: Option<usize> = None;
+            let flush = |from: usize, to: usize, buf: &mut [u8]| -> Res<()> {
+                let off = first + from as u64 * page;
+                let byte_start = from * PAGE;
+                let byte_end = (to * PAGE).min(buf.len());
+                self.file
+                    .read_exact_at(&mut buf[byte_start..byte_end], off)?;
+                for p in from..to {
+                    let b0 = p * PAGE;
+                    let b1 = ((p + 1) * PAGE).min(buf.len());
+                    let slice = &buf[b0..b1];
+                    let expected = u32::from_le_bytes(crcs[first_page as usize + p]);
+                    if crc32fast::hash(slice) != expected {
+                        return Err(damaged());
+                    }
+                    cache.insert(*pack_id, first_page + p as u32, Arc::from(slice));
+                }
+                Ok(())
+            };
+            for p in 0..num_pages {
+                if let Some(hit) = cache.get(*pack_id, first_page + p as u32) {
+                    if let Some(from) = miss_start.take() {
+                        flush(from, p, &mut buf)?;
+                    }
+                    let b0 = p * PAGE;
+                    let b1 = ((p + 1) * PAGE).min(buf.len());
+                    if hit.len() != b1 - b0 {
+                        return Err(damaged());
+                    }
+                    buf[b0..b1].copy_from_slice(&hit);
+                } else if miss_start.is_none() {
+                    miss_start = Some(p);
+                }
+            }
+            if let Some(from) = miss_start {
+                flush(from, num_pages, &mut buf)?;
+            }
+        } else {
+            self.file.read_exact_at(&mut buf, first)?;
+            for (data, crc) in buf.chunks(PAGE).zip(&crcs[first_page as usize..]) {
+                if crc32fast::hash(data) != u32::from_le_bytes(*crc) {
+                    return Err(damaged());
+                }
             }
         }
         Ok(Span {
@@ -318,7 +422,7 @@ pub struct TextReader {
 
 /// Blocks in one piece of the directory.
 const DIR_PIECE: u32 = 400;
-const MAX_AHEAD: u64 = 64 << 10;
+const MAX_AHEAD: u64 = 256 << 10;
 
 impl TextReader {
     pub fn new() -> Self {
@@ -640,9 +744,15 @@ impl Strings {
 }
 
 impl Part {
-    pub fn open(path: &Path, want: PackRef, dead: Vec<u32>, reads: &Reads) -> Res<Self> {
+    pub fn open(
+        path: &Path,
+        want: PackRef,
+        dead: Vec<u32>,
+        cache: Option<(u64, Arc<PageCache>)>,
+        reads: &Reads,
+    ) -> Res<Self> {
         Ok(Self {
-            pack: Pack::open(path, want, reads)?,
+            pack: Pack::open(path, want, cache, reads)?,
             cost: (reads.count.get(), reads.bytes.get()),
             dead,
             books: Shared::new(0),
@@ -1072,6 +1182,7 @@ impl Part {
         let leaves = self.pack.all(Section::Facets, reads)?;
         let lists = self.pack.all(Section::FacetLists, reads)?;
         let c = self.counts();
+        let mut buf = vec![];
         self.each_leaf(false, &leaves, reads, |leaf, entry| {
             let List::Outside(at, len) = entry.list else {
                 f(leaf.term(), &leaf.values);
@@ -1080,7 +1191,8 @@ impl Part {
             let data = lists.get(at as usize..(at.checked_add(len)?) as usize)?;
             let universe = facet_universe(leaf.term(), c.docs, c.attachments);
             let mut cursor = Cursor::new(entry.count, universe, data.to_vec())?;
-            f(leaf.term(), &cursor.rest()?);
+            cursor.rest_into(&mut buf)?;
+            f(leaf.term(), &buf);
             Some(())
         })
     }
@@ -1291,14 +1403,15 @@ impl Cursor {
         Some(self.values.get(self.at).copied())
     }
 
-    /// All values.
-    fn rest(&mut self) -> Option<Vec<u32>> {
-        let (mut out, mut next) = (Vec::with_capacity(self.count as usize), 0);
+    /// All values into `out`.
+    fn rest_into(&mut self, out: &mut Vec<u32>) -> Option<()> {
+        out.clear();
+        let mut next = 0;
         while let Some(v) = self.seek(next)? {
             out.push(v);
             next = v + 1;
         }
-        Some(out)
+        Some(())
     }
 }
 
@@ -1320,11 +1433,16 @@ fn next_bit(bits: &[u8], v: u32) -> Option<u32> {
     Some((at + i) as u32 * 8 + bits[at + i].trailing_zeros())
 }
 
-/// Parts of a generation, opened on first use. A limited number stay open, so many
-/// segments do not mean much memory.
+/// Parts of a generation, opened on first use with clock eviction so many segments do
+/// not mean unbounded open files or memory.
 pub struct Shelf<T> {
-    slots: Vec<OnceLock<Arc<T>>>,
-    open: std::sync::atomic::AtomicUsize,
+    inner: Mutex<ShelfInner<T>>,
+}
+
+struct ShelfInner<T> {
+    slots: Vec<(Option<Arc<T>>, bool)>,
+    open: usize,
+    hand: usize,
 }
 
 const KEEP_OPEN: usize = 400;
@@ -1332,20 +1450,46 @@ const KEEP_OPEN: usize = 400;
 impl<T> Shelf<T> {
     pub fn new(n: usize) -> Self {
         Self {
-            slots: (0..n).map(|_| OnceLock::new()).collect(),
-            open: Default::default(),
+            inner: Mutex::new(ShelfInner {
+                slots: (0..n).map(|_| (None, false)).collect(),
+                open: 0,
+                hand: 0,
+            }),
         }
     }
 
     pub fn get(&self, i: usize, open: impl FnOnce() -> Res<T>) -> Res<Arc<T>> {
-        use std::sync::atomic::Ordering::Relaxed;
-        if let Some(v) = self.slots[i].get() {
-            return Ok(v.clone());
+        {
+            let mut inner = crate::flow::lock(&self.inner);
+            if let Some(v) = inner.slots[i].0.clone() {
+                inner.slots[i].1 = true;
+                return Ok(v);
+            }
         }
         let v = Arc::new(open()?);
-        if self.open.fetch_add(1, Relaxed) < KEEP_OPEN {
-            return Ok(self.slots[i].get_or_init(|| v).clone());
+        let mut inner = crate::flow::lock(&self.inner);
+        if let Some(existing) = inner.slots[i].0.clone() {
+            inner.slots[i].1 = true;
+            return Ok(existing);
         }
+        let n = inner.slots.len();
+        if inner.open >= KEEP_OPEN && n > 0 {
+            loop {
+                let h = inner.hand;
+                inner.hand = (h + 1) % n;
+                if inner.slots[h].0.is_some() {
+                    if inner.slots[h].1 {
+                        inner.slots[h].1 = false;
+                    } else {
+                        inner.slots[h].0 = None;
+                        inner.open -= 1;
+                        break;
+                    }
+                }
+            }
+        }
+        inner.slots[i] = (Some(v.clone()), true);
+        inner.open += 1;
         Ok(v)
     }
 }

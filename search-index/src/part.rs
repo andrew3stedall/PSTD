@@ -254,6 +254,12 @@ impl PartBuilder {
         self.text.gaps.freeze();
         self.text.trim();
         let total: usize = self.fields.iter().map(|f| f.ids.len()).sum();
+        let total_windows: u32 = self
+            .fields
+            .iter()
+            .flat_map(|f| &f.lens)
+            .map(|&l| l.div_ceil(WINDOW as u32))
+            .sum();
         let mut order = self.text.terms.sorted();
         // First the number of occurrences, then the next place in `postings` and the
         // last window there.
@@ -273,16 +279,25 @@ impl PartBuilder {
         }
         bytes.extend([0; PAD]);
         self.text.terms.discard();
-        if self.postings.len() < total {
-            self.postings.resize(total, 0);
+        // Allocate postings in `id` order so hot words (low ids) stay in CPU cache, and
+        // skip postings storage completely for words that occur once.
+        const SINGLE: u32 = u32::MAX;
+        let mut next = 0u32;
+        let mut starts = vec![SINGLE; heads.len()];
+        let mut occs = vec![0u32; heads.len()];
+        for (id, head) in heads.iter_mut().enumerate() {
+            let count = head.0;
+            occs[id] = count;
+            if count <= 1 {
+                head.0 = SINGLE;
+            } else {
+                starts[id] = next;
+                head.0 = next;
+                next += count.min(total_windows);
+            }
         }
-        // Group the windows of each word, in the order in which they are written.
-        let mut next = 0;
-        let mut lists: Vec<(u32, u32)> = Vec::with_capacity(order.len());
-        for &id in &order {
-            let count = std::mem::replace(&mut heads[id as usize].0, next);
-            lists.push((next, count));
-            next += count;
+        if self.postings.len() < next as usize {
+            self.postings.resize(next as usize, 0);
         }
         let mut window = 0u32;
         for field in &self.fields {
@@ -292,22 +307,40 @@ impl PartBuilder {
                 for part in source.chunks(WINDOW) {
                     for &id in part {
                         let head = &mut heads[id as usize];
-                        self.postings[head.0 as usize] = window;
-                        head.0 += u32::from(head.1 != window);
-                        head.1 = window;
+                        if head.1 != window {
+                            if head.0 != SINGLE {
+                                self.postings[head.0 as usize] = window;
+                                head.0 += 1;
+                            }
+                            head.1 = window;
+                        }
                     }
                     window += 1;
                 }
                 ids = rest;
             }
         }
+        debug_assert_eq!(window, total_windows);
         // Text code: a Huffman code for the class, then the number in the class.
         let mut classes = [0u32; CLASSES];
         let mut weights = [0u64; CLASSES];
         let mut tokens = Vec::with_capacity(order.len());
-        for (&id, list) in order.iter().zip(&mut lists) {
-            let (n, df) = (list.1, heads[id as usize].0 - list.0);
-            list.1 = df;
+        let mut lists: Vec<(u32, u32)> = Vec::with_capacity(order.len());
+        for &id in &order {
+            let n = occs[id as usize];
+            let start = starts[id as usize];
+            let (pos, df) = if start == SINGLE {
+                (heads[id as usize].1, 1)
+            } else {
+                let df = heads[id as usize].0 - start;
+                let pos = if df == 1 {
+                    self.postings[start as usize]
+                } else {
+                    start
+                };
+                (pos, df)
+            };
+            lists.push((pos, df));
             let c = if is_hot(df, window) {
                 hot_class(n)
             } else {
@@ -317,6 +350,7 @@ impl PartBuilder {
             classes[c] += 1;
             weights[c] += u64::from(n);
         }
+        drop((starts, occs));
         let mut codes = vec![0u64; heads.len()];
         drop(heads);
         let huffman = Huffman::new(&weights);
@@ -348,6 +382,7 @@ impl PartBuilder {
                 }
                 let room = TEXT_UNIT - count % TEXT_UNIT;
                 let (unit, rest) = ids.split_at(room.min(ids.len()));
+                out.reserve(unit.len() * 8);
                 for &id in unit {
                     let code = codes[id as usize];
                     out.put(code & ((1 << 56) - 1), (code >> 56) as u32);
@@ -400,7 +435,12 @@ impl PartBuilder {
             self.facets
                 .append(order[(group[0] >> 32) as usize], &mut bytes);
             ends.push(bytes.len() as u32);
-            lists.push((start, group.len() as u32));
+            let pos = if group.len() == 1 {
+                units[start as usize]
+            } else {
+                start
+            };
+            lists.push((pos, group.len() as u32));
             start += group.len() as u32;
         }
         if bytes.len() > u32::MAX as usize {

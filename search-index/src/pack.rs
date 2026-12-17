@@ -257,6 +257,10 @@ pub struct DictWriter {
     pub books: Vec<u8>,
     /// Shared bytes of each term.
     cuts: Vec<u32>,
+    /// Scratch buffers reused across outside lists.
+    list_buf: BitWriter,
+    list_table: Vec<(u32, u32)>,
+    bitmap: Vec<u32>,
 }
 
 const ESCAPE: u32 = 31;
@@ -362,26 +366,26 @@ impl DictWriter {
                 }
                 out.put(acc, used);
             }
-            let postings = &e.postings[list.0 as usize..][..list.1 as usize];
             let count = list.1;
             let (class, extra, rest) = count_class(count);
             let (code, len) = counts.code(class);
             let universe = (e.universe)(term);
             if count == 1 {
-                let (value, more) = uniform_code(postings[0].into(), universe.into());
+                let (value, more) = uniform_code(list.0.into(), universe.into());
                 out.put(code | value << len, len + more);
             } else {
                 out.put(code | rest << len, len + extra);
-            }
-            if count > 1 && count <= INLINE {
-                let known = &mut rice[count as usize];
-                if known.0 != universe {
-                    *known = (universe, rice_k(universe.into(), count.into()));
-                }
-                let mut next = 0;
-                for &p in postings {
-                    out.rice(u64::from(p - next), known.1);
-                    next = p + 1;
+                let postings = &e.postings[list.0 as usize..][..count as usize];
+                if count <= INLINE {
+                    let known = &mut rice[count as usize];
+                    if known.0 != universe {
+                        *known = (universe, rice_k(universe.into(), count.into()));
+                    }
+                    let mut next = 0;
+                    for &p in postings {
+                        out.rice(u64::from(p - next), known.1);
+                        next = p + 1;
+                    }
                 }
             }
             if let Some(&(class, index)) = e.tokens.get(i) {
@@ -395,8 +399,16 @@ impl DictWriter {
                 }
             }
             if count > INLINE {
+                let postings = &e.postings[list.0 as usize..][..count as usize];
                 let start = self.lists.align();
-                write_list(&mut self.lists, postings, universe);
+                write_list(
+                    &mut self.lists,
+                    postings,
+                    universe,
+                    &mut self.list_buf,
+                    &mut self.list_table,
+                    &mut self.bitmap,
+                );
                 out.put((self.lists.align() - start) as u64, 40);
             }
         }
@@ -421,50 +433,50 @@ pub fn is_dense(count: u32, universe: u32) -> bool {
 }
 
 /// A bitmap, or blocks of Rice-coded gaps behind a table of first values and offsets.
-fn write_list(out: &mut BitWriter, postings: &[u32], universe: u32) {
-    let start = out.align();
+fn write_list(
+    out: &mut BitWriter,
+    postings: &[u32],
+    universe: u32,
+    buf: &mut BitWriter,
+    table: &mut Vec<(u32, u32)>,
+    bitmap: &mut Vec<u32>,
+) {
+    out.align();
     if is_dense(postings.len() as u32, universe) {
-        let (mut word, mut base) = (0u64, 0);
+        let words = (universe as usize).div_ceil(32);
+        bitmap.clear();
+        bitmap.resize(words, 0);
         for &p in postings {
-            while p - base >= 32 {
-                out.put(word, 32);
-                (word, base) = (0, base + 32);
-            }
-            word |= 1 << (p - base);
+            bitmap[(p >> 5) as usize] |= 1u32 << (p & 31);
         }
-        while base < universe {
-            out.put(word, 32);
-            (word, base) = (0, base + 32);
+        out.reserve(words * 4);
+        for &w in bitmap.iter() {
+            out.put(u64::from(w), 32);
         }
         return;
     }
-    let blocks = postings.chunks(BLOCK);
-    // The table goes first, so its offsets come from a first pass over the sizes.
-    let params: Vec<u32> = blocks
-        .clone()
-        .map(|b| {
-            let span = u64::from(b[b.len() - 1] - b[0]) + 1;
-            rice_k(span, b.len() as u64)
-        })
-        .collect();
-    let mut at = 8 * params.len();
-    for (b, &k) in blocks.clone().zip(&params) {
-        out.put(b[0].into(), 32);
-        out.put(at as u64, 32);
-        let bits: u64 = b
-            .windows(2)
-            .map(|w| u64::from((w[1] - w[0] - 1) >> k) + 1 + u64::from(k))
-            .sum();
-        at += 1 + bits.div_ceil(8) as usize;
-    }
-    for (b, &k) in blocks.zip(&params) {
-        out.align();
-        out.put(k.into(), 8);
-        for w in b.windows(2) {
-            out.rice(u64::from(w[1] - w[0] - 1), k);
+    buf.clear();
+    table.clear();
+    for b in postings.chunks(BLOCK) {
+        let off = buf.align() as u32;
+        table.push((b[0], off));
+        let span = u64::from(b[b.len() - 1] - b[0]) + 1;
+        let k = rice_k(span, b.len() as u64);
+        buf.put(k.into(), 8);
+        let mut prev = b[0];
+        for &v in &b[1..] {
+            buf.rice(u64::from(v - prev - 1), k);
+            prev = v;
         }
     }
-    debug_assert_eq!(out.align() - start, at);
+    let body = buf.bytes();
+    let header = (table.len() * 8) as u32;
+    out.reserve(header as usize + body.len());
+    for &(first, off) in table.iter() {
+        out.put(first.into(), 32);
+        out.put(u64::from(header + off), 32);
+    }
+    out.extend_bytes(body);
 }
 
 /// Values of block `data`, whose first value is `first`.
@@ -747,8 +759,12 @@ mod tests {
         for (term, list) in &terms {
             bytes.extend(term);
             ends.push(bytes.len() as u32);
-            lists.push((postings.len() as u32, list.len() as u32));
-            postings.extend(list);
+            if list.len() == 1 {
+                lists.push((list[0], 1));
+            } else {
+                lists.push((postings.len() as u32, list.len() as u32));
+                postings.extend(list);
+            }
         }
         bytes.extend([0; PAD]);
         let entries = Entries {

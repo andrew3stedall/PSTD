@@ -274,7 +274,7 @@ pub struct Column<V> {
 }
 
 /// Most rows and most text to decode ahead.
-const ROWS: usize = 512;
+const ROWS: usize = 2048;
 const AHEAD: usize = 1 << 20;
 
 impl<V: Values> Column<V> {
@@ -452,6 +452,8 @@ impl Ids {
 pub trait Sink {
     /// Called before the rows of a message are read. False skips it after checking.
     fn wants(&mut self, doc: usize) -> bool;
+    /// Called for every head row, wanted or not, to build the work digest on bootstrap.
+    fn head_row(&mut self, _key: &ByteArray, _rev: &ByteArray, _seq: i64, _upsert: bool) {}
     /// Called after each piece of text with its size, so memory can be reserved.
     fn grow(&mut self, bytes: usize) -> Res<()>;
     /// Called for each row with the size of its strings that are not text to analyse.
@@ -526,6 +528,7 @@ pub fn read_shard(spec: &ShardSpec, dir: &Path, sink: &mut dyn Sink) -> Res<()> 
             }
         }
         last = Some((sent, key.clone()));
+        sink.head_row(&key, &rev, seq, upsert);
         let wanted = sink.wants(doc);
         if wanted {
             sink.grow(size(&subject))?;

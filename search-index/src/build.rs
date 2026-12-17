@@ -83,18 +83,31 @@ pub struct Batch {
 /// Digest that is equal only for the same rev, op and payload hash.
 fn content(rev: &[u8], op: bool, hash: &[u8]) -> [u8; 8] {
     // With its length in front, no other rev can give the same bytes.
-    let mut data = (rev.len() as u64).to_le_bytes().to_vec();
-    data.extend_from_slice(rev);
-    data.push(op.into());
-    data.extend_from_slice(hash);
-    let digest = sha256(&data);
+    let len = 8 + rev.len() + 1 + hash.len();
+    let digest = if len <= 192 {
+        let mut buf = [0u8; 192];
+        buf[..8].copy_from_slice(&(rev.len() as u64).to_le_bytes());
+        buf[8..8 + rev.len()].copy_from_slice(rev);
+        buf[8 + rev.len()] = op.into();
+        buf[9 + rev.len()..len].copy_from_slice(hash);
+        sha256(&buf[..len])
+    } else {
+        let mut data = Vec::with_capacity(len);
+        data.extend_from_slice(&(rev.len() as u64).to_le_bytes());
+        data.extend_from_slice(rev);
+        data.push(op.into());
+        data.extend_from_slice(hash);
+        sha256(&data)
+    };
     digest[..8].try_into().expect("8 bytes")
 }
 
-/// A bitmap of key hashes that skips most keys of the parent.
+/// A bitmap of key hashes plus exact 32-bit hash verification that skips non-matching
+/// keys of the parent without false-positive key group reads.
 pub struct KeyFilter {
     bits: Vec<u64>,
     shift: u32,
+    exact: Vec<u32>,
 }
 
 impl KeyFilter {
@@ -102,21 +115,30 @@ impl KeyFilter {
         let size = (hashes.len() * 64)
             .next_power_of_two()
             .clamp(1 << 10, 1 << 31);
+        let mut exact = Vec::with_capacity(hashes.len());
         let mut filter = Self {
             bits: vec![0; size / 64],
             shift: 32 - size.ilog2(),
+            exact: vec![],
         };
         for h in hashes {
             let at = h >> filter.shift;
             filter.bits[at as usize / 64] |= 1 << (at % 64);
+            exact.push(h);
         }
+        exact.sort_unstable();
+        exact.dedup();
+        filter.exact = exact;
         filter
     }
 
     #[inline(always)]
     pub fn may_have(&self, hash: u32) -> bool {
         let at = hash >> self.shift;
-        self.bits[at as usize / 64] >> (at % 64) & 1 == 1
+        if self.bits[at as usize / 64] >> (at % 64) & 1 == 0 {
+            return false;
+        }
+        self.exact.binary_search(&hash).is_ok()
     }
 }
 
@@ -369,6 +391,8 @@ impl Output<'_> {
 struct ShardReader<'a> {
     shard: usize,
     applied: Option<&'a [bool]>,
+    collect_heads: bool,
+    heads: Vec<Head>,
     target: usize,
     flow: &'a Flow<'a, Batch>,
     batch: Batch,
@@ -405,6 +429,18 @@ impl Sink for ShardReader<'_> {
             self.batch.chunks.len(),
         );
         self.applied.is_none_or(|a| a[doc])
+    }
+
+    fn head_row(&mut self, key: &ByteArray, rev: &ByteArray, seq: i64, upsert: bool) {
+        if self.collect_heads {
+            self.heads.push(Head {
+                key: key.clone(),
+                rev: rev.clone(),
+                seq,
+                upsert,
+                content: [0; 8],
+            });
+        }
     }
 
     fn grow(&mut self, bytes: usize) -> Res<()> {
@@ -455,10 +491,16 @@ impl Sink for ShardReader<'_> {
 }
 
 /// Share of a shard in one part, by the sizes in its Parquet files.
-fn part_size(spec: &ShardSpec, dir: &Path) -> Res<usize> {
+/// Only splits a shard into sub-parts when there are fewer shards than `SPLIT`, so
+/// multi-shard exports avoid multiplying parts and dictionaries.
+fn part_size(spec: &ShardSpec, dir: &Path, shards: usize) -> Res<usize> {
+    let split = SPLIT.div_ceil(shards.max(1));
+    if split <= 1 {
+        return Ok(PART_TEXT);
+    }
     let rows = spec.head.rows + spec.participant.rows + spec.attachment.rows;
     let size = Table::open(&spec.chunk, dir)?.size("chunk_text")? + rows as usize * ROW;
-    Ok((size / SPLIT).clamp(MIN_PART_TEXT, PART_TEXT))
+    Ok((size / split).clamp(MIN_PART_TEXT, PART_TEXT))
 }
 
 fn text(v: &ByteArray) -> Res<&str> {
@@ -742,6 +784,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
         done: &done,
     };
     let next = AtomicUsize::new(0);
+    let readers_left = AtomicUsize::new(readers);
     let digest = Mutex::new(String::new());
     // Hashing keeps pace with reading. A chunk file takes longest, so it goes first.
     let next_file = AtomicUsize::new(0);
@@ -754,6 +797,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                 .flat_map(|s| [&s.head, &s.participant, &s.attachment]),
         );
     }
+    let bootstrap = parent.is_none();
     std::thread::scope(|s| {
         let read = || {
             fault.guard(|| {
@@ -762,10 +806,16 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                     let Some(spec) = export.shards.get(shard) else {
                         break;
                     };
-                    let target = part_size(spec, input)?;
+                    let target = part_size(spec, input, shards)?;
                     let mut sink = ShardReader {
                         shard,
                         applied: applied.get(shard).map(|a| &a[..]),
+                        collect_heads: bootstrap,
+                        heads: if bootstrap {
+                            Vec::with_capacity(spec.head.rows as usize)
+                        } else {
+                            vec![]
+                        },
                         target,
                         flow: &flow,
                         batch: Batch {
@@ -783,10 +833,19 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                     if !sink.batch.docs.is_empty() {
                         sink.send();
                     }
+                    if bootstrap {
+                        runs.add(sorted_rows(&sink.heads))?;
+                    }
                 }
                 Ok(())
             });
             flow.producer_done();
+            if bootstrap && readers_left.fetch_sub(1, Ordering::AcqRel) == 1 && !fault.is_set() {
+                fault.guard(|| {
+                    *lock(&digest) = runs.digest()?;
+                    Ok(())
+                });
+            }
         };
         for _ in 0..readers {
             s.spawn(read);
@@ -801,17 +860,14 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                 });
             });
         }
-        s.spawn(|| {
-            fault.guard(|| {
-                if parent.is_none() {
-                    parallel(readers, shards, |i| {
-                        runs.add(sorted_rows(&read_heads(&export.shards[i], input, false)?))
-                    })?;
-                }
-                *lock(&digest) = runs.digest()?;
-                Ok(())
+        if !bootstrap {
+            s.spawn(|| {
+                fault.guard(|| {
+                    *lock(&digest) = runs.digest()?;
+                    Ok(())
+                });
             });
-        });
+        }
         for _ in 0..workers {
             s.spawn(|| {
                 fault.guard(|| work(&flow, &out));
