@@ -246,6 +246,7 @@ pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
 }
 
 /// As above, keeping full property evidence only for an archive.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn message_attachment_properties(
     message_key: &str,
     blocks: &[PayloadBlock],

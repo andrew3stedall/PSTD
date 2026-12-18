@@ -1,6 +1,6 @@
 # PSTD Project Status
 
-_Last reviewed: 14 December 2026._
+_Last reviewed: 18 December 2026._
 
 ## Purpose
 
@@ -63,6 +63,8 @@ do not establish general producer compatibility.
 ## Latest completed work
 
 Attachment reference resolution now accepts the validated compact 4-byte SLENTRY form as well as the existing Unicode wide-entry form, with ambiguity and truncation remaining explicit failures. Method-6 `PR_ATTACH_DATA_OBJ` property-context references now have exact-byte wide/compact OLE data-tree regression coverage and reject duplicate mappings; broad reference/OLE producer coverage remains Partial.
+
+Generic PC property resolution preserves inline, HID, and NID provenance, resolves owner-scoped subnodes and data trees, and leaves missing or ambiguous HNIDs explicit. For attachment extraction, an unresolved `PR_ATTACH_DATA_BIN` reference can still use a unique validated SLBLOCK-to-BID mapping; unresolved four-byte references are never emitted as inline payloads. The Tika fixture recovers the exact 11,862-byte DOCX and 17,032-byte embedded EML in archive and EML workflows.
 
 Validated property-context attachments now survive missing or blank filename properties, retaining metadata and using deterministic fallback archive names while keeping method/size validation strict. Standalone `pstd-eml` now also materializes validated RTF and opaque encrypted body payloads as exact synthetic inline or external attachment-like artifacts, while invalid or unavailable sources remain explicit metadata-only records. Broader attachment methods and producer coverage remain Partial.
 

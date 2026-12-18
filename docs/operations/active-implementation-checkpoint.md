@@ -6,7 +6,7 @@ Updated: 2026-12-18
 
 - Issue #600; parent #599; branch `agent/coverage-foundation`; draft PR #611.
 - Current main is `7e3ab35`. Main already contains the generic HID/NID path (`bth`, `property_source`, `pc_tree`, `tc_reader`) with bounded owner-root lookup and unresolved HNID evidence. Do not reintroduce the older duplicated resolver from the stale PR branch.
-- Current increment: remove the attachment resolver's early return for unresolved `PR_ATTACH_DATA_BIN` so it can try the existing unique SLBLOCK-to-BID mapping. Raw unresolved four-byte HNIDs remain ineligible as inline payloads.
+- Current increment: remove the attachment resolver's early return for unresolved `PR_ATTACH_DATA_BIN` so it can try the existing unique SLBLOCK-to-BID mapping. Raw unresolved four-byte HNIDs remain ineligible as inline payloads. Added targeted current-toolchain Clippy annotations and removed obsolete unknown lint attributes to satisfy the repository's strict gate.
 
 ## Established conclusions
 
@@ -18,9 +18,14 @@ Updated: 2026-12-18
 
 - `cargo fmt` completed.
 - `cargo test --lib attachment_property_context`: 13 passed, 0 failed, including new regression `unresolved_binary_hnid_uses_only_a_unique_validated_slblock_mapping` and existing ambiguous/missing reference rejection.
+- `cargo test --all`: passed (431 library tests; all binary, integration, synthetic, and doc tests).
+- `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo run -- --help`, `cargo run -- version`, `cargo run -- inspect --help`, and `cargo run -- batch --help`: passed.
+- Exact Python wrapper command initially failed because this environment has no installed package or pip; `PYTHONPATH=python/src python -m pstd --help` passed, and the image's installed wrapper passed via `docker run --rm --entrypoint python pstd:local -m pstd --help`.
+- `docker build -t pstd:local -f docker/Dockerfile .`: passed.
 - Local `cargo run -- extract` on `tests/fixtures/upstream/tika-testPST.pst` emitted the exact expected payload sizes above.
-- Full suite, EML inline/external, ANSI attachment fixture, Clippy, Docker, and exact-head CI remain to run.
+- `pstd-eml` inline and external Tika workflows emitted 2 and 4 EML files. External mode published parent and child DOCX payloads at 11,862 bytes each and embedded EML at 17,032 bytes.
+- `git diff --check`: passed. Project status now documents the generic resolver and validated attachment fallback evidence.
 
 ## Next exact change
 
-Run the complete Tika fixture assertions, full Rust suite and ANSI fixture checks; fix any regressions, then update coverage/current-state docs to state the generic resolver evidence already on main plus the new fail-closed fallback behavior. Remove temporary workflow scaffolding only if still present, rebase/push the clean PR head, run the full gate, and merge PR #611 before closing issue #600.
+Update PR #611 description with the current-main implementation history and exact delta, replace the stale remote PR head with this clean branch, and run exact-head CI. Resolve any failures, merge PR #611, and close #600 with the resolver evidence and validation recorded. The fixture's remaining ANSI SLBLOCK width gap is tracked separately in #642; do not claim broad ANSI attachment support from this issue.

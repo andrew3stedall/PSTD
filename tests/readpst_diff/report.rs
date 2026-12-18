@@ -19,6 +19,7 @@ pub struct DifferentialReport {
     pub notes: Vec<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_differential_report(
     fixture: &FixtureManifest,
     readpst: &RunResult,

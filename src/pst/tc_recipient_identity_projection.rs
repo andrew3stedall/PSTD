@@ -25,6 +25,7 @@ pub struct RecipientIdentityProjectionReport {
     pub failure_reason: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn project_recipient_identity_strings(
     payloads: &[PayloadBlock],
     rows_nid: u32,
