@@ -1032,22 +1032,22 @@ pub(crate) struct Access<'a> {
 }
 
 impl Access<'_> {
-    fn permits(&self, scope: &[u8], key: &[u8], rev: &[u8], age: Age) -> bool {
+    fn permits(&self, scope: &[u8], key: &[u8], rev: &[u8], age: Age) -> Res<bool> {
         let (Ok(scope), Ok(key), Ok(rev)) = (
             std::str::from_utf8(scope),
             std::str::from_utf8(key),
             std::str::from_utf8(rev),
         ) else {
-            return false;
+            return Err(damaged());
         };
-        self.scopes.contains(scope)
+        Ok(self.scopes.contains(scope)
             && !self.deleted.contains(&(scope.to_owned(), key.to_owned()))
             && self.after.is_none_or(|(a, k, s, r)| {
                 (age, key, scope, rev) > (*a, k.as_str(), s.as_str(), r.as_str())
             })
             && self
                 .exact
-                .is_none_or(|(s, k, r)| (scope, key, rev) == (s.as_str(), k.as_str(), r.as_str()))
+                .is_none_or(|(s, k, r)| (scope, key, rev) == (s.as_str(), k.as_str(), r.as_str())))
     }
 }
 
@@ -1398,7 +1398,7 @@ impl Index {
                 let key = fields.bytes().ok_or_else(damaged)?;
                 let rev = fields.bytes().ok_or_else(damaged)?;
                 let scope = fields.bytes().ok_or_else(damaged)?;
-                if !access.permits(scope, key, rev, age(docs.sent[doc as usize])) {
+                if !access.permits(scope, key, rev, age(docs.sent[doc as usize]))? {
                     continue;
                 }
             }

@@ -1,6 +1,7 @@
 """Compare local service and Lucene exact-term top-10 card reads on Linux."""
 import argparse
 import concurrent.futures
+from contextlib import contextmanager
 import math
 import statistics
 import threading
@@ -26,8 +27,8 @@ def publish(state, generation):
     pending.replace(state / "current")
 
 
-def measure(command, state, initial, refreshed, users, expect):
-    publish(state, initial)
+@contextmanager
+def start_service(command):
     with tempfile.TemporaryDirectory(prefix="mail-bench-") as directory:
         path = str(Path(directory) / "socket")
         process = subprocess.Popen([*command, path])
@@ -38,61 +39,80 @@ def measure(command, state, initial, refreshed, users, expect):
                 if process.poll() is not None:
                     raise RuntimeError("service startup failed")
                 time.sleep(.01)
-            phase = threading.Barrier(users, timeout=60)
-            publication = threading.Barrier(users, action=lambda: publish(state, refreshed), timeout=60)
-
-            def worker(count, refresh=False):
-                samples = []
-                with socket.socket(socket.AF_UNIX) as client:
-                    client.settimeout(60)
-                    client.connect(path)
-                    with client.makefile("rwb") as wire:
-                        if count > 1:
-                            phase.wait()
-                        for n in range(count):
-                            if refresh and n == count // 2:
-                                publication.wait()
-                            start = time.perf_counter()
-                            wire.write(REQUEST)
-                            wire.flush()
-                            result = json.loads(wire.readline())
-                            elapsed = 1000 * (time.perf_counter() - start)
-                            if "error" in result:
-                                raise RuntimeError(result)
-                            hits = result["page"]["hits"]
-                            keys = tuple(h["key"] for h in hits)
-                            if keys not in expect or any(h["scope"] != "t1" for h in hits):
-                                raise RuntimeError("mixed generation or unexpected result")
-                            samples.append((elapsed, result["page"].get("stats", {}).get("bytes")))
-                return samples
-
-            def wave(refresh=False):
-                phase.reset()
-                with concurrent.futures.ThreadPoolExecutor(max_workers=users) as pool:
-                    futures = [pool.submit(worker, 20, refresh) for _ in range(users)]
-                    return [sample for f in futures for sample in f.result()]
-
-            def report(run):
-                before = proc(process.pid, "io", "read_bytes")
-                samples = run()
-                disk = proc(process.pid, "io", "read_bytes") - before
-                times = sorted(t for t, _ in samples)
-                out = {f"p{p}_ms": round(times[math.ceil(len(times) * p / 100) - 1], 3)
-                       for p in (50, 95, 99)}
-                out.update(disk_read_bytes=disk, peak_rss_kib=proc(process.pid, "status", "VmHWM"))
-                logical = [b for _, b in samples if b is not None]
-                if logical:
-                    out["median_logical_read_bytes"] = statistics.median(logical)
-                return out
-
-            cold = report(lambda: worker(1))
-            warm = report(wave)
-            refresh = report(lambda: wave(True))
-            return {"cold": cold, "warm": warm, "refresh": refresh,
-                    "refresh_p95_change_pct": round(100 * (refresh["p95_ms"] / warm["p95_ms"] - 1), 1)}
+            yield process, path
         finally:
             process.terminate()
             process.wait(timeout=10)
+
+
+def measure(command, state, initial, refreshed, users, expect):
+    publish(state, initial)
+    phase = threading.Barrier(users, timeout=60)
+    publication = threading.Barrier(users, action=lambda: publish(state, refreshed), timeout=60)
+
+    def worker(count, refresh=False):
+        samples = []
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(60)
+            client.connect(path)
+            with client.makefile("rwb") as wire:
+                if count > 1:
+                    phase.wait()
+                for n in range(count):
+                    if refresh and n == count // 2:
+                        publication.wait()
+                    start = time.perf_counter()
+                    wire.write(REQUEST)
+                    wire.flush()
+                    result = json.loads(wire.readline())
+                    elapsed = 1000 * (time.perf_counter() - start)
+                    if "error" in result:
+                        raise RuntimeError(result)
+                    hits = result["page"]["hits"]
+                    keys = tuple(h["key"] for h in hits)
+                    if keys not in expect or any(h["scope"] != "t1" for h in hits):
+                        raise RuntimeError("mixed generation or unexpected result")
+                    samples.append((elapsed, result["page"].get("stats", {}).get("bytes")))
+        return samples
+
+    def wave(refresh=False):
+        phase.reset()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=users) as pool:
+            futures = [pool.submit(worker, 20, refresh) for _ in range(users)]
+            return [sample for f in futures for sample in f.result()]
+
+    def report(run):
+        before = proc(process.pid, "io", "read_bytes")
+        samples = run()
+        disk = proc(process.pid, "io", "read_bytes") - before
+        times = sorted(t for t, _ in samples)
+        out = {f"p{p}_ms": round(times[math.ceil(len(times) * p / 100) - 1], 3)
+               for p in (50, 95, 99)}
+        out.update(disk_read_bytes=disk, peak_rss_kib=proc(process.pid, "status", "VmHWM"))
+        logical = [b for _, b in samples if b is not None]
+        if logical:
+            out["median_logical_read_bytes"] = statistics.median(logical)
+        return out
+
+    cold_samples = []
+    for _ in range(10):
+        with start_service(command) as (process, path):
+            cold_samples.append(report(lambda: worker(1)))
+    cold = {
+        f"p{p}_ms": sorted(sample["p50_ms"] for sample in cold_samples)[math.ceil(len(cold_samples) * p / 100) - 1]
+        for p in (50, 95, 99)
+    }
+    cold["disk_read_bytes"] = sum(sample["disk_read_bytes"] for sample in cold_samples)
+    cold["peak_rss_kib"] = max(sample["peak_rss_kib"] for sample in cold_samples)
+    if "median_logical_read_bytes" in cold_samples[0]:
+        cold["median_logical_read_bytes"] = statistics.median(
+            sample["median_logical_read_bytes"] for sample in cold_samples)
+    with start_service(command) as (process, path):
+        worker(1)
+        warm = report(wave)
+        refresh = report(lambda: wave(True))
+    return {"cold": cold, "warm": warm, "refresh": refresh,
+            "refresh_p95_change_pct": round(100 * (refresh["p95_ms"] / warm["p95_ms"] - 1), 1)}
 
 
 def main():

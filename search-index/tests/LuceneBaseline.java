@@ -79,10 +79,10 @@ class LuceneBaseline {
         }
         var baseline = new LuceneBaseline(path);
         try (var listener = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
-            listener.bind(UnixDomainSocketAddress.of(args[2]));
+            listener.bind(UnixDomainSocketAddress.of(args[2]), 384);
             while (true) {
                 var client = listener.accept();
-                Thread.startVirtualThread(() -> baseline.handle(client));
+                Thread.ofPlatform().start(() -> baseline.handle(client));
             }
         }
     }

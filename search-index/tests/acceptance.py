@@ -681,6 +681,11 @@ class Service(Base):
         delta = self.build(self.export(self.spec([[deleted("b", 2), message("new", 3)]], sha,
                                                  watermark=2)))
         compacted = self.compact(delta)
+        self.publish("current", compacted)
+        self.assertEqual(request("health")["error"]["code"], "stale_policy")
+        self.publish("current", "0" * 64)
+        self.assertEqual(request("health")["error"]["code"], "unavailable")
+        self.publish("current", sha)
         policy["source_watermark"] = 2
         policy["deleted"] = [["t1", "b"]]
         publish_policy()
