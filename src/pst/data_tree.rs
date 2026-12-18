@@ -168,6 +168,7 @@ pub fn load_attachment_data_payload(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_attachment_data(
     reader: &PstByteReader,
     bbt: &BbtIndex,

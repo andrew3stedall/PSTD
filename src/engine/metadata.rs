@@ -1494,6 +1494,7 @@ fn extract_metadata_with_limits(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_folder_hierarchy(
     reader: &PstByteReader,
     bbt: &BbtIndex,
@@ -1639,6 +1640,7 @@ fn node_identity(entry: &NbtEntry) -> String {
     format!("node_{:x}", entry.node_id.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recover_embedded_message(
     run_id: &str,
     pst_id: &str,

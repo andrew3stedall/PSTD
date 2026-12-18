@@ -210,6 +210,7 @@ impl Default for ReadpstPolicy {
 }
 
 impl ReadpstPolicy {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_flags(
         output_profile: &str,
         fallback_charset: Option<String>,

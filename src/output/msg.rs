@@ -65,6 +65,7 @@ pub struct MsgRender {
     pub artifacts: Vec<MailboxArtifact>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_profile(
     profile: OutputProfile,
     folders: &[FolderRecord],

@@ -235,6 +235,7 @@ pub(crate) fn ineligible_status(message: &MessageRecord) -> Option<&'static str>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_profile(
     profile: OutputProfile,
     folders: &[FolderRecord],
@@ -644,6 +645,7 @@ fn artifact(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_separate_attachments(
     message: &MessageRecord,
     folder_root: &str,
@@ -724,6 +726,7 @@ fn append_separate_attachments(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn serialize_message_eml(
     message: &MessageRecord,
     headers: &[HeaderProjectionRecord],

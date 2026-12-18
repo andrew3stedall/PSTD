@@ -154,6 +154,7 @@ fn append_body_kind(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn body_record(
     message: &MessageRecord,
     kind: &str,

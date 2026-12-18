@@ -246,6 +246,7 @@ pub(crate) fn attachment_payloads_from_property_context_subnodes_with_pool(
 }
 
 /// As above, keeping full property evidence only for an archive.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn message_attachment_properties(
     message_key: &str,
     blocks: &[PayloadBlock],
@@ -834,12 +835,6 @@ pub(crate) fn resolve_attachment_payload(
         }
     }
 
-    if properties
-        .value(PR_ATTACH_DATA_BIN)
-        .is_some_and(|value| value.status == "property_value_reference_unresolved")
-    {
-        return Err("attachment_payload_reference_unresolved".to_string());
-    }
     if let Some((data_nid, data_bid)) = resolved_subnode_data_reference(properties, blocks) {
         let tree = load_attachment_data_payload(
             reader,
@@ -1398,6 +1393,45 @@ mod tests {
             assert!(status.contains("data_nid=0x0000833f"));
             assert!(status.contains("data_bid=0x632"));
         }
+    }
+
+    #[test]
+    fn unresolved_binary_hnid_uses_only_a_unique_validated_slblock_mapping() {
+        let payload_bytes = b"validated attachment bytes";
+        let root = xblock(&[0x640, 0x644], payload_bytes.len() as u32);
+        let first = payload_bytes[..12].to_vec();
+        let second = payload_bytes[12..].to_vec();
+        let blocks = vec![
+            payload(0x6c6, slblock(0x833f, 0x632)),
+            payload(0x632, root.clone()),
+            payload(0x640, first.clone()),
+            payload(0x644, second.clone()),
+        ];
+        let (file, bbt) = fixture(&[
+            (0x6c6, slblock(0x833f, 0x632)),
+            (0x632, root),
+            (0x640, first),
+            (0x644, second),
+        ]);
+        let reader = PstByteReader::open(file.path()).unwrap();
+        let mut properties = method_six_properties(payload_bytes.len(), 0x833f);
+        let mut unresolved = properties.values.remove(&PR_ATTACH_DATA_OBJ).unwrap();
+        unresolved.tag = PR_ATTACH_DATA_BIN;
+        unresolved.name = "attachment_data_bin".to_string();
+        unresolved.status = "property_value_reference_unresolved".to_string();
+        properties.values.insert(PR_ATTACH_DATA_BIN, unresolved);
+
+        let (bytes, status) = resolve_attachment_payload(
+            &properties,
+            &blocks,
+            &reader,
+            &bbt,
+            ParserLimits::default(),
+        )
+        .expect("unique validated SLBLOCK mapping");
+
+        assert_eq!(bytes, payload_bytes);
+        assert!(status.contains("data_nid=0x0000833f"));
     }
 
     #[test]

@@ -209,6 +209,7 @@ impl BbtPage {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn unsupported(
         source_offset: u64,
         entry_count: u16,
