@@ -65,27 +65,17 @@ pub(crate) fn owning_subnode_root(
     block: &PayloadBlock,
     blocks: &[PayloadBlock],
 ) -> Option<BlockId> {
-    let mut owner = None;
-    for payload in blocks {
-        let bytes = &payload.bytes;
-        if bytes.len() < 8 || bytes[0..2] != [2, 0] || bytes[4..8] != [0; 4] {
-            continue;
-        }
-        let count = u16::from_le_bytes(bytes[2..4].try_into().ok()?) as usize;
-        let Some(entries) = bytes.get(8..8 + count * 24) else {
-            continue;
-        };
-        for entry in entries.as_chunks::<24>().0 {
-            if entry[8..16] == block.block_id.0.to_le_bytes() {
-                // A zero sub-BID is still an owner for ambiguity checks.
-                if owner.is_some() {
-                    return None;
-                }
-                owner = Some(BlockId(u64::from_le_bytes(entry[16..24].try_into().ok()?)));
-            }
-        }
+    let mut owners = blocks
+        .iter()
+        .filter_map(subnode_entries)
+        .flatten()
+        .filter(|entry| entry.data_block_id == block.block_id);
+    // A zero sub-BID is still an owner for ambiguity checks.
+    let owner = owners.next()?;
+    if owners.next().is_some() {
+        return None;
     }
-    owner.filter(|bid| bid.0 != 0)
+    owner.subnode_block_id
 }
 
 fn find_data_bid(

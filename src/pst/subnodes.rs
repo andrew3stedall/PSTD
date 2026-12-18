@@ -460,7 +460,8 @@ fn table_status_suffix(layouts: &[SubnodeBlockLayout]) -> String {
 
 fn slblock_count(payload: &PayloadBlock) -> Option<usize> {
     let bytes = &payload.bytes;
-    if bytes.len() < payload.bid_width
+    if !matches!(payload.bid_width, 4 | 8)
+        || bytes.len() < payload.bid_width
         || bytes[0] != SLBLOCK_TYPE
         || bytes[1] != SLBLOCK_LEAF_LEVEL
         || (payload.bid_width == 8 && bytes[4..8] != [0; 4])
