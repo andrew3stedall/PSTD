@@ -45,10 +45,6 @@ def u32(data: bytes, offset: int) -> int:
     return struct.unpack_from("<I", data, offset)[0]
 
 
-def u64(data: bytes, offset: int) -> int:
-    return struct.unpack_from("<Q", data, offset)[0]
-
-
 def page_signature(file_offset: int, bid: int) -> int:
     value = file_offset ^ bid
     return ((value >> 16) & 0xFFFF) ^ (value & 0xFFFF)
@@ -190,9 +186,6 @@ def validate(
     assert u32(message[0x0E1B_000B], 0) == 1
     assert string8(message, 0x1000_001E) == "Hello from the deterministic ANSI Stage-C fixture."
 
-    # Stage C keeps a Unicode-width SLBLOCK (8-byte header, 24-byte SLENTRY
-    # records sorted by subnode NID). This is not the ANSI layout: PSTD's
-    # attachment discovery reads Unicode-width SLBLOCKs alone (#642).
     slblock = blocks[SLBLOCK_BID]
     reference = EXTERNAL_ATTACHMENT_DATA_ID2 if external_id2 else INDIRECT_ATTACHMENT_DATA_NID
     expected_subnodes = [(NID_ATTACHMENT, ATTACHMENT_BID, 0)]
@@ -200,11 +193,10 @@ def validate(
         expected_subnodes.append((reference, ATTACHMENT_DATA_BID, 0))
     expected_subnodes.append((NID_RECIPIENT_TABLE, RECIPIENT_TABLE_BID, 0))
     assert slblock[:4] == bytes((0x02, 0x00, len(expected_subnodes), 0x00))
-    assert u32(slblock, 4) == 0
-    assert len(slblock) == 8 + 24 * len(expected_subnodes)
+    assert len(slblock) == 4 + 12 * len(expected_subnodes)
     subnodes = [
-        (u64(slblock, start), u64(slblock, start + 8), u64(slblock, start + 16))
-        for start in range(8, len(slblock), 24)
+        (u32(slblock, start), u32(slblock, start + 4), u32(slblock, start + 8))
+        for start in range(4, len(slblock), 12)
     ]
     assert subnodes == expected_subnodes, subnodes
 

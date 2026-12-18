@@ -1,9 +1,6 @@
 use crate::pst::payload::PayloadBlock;
 
-const SLBLOCK_TYPE: u8 = 0x02;
-const SLBLOCK_LEAF_LEVEL: u8 = 0x00;
-const UNICODE_SLBLOCK_HEADER_BYTES: usize = 8;
-const UNICODE_SLENTRY_BYTES: usize = 24;
+use crate::pst::subnodes::subnode_entries;
 
 #[derive(Debug, Clone)]
 pub struct TcRowPayloadCandidateReport<'a> {
@@ -18,8 +15,10 @@ pub fn resolve_row_payload_candidates<'a>(
 ) -> TcRowPayloadCandidateReport<'a> {
     let data_bids = payloads
         .iter()
-        .filter(|payload| is_unicode_slblock(&payload.bytes))
-        .flat_map(|payload| matching_data_bids(&payload.bytes, rows_nid))
+        .filter_map(subnode_entries)
+        .flatten()
+        .filter(|entry| entry.node_id == u64::from(rows_nid) && entry.data_block_id.0 != 0)
+        .map(|entry| entry.data_block_id)
         .collect::<Vec<_>>();
 
     let matching_entry_count = data_bids.len();
@@ -28,7 +27,7 @@ pub fn resolve_row_payload_candidates<'a>(
         .flat_map(|bid| {
             payloads
                 .iter()
-                .filter(move |payload| payload.block_id.0 == *bid)
+                .filter(move |payload| payload.block_id == *bid)
         })
         .collect::<Vec<_>>();
 
@@ -44,35 +43,6 @@ pub fn resolve_row_payload_candidates<'a>(
         payloads: resolved_payloads,
         status: status.to_string(),
     }
-}
-
-fn is_unicode_slblock(bytes: &[u8]) -> bool {
-    bytes.len() >= UNICODE_SLBLOCK_HEADER_BYTES
-        && bytes[0] == SLBLOCK_TYPE
-        && bytes[1] == SLBLOCK_LEAF_LEVEL
-        && bytes[4..8] == [0, 0, 0, 0]
-}
-
-fn matching_data_bids(bytes: &[u8], rows_nid: u32) -> Vec<u64> {
-    let declared_entry_count = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
-    let available_entry_count =
-        bytes.len().saturating_sub(UNICODE_SLBLOCK_HEADER_BYTES) / UNICODE_SLENTRY_BYTES;
-    let parsed_entry_count = declared_entry_count.min(available_entry_count);
-
-    (0..parsed_entry_count)
-        .filter_map(|index| {
-            let start = UNICODE_SLBLOCK_HEADER_BYTES + index * UNICODE_SLENTRY_BYTES;
-            let nid = read_u64_le(bytes, start);
-            let bid_data = read_u64_le(bytes, start + 8);
-            (nid == u64::from(rows_nid) && bid_data != 0).then_some(bid_data)
-        })
-        .collect()
-}
-
-fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
-    let mut value = [0u8; 8];
-    value.copy_from_slice(&bytes[offset..offset + 8]);
-    u64::from_le_bytes(value)
 }
 
 #[cfg(test)]
@@ -123,16 +93,16 @@ mod tests {
     }
 
     #[test]
-    fn ignores_truncated_slblock_entries() {
+    fn rejects_partial_matches_from_truncated_slblocks() {
         let mut bytes = slblock(0x82, &[(0x74, 0x7a)]).bytes;
         bytes[2..4].copy_from_slice(&2u16.to_le_bytes());
         let payloads = vec![payload(0x82, bytes), payload(0x7a, vec![0; 8])];
 
         let report = resolve_row_payload_candidates(&payloads, 0x74);
 
-        assert_eq!(report.matching_entry_count, 1);
-        assert_eq!(report.payloads.len(), 1);
-        assert_eq!(report.status, "tc_row_payload_candidates_resolved");
+        assert_eq!(report.matching_entry_count, 0);
+        assert_eq!(report.payloads.len(), 0);
+        assert_eq!(report.status, "tc_row_payload_candidates_nid_missing");
     }
 
     fn slblock(block_id: u64, entries: &[(u64, u64)]) -> PayloadBlock {
@@ -150,6 +120,7 @@ mod tests {
 
     fn payload(block_id: u64, bytes: Vec<u8>) -> PayloadBlock {
         PayloadBlock {
+            bid_width: 8,
             block_id: BlockId(block_id),
             block_ref: BlockRef {
                 block_id: BlockId(block_id),

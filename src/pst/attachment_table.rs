@@ -836,6 +836,7 @@ mod tests {
         };
         let blocks = vec![
             PayloadBlock {
+                bid_width: 8,
                 block_id: BlockId(0x106),
                 block_ref: BlockRef {
                     block_id: BlockId(0x106),
@@ -846,6 +847,7 @@ mod tests {
                 status: "test".to_string(),
             },
             PayloadBlock {
+                bid_width: 8,
                 block_id: BlockId(0x10c),
                 block_ref: BlockRef {
                     block_id: BlockId(0x10c),
@@ -1107,6 +1109,7 @@ mod tests {
 
     fn payload_block(block_id: u64, offset: u64, bytes: Vec<u8>) -> PayloadBlock {
         PayloadBlock {
+            bid_width: 8,
             block_id: BlockId(block_id),
             block_ref: BlockRef {
                 block_id: BlockId(block_id),

@@ -26,10 +26,6 @@ use crate::pst::tcinfo::TcColumnDescriptor;
 
 const HEAP_SIGNATURE: u8 = 0xec;
 const HEAP_CLIENT_TABLE_CONTEXT: u8 = 0x7c;
-const SLBLOCK_TYPE: u8 = 0x02;
-const SLBLOCK_LEAF_LEVEL: u8 = 0x00;
-const UNICODE_SLBLOCK_HEADER_BYTES: usize = 8;
-const UNICODE_SLENTRY_BYTES: usize = 24;
 const NID_TYPE_MASK: u32 = 0x1f;
 const NID_TYPE_RECIPIENT_TABLE: u32 = 0x12;
 
@@ -245,39 +241,13 @@ fn direct_recipient_table_bids(root_block_id: u64, payloads: &[PayloadBlock]) ->
     else {
         return Vec::new();
     };
-    let bytes = &root.bytes;
-    if bytes.len() < UNICODE_SLBLOCK_HEADER_BYTES
-        || bytes[0] != SLBLOCK_TYPE
-        || bytes[1] != SLBLOCK_LEAF_LEVEL
-        || bytes[4..8] != [0, 0, 0, 0]
-    {
-        return Vec::new();
-    }
-
-    let entry_count = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
-    let Some(required_len) = entry_count
-        .checked_mul(UNICODE_SLENTRY_BYTES)
-        .and_then(|entries| entries.checked_add(UNICODE_SLBLOCK_HEADER_BYTES))
-    else {
-        return Vec::new();
-    };
-    if required_len > bytes.len() {
-        return Vec::new();
-    }
-
-    (0..entry_count)
-        .filter_map(|index| {
-            let start = UNICODE_SLBLOCK_HEADER_BYTES + index * UNICODE_SLENTRY_BYTES;
-            let nid = u32::from_le_bytes([
-                bytes[start],
-                bytes[start + 1],
-                bytes[start + 2],
-                bytes[start + 3],
-            ]);
-            let mut bid_bytes = [0u8; 8];
-            bid_bytes.copy_from_slice(&bytes[start + 8..start + 16]);
-            let data_bid = u64::from_le_bytes(bid_bytes);
-            (nid & NID_TYPE_MASK == NID_TYPE_RECIPIENT_TABLE && data_bid != 0).then_some(data_bid)
+    crate::pst::subnodes::subnode_entries(root)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let nid = u32::try_from(entry.node_id).ok()?;
+            let bid = entry.data_block_id.0;
+            (nid & NID_TYPE_MASK == NID_TYPE_RECIPIENT_TABLE && bid != 0).then_some(bid)
         })
         .collect()
 }
@@ -780,6 +750,7 @@ mod tests {
 
     fn payload(block_id: u64, bytes: Vec<u8>) -> PayloadBlock {
         PayloadBlock {
+            bid_width: 8,
             block_id: BlockId(block_id),
             block_ref: BlockRef {
                 block_id: BlockId(block_id),

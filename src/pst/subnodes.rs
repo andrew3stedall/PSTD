@@ -16,16 +16,14 @@ const SYNTHETIC_CHILD_REF_MAGIC: &[u8; 4] = b"SNOD";
 const TABLE_PAYLOAD_PREFIX_BYTES: usize = 32;
 const SLBLOCK_TYPE: u8 = 0x02;
 const SLBLOCK_LEAF_LEVEL: u8 = 0x00;
-const UNICODE_SLBLOCK_HEADER_BYTES: usize = 8;
-const UNICODE_SLENTRY_BYTES: usize = 24;
 const HEAP_SIGNATURE: u8 = 0xec;
 const HEAP_CLIENT_TABLE_CONTEXT: u8 = 0x7c;
 const HEAP_CLIENT_BTH: u8 = 0xb5;
 const HEAP_CLIENT_PROPERTY_CONTEXT: u8 = 0xbc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnicodeSubnodeEntry {
-    pub node_id: u32,
+pub struct SubnodeEntry {
+    pub node_id: u64,
     pub data_block_id: BlockId,
     pub subnode_block_id: Option<BlockId>,
 }
@@ -127,9 +125,7 @@ impl MessageBlocks {
         let root_leaf = loaded
             .payloads
             .first()
-            .filter(|p| {
-                p.block_id == reference.subnode_block_id && reader.bid_width().ok() == Some(8)
-            })
+            .filter(|p| p.block_id == reference.subnode_block_id)
             .and_then(crate::pst::property_source::RootLeaf::parse);
         Self {
             loaded,
@@ -341,7 +337,7 @@ fn summarize_layouts(layouts: Vec<SubnodeBlockLayout>, sl: SlCounts) -> SubnodeL
         .filter(|layout| {
             matches!(
                 layout.layout_kind.as_str(),
-                "synthetic_child_reference" | "unicode_slblock"
+                "synthetic_child_reference" | "unicode_slblock" | "ansi_slblock"
             )
         })
         .count();
@@ -462,37 +458,43 @@ fn table_status_suffix(layouts: &[SubnodeBlockLayout]) -> String {
     )
 }
 
-pub fn unicode_subnode_entries(payload: &PayloadBlock) -> Option<Vec<UnicodeSubnodeEntry>> {
-    if !is_unicode_slblock(&payload.bytes) {
+fn slblock_count(payload: &PayloadBlock) -> Option<usize> {
+    let bytes = &payload.bytes;
+    if !matches!(payload.bid_width, 4 | 8)
+        || bytes.len() < payload.bid_width
+        || bytes[0] != SLBLOCK_TYPE
+        || bytes[1] != SLBLOCK_LEAF_LEVEL
+        || (payload.bid_width == 8 && bytes[4..8] != [0; 4])
+    {
         return None;
     }
-    let entry_count = u16::from_le_bytes([payload.bytes[2], payload.bytes[3]]) as usize;
-    let required_len = entry_count
-        .checked_mul(UNICODE_SLENTRY_BYTES)?
-        .checked_add(UNICODE_SLBLOCK_HEADER_BYTES)?;
-    if required_len > payload.bytes.len() {
-        return None;
-    }
+    let count = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+    (count > 0).then_some(count)
+}
 
-    let mut entries = Vec::with_capacity(entry_count);
-    for index in 0..entry_count {
-        let start = UNICODE_SLBLOCK_HEADER_BYTES + index * UNICODE_SLENTRY_BYTES;
-        let node_id = u64::from_le_bytes(payload.bytes[start..start + 8].try_into().ok()?);
-        let node_id = u32::try_from(node_id).ok()?;
-        let data_block_id =
-            u64::from_le_bytes(payload.bytes[start + 8..start + 16].try_into().ok()?);
-        let subnode_block_id =
-            u64::from_le_bytes(payload.bytes[start + 16..start + 24].try_into().ok()?);
-        if data_block_id == 0 {
-            return None;
-        }
-        entries.push(UnicodeSubnodeEntry {
-            node_id,
-            data_block_id: BlockId(data_block_id),
-            subnode_block_id: (subnode_block_id != 0).then_some(BlockId(subnode_block_id)),
-        });
+pub fn subnode_entries(payload: &PayloadBlock) -> Option<Vec<SubnodeEntry>> {
+    let width = payload.bid_width;
+    let count = slblock_count(payload)?;
+    let entries = payload.bytes.get(width..)?;
+    if entries.len() != count * 3 * width {
+        return None;
     }
-    Some(entries)
+    let number = |field: &[u8]| match width {
+        4 => Some(u64::from(u32::from_le_bytes(field.try_into().ok()?))),
+        8 => Some(u64::from_le_bytes(field.try_into().ok()?)),
+        _ => None,
+    };
+    entries
+        .chunks_exact(3 * width)
+        .map(|row| {
+            let sub = BlockId(number(&row[2 * width..])?);
+            Some(SubnodeEntry {
+                node_id: number(&row[..width])?,
+                data_block_id: BlockId(number(&row[width..2 * width])?),
+                subnode_block_id: (sub.0 != 0).then_some(sub),
+            })
+        })
+        .collect()
 }
 
 pub fn loaded_subnode_subtree(
@@ -545,8 +547,8 @@ fn classify_layout(payload: &PayloadBlock, sl: &mut SlCounts) -> SubnodeBlockLay
     if payload.bytes.starts_with(SYNTHETIC_CHILD_REF_MAGIC) {
         return classify_synthetic_child_reference_layout(payload);
     }
-    if is_unicode_slblock(&payload.bytes) {
-        return classify_unicode_slblock_layout(payload, sl);
+    if let Some(count) = slblock_count(payload) {
+        return classify_slblock_layout(payload, count, sl);
     }
     if payload.bytes.get(2) == Some(&HEAP_SIGNATURE) {
         return classify_heap_layout(payload);
@@ -687,68 +689,52 @@ fn unsupported_payload_layout(payload: &PayloadBlock, reason: &str) -> SubnodeBl
     }
 }
 
-fn is_unicode_slblock(bytes: &[u8]) -> bool {
-    bytes.len() >= UNICODE_SLBLOCK_HEADER_BYTES
-        && bytes[0] == SLBLOCK_TYPE
-        && bytes[1] == SLBLOCK_LEAF_LEVEL
-        && u16::from_le_bytes([bytes[2], bytes[3]]) > 0
-        && bytes[4..8] == [0, 0, 0, 0]
-}
-
-fn classify_unicode_slblock_layout(
+fn classify_slblock_layout(
     payload: &PayloadBlock,
+    declared: usize,
     sl: &mut SlCounts,
 ) -> SubnodeBlockLayout {
-    let declared_entry_count = u16::from_le_bytes([payload.bytes[2], payload.bytes[3]]) as usize;
-    let available_entry_count = payload
-        .bytes
-        .len()
-        .saturating_sub(UNICODE_SLBLOCK_HEADER_BYTES)
-        / UNICODE_SLENTRY_BYTES;
-    let parsed_entry_count = declared_entry_count.min(available_entry_count);
+    let encoding = if payload.bid_width == 4 {
+        "ansi"
+    } else {
+        "unicode"
+    };
+    let entries = subnode_entries(payload);
+    let status = if entries.is_some() {
+        "classified"
+    } else {
+        "invalid_extent"
+    };
+    let entries = entries.unwrap_or_default();
     let mut child_block_ids = Vec::new();
-    let mut data_reference_count = 0usize;
-    let mut sub_reference_count = 0usize;
-
-    for index in 0..parsed_entry_count {
-        let start = UNICODE_SLBLOCK_HEADER_BYTES + index * UNICODE_SLENTRY_BYTES;
-        let bid_data = read_u64_le(&payload.bytes, start + 8);
-        let bid_sub = read_u64_le(&payload.bytes, start + 16);
-        if bid_data != 0 {
-            data_reference_count += 1;
-            child_block_ids.push(BlockId(bid_data));
+    let mut data_count = 0;
+    let mut sub_count = 0;
+    for entry in &entries {
+        if entry.data_block_id.0 != 0 {
+            data_count += 1;
+            child_block_ids.push(entry.data_block_id);
         }
-        if bid_sub != 0 {
-            sub_reference_count += 1;
-            child_block_ids.push(BlockId(bid_sub));
+        if let Some(sub) = entry.subnode_block_id {
+            sub_count += 1;
+            child_block_ids.push(sub);
         }
     }
 
-    sl.entries += parsed_entry_count;
-    sl.data += data_reference_count;
-    sl.sub += sub_reference_count;
-    let status = if parsed_entry_count == declared_entry_count {
-        "subnode_layout_unicode_slblock_classified"
-    } else {
-        "subnode_layout_unicode_slblock_truncated"
-    };
+    sl.entries += entries.len();
+    sl.data += data_count;
+    sl.sub += sub_count;
     SubnodeBlockLayout {
         block_id: payload.block_id,
         offset: payload.block_ref.offset.0,
         size: payload.block_ref.size,
         byte_len: payload.bytes.len(),
-        layout_kind: "unicode_slblock".to_string(),
+        layout_kind: format!("{encoding}_slblock"),
         child_block_ids,
         status: format!(
-            "{status}; subnode_slblock_entries={parsed_entry_count}; subnode_slblock_declared_entries={declared_entry_count}; subnode_slblock_data_references={data_reference_count}; subnode_slblock_sub_references={sub_reference_count}"
+            "subnode_layout_{encoding}_slblock_{status}; subnode_slblock_entries={}; subnode_slblock_declared_entries={declared}; subnode_slblock_data_references={data_count}; subnode_slblock_sub_references={sub_count}",
+            entries.len(),
         ),
     }
-}
-
-fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
-    let mut value = [0u8; 8];
-    value.copy_from_slice(&bytes[offset..offset + 8]);
-    u64::from_le_bytes(value)
 }
 
 fn classify_synthetic_child_reference_layout(payload: &PayloadBlock) -> SubnodeBlockLayout {
@@ -835,7 +821,7 @@ mod tests {
 
     use super::{
         classify_subnode_block_layout, classify_subnode_payloads, load_recursive_subnode_blocks,
-        loaded_subnode_subtree, unicode_subnode_entries, SubnodeReference,
+        loaded_subnode_subtree, subnode_entries, SubnodeReference,
     };
     use crate::pst::bbt::{BbtEntry, BbtIndex};
     use crate::pst::limits::ParserLimits;
@@ -954,7 +940,7 @@ mod tests {
         let sibling = payload(0xa2, vec![5, 6, 7, 8]);
         let payloads = vec![nested_root.clone(), nested_data.clone(), sibling];
 
-        let entries = unicode_subnode_entries(&nested_root).expect("valid SLBLOCK entries");
+        let entries = subnode_entries(&nested_root).expect("valid SLBLOCK entries");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].node_id, 0x692);
         assert_eq!(entries[0].data_block_id, BlockId(0x92));
@@ -1033,6 +1019,7 @@ mod tests {
 
     fn payload(block_id: u64, bytes: Vec<u8>) -> PayloadBlock {
         PayloadBlock {
+            bid_width: 8,
             block_id: BlockId(block_id),
             block_ref: BlockRef {
                 block_id: BlockId(block_id),

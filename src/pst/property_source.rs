@@ -8,6 +8,7 @@ use crate::pst::limits::ParserLimits;
 use crate::pst::payload::{payload_for_read, PayloadBlock};
 use crate::pst::primitives::BlockId;
 use crate::pst::reader::PstByteReader;
+use crate::pst::subnodes::{subnode_entries, SubnodeEntry};
 
 pub(crate) fn resolve_values(
     bth: &mut BthMap,
@@ -64,27 +65,17 @@ pub(crate) fn owning_subnode_root(
     block: &PayloadBlock,
     blocks: &[PayloadBlock],
 ) -> Option<BlockId> {
-    let mut owner = None;
-    for payload in blocks {
-        let bytes = &payload.bytes;
-        if bytes.len() < 8 || bytes[0..2] != [2, 0] || bytes[4..8] != [0; 4] {
-            continue;
-        }
-        let count = u16::from_le_bytes(bytes[2..4].try_into().ok()?) as usize;
-        let Some(entries) = bytes.get(8..8 + count * 24) else {
-            continue;
-        };
-        for entry in entries.as_chunks::<24>().0 {
-            if entry[8..16] == block.block_id.0.to_le_bytes() {
-                // A zero sub-BID is still an owner for ambiguity checks.
-                if owner.is_some() {
-                    return None;
-                }
-                owner = Some(BlockId(u64::from_le_bytes(entry[16..24].try_into().ok()?)));
-            }
-        }
+    let mut owners = blocks
+        .iter()
+        .filter_map(subnode_entries)
+        .flatten()
+        .filter(|entry| entry.data_block_id == block.block_id);
+    // A zero sub-BID is still an owner for ambiguity checks.
+    let owner = owners.next()?;
+    if owners.next().is_some() {
+        return None;
     }
-    owner.filter(|bid| bid.0 != 0)
+    owner.subnode_block_id
 }
 
 fn find_data_bid(
@@ -97,33 +88,18 @@ fn find_data_bid(
     find_subnode_entry(root, nid, reader, bbt, limits).map(|(data, _)| data)
 }
 
-/// Parsed once for the common single Unicode leaf. The recursive layout
-/// classifier permits partial evidence, whereas typed lookups require a
-/// complete leaf. Keep wide keys, duplicate entries and zero BIDs until lookup.
+/// Parsed once for the common single leaf. Preserve wide keys, duplicate
+/// entries and zero BIDs until lookup.
 #[derive(Debug)]
 pub(super) struct RootLeaf {
     reference: crate::pst::primitives::BlockRef,
-    entries: Vec<(u64, BlockId, BlockId)>,
+    entries: Vec<SubnodeEntry>,
 }
 
 impl RootLeaf {
     pub(super) fn parse(block: &PayloadBlock) -> Option<Self> {
-        let bytes = &block.bytes;
-        if bytes.len() < 8 || bytes[..2] != [2, 0] {
-            return None;
-        }
-        let count = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
-        if count == 0 {
-            return None;
-        }
-        let records = bytes.get(8..8 + count * 24)?.as_chunks::<24>().0;
-        let mut entries = Vec::with_capacity(records.len());
-        for entry in records {
-            let word =
-                |i: usize| u64::from_le_bytes(entry[i..i + 8].try_into().expect("8 byte field"));
-            entries.push((word(0), BlockId(word(8)), BlockId(word(16))));
-        }
-        entries.sort_unstable_by_key(|e| e.0);
+        let mut entries = subnode_entries(block)?;
+        entries.sort_unstable_by_key(|entry| entry.node_id);
         Some(Self {
             reference: block.block_ref,
             entries,
@@ -132,15 +108,18 @@ impl RootLeaf {
 
     fn lookup(&self, nid: u32) -> Option<(BlockId, Option<BlockId>)> {
         let key = u64::from(nid);
-        let i = self.entries.partition_point(|entry| entry.0 < key);
-        let &(found, data, sub) = self.entries.get(i)?;
-        if found != key
-            || data.0 == 0
-            || self.entries.get(i + 1).is_some_and(|entry| entry.0 == key)
+        let i = self.entries.partition_point(|entry| entry.node_id < key);
+        let entry = self.entries.get(i)?;
+        if entry.node_id != key
+            || entry.data_block_id.0 == 0
+            || self
+                .entries
+                .get(i + 1)
+                .is_some_and(|next| next.node_id == key)
         {
             return None;
         }
-        Some((data, (sub.0 != 0).then_some(sub)))
+        Some((entry.data_block_id, entry.subnode_block_id))
     }
 }
 
@@ -178,38 +157,33 @@ pub(crate) fn find_subnode_entry(
         if bytes.len() < header || bytes[0] != 2 || bytes[1] > 1 {
             return None;
         }
-        let level = bytes[1];
+        if bytes[1] == 0 {
+            for entry in subnode_entries(&payload)? {
+                if entry.node_id == u64::from(nid) {
+                    if entry.data_block_id.0 == 0 {
+                        return None;
+                    }
+                    matches.push((entry.data_block_id, entry.subnode_block_id));
+                }
+            }
+            continue;
+        }
         let count = u16::from_le_bytes(bytes[2..4].try_into().ok()?) as usize;
-        let stride = width * if level == 0 { 3 } else { 2 };
-        if count == 0 || header + count * stride > bytes.len() {
+        let stride = width * 2;
+        if count == 0 || header + count * stride != bytes.len() {
             return None;
         }
-        for index in 0..count {
-            let start = header + index * stride;
-            let number = |offset| -> Option<u64> {
-                let field = bytes.get(offset..offset + width)?;
-                Some(if width == 4 {
-                    u32::from_le_bytes(field.try_into().ok()?) as u64
-                } else {
-                    u64::from_le_bytes(field.try_into().ok()?)
-                })
+        for entry in bytes[header..].chunks_exact(stride) {
+            let field = &entry[width..];
+            let child = if width == 4 {
+                u64::from(u32::from_le_bytes(field.try_into().ok()?))
+            } else {
+                u64::from_le_bytes(field.try_into().ok()?)
             };
-            // Compare the complete stored key. An unrelated wide key must not
-            // be truncated or mistaken for the requested local NID.
-            let key = number(start)?;
-            let data = BlockId(number(start + width)?);
-            if data.0 == 0 {
-                if level == 1 || key == u64::from(nid) {
-                    return None;
-                }
-                continue;
+            if child == 0 {
+                return None;
             }
-            if level == 1 {
-                pending.push((data, depth + 1));
-            } else if key == u64::from(nid) {
-                let sub = number(start + 2 * width)?;
-                matches.push((data, (sub != 0).then_some(BlockId(sub))));
-            }
+            pending.push((BlockId(child), depth + 1));
         }
     }
     if matches.len() == 1 {
@@ -336,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn truncated_leaf_can_supply_layout_evidence_but_never_a_typed_reference() {
+    fn truncated_leaf_never_loads_children_or_supplies_a_typed_reference() {
         let mut entries = leaf(&[(0x31f, 0x200)]);
         entries[2] = 2;
         let (file, bbt) = fixture(&[(0x102, entries), (0x200, b"data".to_vec())]);
@@ -350,7 +324,7 @@ mod tests {
         };
         let scoped = reader.for_message(&bbt, Some(&reference), limits);
         let blocks = scoped.message_blocks().unwrap();
-        assert_eq!(blocks.loaded().payloads.len(), 2);
+        assert_eq!(blocks.loaded().payloads.len(), 1);
         assert!(blocks.root_leaf.is_none());
         assert_eq!(find_subnode_entry(root, 0x31f, &scoped, &bbt, limits), None);
     }
