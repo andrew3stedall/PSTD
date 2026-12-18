@@ -32,6 +32,7 @@ const LEASE: Duration = Duration::from_secs(60);
 struct Policy {
     epoch: i64,
     expires_unix: u64,
+    source_watermark: i64,
     grants: BTreeMap<String, BTreeSet<String>>,
     deleted: BTreeSet<(String, String)>,
 }
@@ -72,6 +73,7 @@ struct Cursor {
 struct Service {
     root: PathBuf,
     state: PathBuf,
+    lease: Duration,
     latest: Mutex<Option<Arc<Generation>>>,
     connections: AtomicU64,
     requests: AtomicU64,
@@ -120,12 +122,20 @@ impl Service {
     }
 
     fn handle(&self, request: Request, cursor: &mut Option<Cursor>) -> Res<Value> {
+        if cursor
+            .as_ref()
+            .is_some_and(|saved| Instant::now() >= saved.expires)
+        {
+            *cursor = None;
+        }
         let mut exact = None;
         let (generation, query, token, after, expires) = match request {
             Request::Health => {
                 let generation = self.generation()?;
                 let (_, policy) = self.policy()?;
-                if policy.epoch != generation.index.policy_epoch() {
+                if policy.epoch != generation.index.policy_epoch()
+                    || policy.source_watermark < generation.index.watermark()
+                {
                     return Ok(error("stale_policy"));
                 }
                 return Ok(json!({"status":"ready","generation":generation.digest}));
@@ -144,7 +154,7 @@ impl Service {
                     query.get().as_bytes().to_vec(),
                     token,
                     None,
-                    Instant::now() + LEASE,
+                    Instant::now() + self.lease,
                 )
             }
             Request::Next { token } => {
@@ -175,12 +185,14 @@ impl Service {
                     query,
                     token,
                     None,
-                    Instant::now() + LEASE,
+                    Instant::now() + self.lease,
                 )
             }
         };
         let (raw, policy) = self.policy()?;
-        if policy.epoch != generation.index.policy_epoch() {
+        if policy.epoch != generation.index.policy_epoch()
+            || policy.source_watermark < generation.index.watermark()
+        {
             return Ok(error("stale_policy"));
         }
         let Some(scopes) = policy.grants.get(&token).filter(|s| !s.is_empty()) else {
@@ -199,6 +211,12 @@ impl Service {
             Err(e) if e.is::<BudgetExhausted>() => return Ok(error("budget_exhausted")),
             Err(e) => return Err(e),
         };
+        let current = self.generation()?;
+        if current.index.policy_epoch() != policy.epoch
+            || current.index.watermark() > policy.source_watermark
+        {
+            return Ok(error("stale_policy"));
+        }
         if raw != self.policy()?.0 {
             return Ok(error("policy_changed"));
         }
@@ -254,12 +272,13 @@ impl Service {
     }
 }
 
-pub(crate) fn run(root: PathBuf, state: PathBuf, socket: &Path) -> Res<()> {
+pub(crate) fn run(root: PathBuf, state: PathBuf, socket: &Path, lease: Duration) -> Res<()> {
     let listener = UnixListener::bind(socket)?;
     fs::set_permissions(socket, Permissions::from_mode(0o600))?;
     let service = Arc::new(Service {
         root,
         state,
+        lease,
         latest: Mutex::new(None),
         connections: AtomicU64::new(0),
         requests: AtomicU64::new(0),

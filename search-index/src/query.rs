@@ -1065,6 +1065,10 @@ impl Index {
         self.manifest.policy_epoch
     }
 
+    pub(crate) fn watermark(&self) -> i64 {
+        self.manifest.source_watermark
+    }
+
     pub(crate) fn serve(&self, line: &[u8], access: &Access<'_>) -> Res<Option<Answer>> {
         let mut query = match parse(line) {
             Ok(query) => query,
@@ -1289,7 +1293,14 @@ impl Index {
             found.retain(|c| c.age <= last);
         }
         let mut hits = self.cards(found, &reads)?;
-        hits.sort_by(|a, b| a.position().cmp(&b.position()));
+        hits.sort_by(|a, b| {
+            (age(a.sent_us), &a.key, &a.scope, &a.rev).cmp(&(
+                age(b.sent_us),
+                &b.key,
+                &b.scope,
+                &b.rev,
+            ))
+        });
         hits.truncate(q.limit);
         if access.is_some_and(|a| reads.bytes.get() > a.byte_budget) {
             return Err(BudgetExhausted.into());
@@ -1359,6 +1370,7 @@ impl Index {
         }
         let (mut next, end) = (next as u32, end as u32);
         let mut left = q.limit;
+        let mut identity_block = None;
         while left > 0 {
             let Some(doc) = all(&mut filters, view, next, end)? else {
                 break;
@@ -1372,8 +1384,14 @@ impl Index {
                     return Err(BudgetExhausted.into());
                 }
                 let number = doc / CARD_BLOCK as u32;
-                let data = part.cards(number, reads)?;
-                let mut fields = Fields(&data);
+                if identity_block
+                    .as_ref()
+                    .is_none_or(|(block, _)| *block != number)
+                {
+                    identity_block = Some((number, part.cards(number, reads)?));
+                }
+                let (_, data) = identity_block.as_ref().ok_or_else(damaged)?;
+                let mut fields = Fields(data);
                 for _ in 0..doc % CARD_BLOCK as u32 {
                     card(&mut fields, None).ok_or_else(damaged)?;
                 }

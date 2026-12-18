@@ -11,6 +11,7 @@ import os
 import random
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -609,6 +610,102 @@ class Generations(Base):
         packed = self.manifest(self.compact(sha))
         self.assertEqual(packed["work_digest"], m["work_digest"])
         self.assertEqual((packed["run"], packed["parent"], packed["source_watermark"]), ("compact", sha, 7))
+
+
+@unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Unix socket required")
+class Service(Base):
+    def publish(self, name, content):
+        path = self.path("control")
+        path.write_text(content)
+        path.replace(self.tmp / name)
+
+    def connect(self, lease=60):
+        # Keep the Unix socket path under the OS limit even in a deep checkout.
+        directory = tempfile.TemporaryDirectory(prefix="mail-index-")
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "socket"
+        process = subprocess.Popen([EXE, "serve", "--root", self.root, "--state",
+                                    self.tmp, "--socket", path, "--lease-seconds", str(lease)])
+        self.addCleanup(process.wait, timeout=10)
+        self.addCleanup(process.terminate)
+        client = socket.socket(socket.AF_UNIX)
+        self.addCleanup(client.close)
+        client.settimeout(10)
+        for _ in range(200):
+            try:
+                client.connect(str(path))
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                time.sleep(.01)
+        else:
+            self.fail("service did not open socket")
+        wire = client.makefile("rwb")
+        self.addCleanup(wire.close)
+
+        def request(op, **kwargs):
+            wire.write(json.dumps({"op": op, **kwargs}).encode() + b"\n")
+            wire.flush()
+            return json.loads(wire.readline())
+
+        return request
+
+    def test_publication_compaction_revocation_and_expiry(self):
+        sha = self.build(self.export(self.spec([
+            [message("a", 1), message("b", 1), message("c", 1)],
+            [message("private", 2, scope="t2")],
+        ])))
+        policy = {"epoch": 1, "source_watermark": 1,
+                  "expires_unix": int(time.time()) + 120,
+                  "grants": {"reader": ["t1"]}, "deleted": []}
+
+        def publish_policy():
+            self.publish("policy.json", json.dumps(policy))
+
+        publish_policy()
+        self.publish("current", sha)
+        request = self.connect()
+        self.assertEqual(request("health")["status"], "ready")
+        query = {"scopes": ["t1", "t2"], "limit": 1}
+
+        def search():
+            return request("search", token="reader", query=query)
+
+        def keys(result):
+            return [hit["key"] for hit in result["page"]["hits"]]
+
+        first = search()
+        self.assertEqual(keys(first), ["a"])
+        rev = first["page"]["hits"][0]["rev"]
+        self.assertEqual(keys(request("open", token="reader", scope="t1", key="a", rev=rev)), ["a"])
+        self.assertEqual(keys(request("open", token="reader", scope="t2", key="private", rev=rev)), [])
+        delta = self.build(self.export(self.spec([[deleted("b", 2), message("new", 3)]], sha,
+                                                 watermark=2)))
+        compacted = self.compact(delta)
+        policy["source_watermark"] = 2
+        policy["deleted"] = [["t1", "b"]]
+        publish_policy()
+        self.publish("current", compacted)
+        page = request("next", token="reader")
+        self.assertEqual(page["generation"], sha)
+        self.assertEqual(keys(page), ["c"])
+        self.assertEqual(keys(request("next", token="reader")), [])
+        current = search()
+        self.assertEqual(current["generation"], compacted)
+        self.assertEqual(keys(current), ["new"])
+        policy["grants"] = {}
+        publish_policy()
+        self.assertEqual(request("next", token="reader")["error"]["code"], "access_denied")
+        policy["expires_unix"] = 1
+        publish_policy()
+        self.assertEqual(search()["error"]["code"], "unavailable")
+        policy["expires_unix"] = int(time.time()) + 120
+        policy["grants"] = {"reader": ["t1"]}
+        publish_policy()
+        expiring = self.connect(lease=1)
+        self.assertTrue(expiring("search", token="reader", query=query)["cursor"])
+        time.sleep(1.05)
+        self.assertEqual(expiring("next", token="reader")["error"]["code"], "cursor_expired")
+
 
 
 class Safety(Base):

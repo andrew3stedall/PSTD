@@ -25,7 +25,7 @@ const USAGE: &str = "usage:
   mail-index compact --root DIR --manifest SHA --run ID [--small-docs N] [--threads N] [--memory-mb N]
   mail-index query   --root DIR --manifest SHA --queries FILE
   mail-index list    --root DIR --manifest SHA
-  mail-index serve   --root DIR --state DIR --socket PATH";
+  mail-index serve   --root DIR --state DIR --socket PATH [--lease-seconds N]";
 
 /// Limits for building and compaction.
 pub struct Options {
@@ -129,11 +129,12 @@ fn run() -> Res<()> {
         }
         #[cfg(unix)]
         "serve" => {
-            let args = Args::parse(rest, &["root", "state", "socket"])?;
+            let args = Args::parse(rest, &["root", "state", "socket", "lease-seconds"])?;
             return service::run(
                 args.get("root")?.into(),
                 args.get("state")?.into(),
                 std::path::Path::new(args.get("socket")?),
+                std::time::Duration::from_secs(args.number("lease-seconds", 60, 1)?.min(60) as u64),
             );
         }
         "help" | "--help" | "-h" => {
