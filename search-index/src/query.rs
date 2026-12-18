@@ -138,7 +138,7 @@ fn strings<'a>(name: &str, v: &'a Json) -> Parsed<Vec<&'a str>> {
         return invalid(format!("{name} must not be empty"));
     }
     let text = |v: &'a Json| match v {
-        Json::Text(s) => Ok(&s[..]),
+        Json::Text(s) if !s.trim().is_empty() => Ok(&s[..]),
         _ => invalid(format!("{name} must hold strings")),
     };
     list.iter().map(text).collect()
@@ -154,7 +154,7 @@ fn object<'a>(name: &str, v: &'a Json) -> Parsed<&'a [(String, Json)]> {
 
 fn string<'a>(name: &str, v: &'a Json) -> Parsed<&'a str> {
     match v {
-        Json::Text(s) => Ok(s),
+        Json::Text(s) if !s.trim().is_empty() => Ok(s),
         _ => invalid(format!("{name} must be a string")),
     }
 }

@@ -1,0 +1,262 @@
+"""Loopback REST gateway for the owner-only mail-index socket."""
+import argparse
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import socket
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+MAX_REQUEST = 60 * 1024
+MAX_FRAME = 64 * 1024
+MAX_RESPONSE = 16 * 1024 * 1024
+TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{1,512}")
+
+
+class ApiError(Exception):
+    def __init__(self, status, code):
+        self.status = status
+        self.body = {"error": {"code": code}}
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def decode(data):
+    def object_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("repeated key")
+            result[key] = value
+        return result
+
+    def invalid_constant(_):
+        raise ValueError("invalid constant")
+
+    return json.loads(data.decode("utf-8"), object_pairs_hook=object_pairs,
+                      parse_constant=invalid_constant)
+
+
+def opaque(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def unpack(value):
+    data = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+    if opaque(data) != value:
+        raise ValueError("noncanonical identifier")
+    return data
+
+
+class Gateway:
+    def __init__(self, path, lease, rate):
+        self.path = str(path)
+        self.lease = lease
+        self.rate = rate
+        self.key = secrets.token_bytes(32)
+        self.window = -1
+        self.requests = 0
+
+    def index(self, request):
+        frame = encode(request) + b"\n"
+        if len(frame) > MAX_FRAME:
+            raise ApiError(413, "request_too_large")
+        try:
+            with socket.socket(socket.AF_UNIX) as conn:
+                conn.settimeout(5)
+                conn.connect(self.path)
+                conn.sendall(frame)
+                with conn.makefile("rb") as reader:
+                    line = reader.readline(MAX_RESPONSE + 1)
+                    if len(line) > MAX_RESPONSE or not line.endswith(b"\n"):
+                        raise ValueError("invalid response frame")
+                    return decode(line)
+        except (OSError, ValueError, RecursionError):
+            raise ApiError(503, "unavailable") from None
+
+    def binding(self, token, query):
+        return hmac.digest(self.key, encode([token, query]), "sha256").hex()
+
+    def sign(self, page, expiry, binding):
+        payload = encode([page, expiry, binding])
+        return opaque(payload + hmac.digest(self.key, payload, "sha256"))
+
+    def resume(self, cursor, binding):
+        try:
+            raw = unpack(cursor)
+            payload, tag = raw[:-32], raw[-32:]
+            if not hmac.compare_digest(hmac.digest(self.key, payload, "sha256"), tag):
+                raise ValueError("invalid signature")
+            page, expiry, expected = decode(payload)
+            if not hmac.compare_digest(binding, expected):
+                raise ValueError("binding mismatch")
+        except (TypeError, ValueError, binascii.Error):
+            raise ApiError(400, "invalid_cursor") from None
+        if time.monotonic() >= expiry:
+            raise ApiError(410, "cursor_expired")
+        return page, expiry
+
+    def dispatch(self, token, method, target, body):
+        window = int(time.monotonic())
+        if window != self.window:
+            self.window, self.requests = window, 0
+        self.requests += 1
+        if self.requests > self.rate:
+            raise ApiError(429, "throttled")
+
+        url = urlsplit(target)
+        searching = method == "POST" and url.path == "/v1/search" and not url.query
+        if searching:
+            if (not isinstance(body, dict) or set(body) - {"query", "cursor", "require_complete"}
+                    or not isinstance(body.get("query"), dict)
+                    or type(body.get("require_complete", False)) is not bool):
+                raise ApiError(400, "invalid_request")
+            query = body["query"]
+            strict = body.get("require_complete", False)
+            binding = self.binding(token, [query, strict])
+            expiry = time.monotonic() + self.lease
+            page = None
+            if "cursor" in body:
+                page, expiry = self.resume(body["cursor"], binding)
+            response = self.index({"api_search": {
+                "token": token, "query": query, "page": page, "require_complete": strict,
+            }})
+        elif method == "GET" and url.path.startswith("/v1/messages/"):
+            try:
+                identifier = url.path.removeprefix("/v1/messages/")
+                identity = decode(unpack(identifier))
+                params = parse_qs(url.query, keep_blank_values=True, strict_parsing=True,
+                                  max_num_fields=1, errors="strict")
+                [revision] = params["revision"]
+                if (not isinstance(identity, list) or len(identity) != 2
+                        or not all(isinstance(v, str) and v for v in identity)
+                        or not revision):
+                    raise ValueError("invalid identity")
+                scope, key = identity
+            except (KeyError, ValueError, RecursionError):
+                raise ApiError(400, "invalid_request") from None
+            response = self.index({"api_open": {
+                "token": token, "scope": scope, "key": key, "rev": revision,
+            }})
+        else:
+            raise ApiError(404, "not_found")
+
+        if "error" in response:
+            code = response["error"]["code"]
+            status = {"access_denied": 403, "invalid_query": 400, "unsupported_query": 400,
+                      "partial_coverage": 409, "budget_exhausted": 422}.get(code, 503)
+            return status, response
+
+        if searching and time.monotonic() >= expiry:
+            raise ApiError(410, "cursor_expired")
+        hits = response["page"]["hits"]
+        for hit in hits:
+            hit["id"] = opaque(encode([hit["scope"], hit["key"]]))
+            hit["matched_sources"] = []
+            if searching:
+                hit["matched_sources"] = [
+                    {"field": field} for field in ("subject", "body") if field in query
+                ]
+                hit["matched_sources"].extend(
+                    {"field": "attachment_" + field, "attachment_key": key}
+                    for key in hit["matched_attachments"]
+                    for field in ("name", "content") if field in query.get("attachment", {})
+                )
+        result = {"generation": response["generation"],
+                  "coverage_warnings": response["coverage_warnings"]}
+        if searching:
+            after = response["after"]
+            result["hits"] = hits
+            result["cursor"] = (self.sign({"generation": result["generation"], "after": after},
+                                          expiry, binding) if after is not None else None)
+        elif hits:
+            result["message"] = hits[0]
+        else:
+            raise ApiError(404, "not_found")
+        return 200, result
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(3)
+        super().setup()
+
+    def log_message(self, *_args):
+        pass
+
+    def respond(self, status, response):
+        data = encode(response)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if status == 429:
+            self.send_header("Retry-After", "1")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_api(self):
+        try:
+            port = self.server.server_port
+            if (self.headers.get_all("Host") not in ([f"127.0.0.1:{port}"], [f"localhost:{port}"])
+                    or self.headers.get("Origin") is not None):
+                raise ApiError(403, "access_denied")
+            auth = self.headers.get_all("Authorization", [])
+            scheme, _, token = auth[0].partition(" ") if len(auth) == 1 else ("", "", "")
+            if scheme.lower() != "bearer" or not TOKEN.fullmatch(token):
+                raise ApiError(401, "authentication_required")
+            body = None
+            if self.command == "POST":
+                lengths = self.headers.get_all("Content-Length", [])
+                if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0])
+                        or self.headers.get("Transfer-Encoding") is not None):
+                    raise ApiError(400, "invalid_request")
+                if self.headers.get_content_type() != "application/json":
+                    raise ApiError(415, "invalid_content_type")
+                length = int(lengths[0])
+                if length > MAX_REQUEST:
+                    raise ApiError(413, "request_too_large")
+                data = self.rfile.read(length)
+                if len(data) != length:
+                    raise ApiError(400, "invalid_request")
+                body = decode(data)
+            status, result = self.server.gateway.dispatch(token, self.command, self.path, body)
+        except ApiError as exc:
+            status, result = exc.status, exc.body
+        except (ValueError, TypeError, RecursionError):
+            status, result = 400, {"error": {"code": "invalid_request"}}
+        self.respond(status, result)
+
+    do_POST = do_GET = handle_api
+
+
+class Server(HTTPServer):
+    def handle_error(self, request, client_address):
+        # Exception traces can contain request paths and input values.
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--socket", required=True)
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--lease-seconds", type=int, choices=range(1, 61), default=60)
+    parser.add_argument("--requests-per-second", type=int, default=30)
+    args = parser.parse_args()
+    if args.requests_per_second < 1:
+        parser.error("rate must be positive")
+    with Server(("127.0.0.1", args.port), Handler) as server:
+        server.gateway = Gateway(args.socket, args.lease_seconds, args.requests_per_second)
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
