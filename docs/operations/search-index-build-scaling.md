@@ -60,3 +60,15 @@ Verification hashes the manifest and every referenced pack, checks pack
 lengths and all expected message identities, and compares ordered hits for
 300 seeded queries across both builds. The machine-readable results and
 verification digests are written to `results.json` in the run directory.
+
+### Optional 45M rehearsal
+
+For a single 45M local build, allow at most 30 minutes total for generation
+and build, keep the 8 GiB RSS ceiling and reserve at least 30 GiB of free
+disk throughout. Admit the run only when measured-scale projections for
+the input, index and temporary build files fit that envelope.
+
+Deferred on this host. At the measured density, the 6,429,004,003-byte
+input projects to about 289 GB for 45M messages. The filesystem had about
+264 GB free before the 1M run, so the projected input alone exceeds the
+available disk, before accounting for packs, scratch space or the reserve.
