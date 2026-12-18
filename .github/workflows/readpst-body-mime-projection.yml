@@ -60,16 +60,15 @@ jobs:
           keys = {part['part_key'] for part in parts}
           if any(part['parent_part_key'] not in keys for part in parts if part['parent_part_key']):
               raise SystemExit('MIME parent ownership reference is missing')
-          unresolved_html = next(
-              body for body in bodies
-              if body['message_key'] == 'msg_58f39dbbca78135b' and body['body_type'] == 'html'
-          )
-          html_part = next(
-              part for part in parts
-              if part['source_body_key'] == unresolved_html['body_key']
-          )
-          if html_part['authoritative'] or html_part['decoded_size_bytes'] is not None:
-              raise SystemExit('unresolved HTML was promoted to an authoritative MIME body')
+          html_bodies = [body for body in bodies if body['body_type'] == 'html']
+          assert len(html_bodies) == 2
+          for body in html_bodies:
+              matching_parts = [part for part in parts if part['source_body_key'] == body['body_key']]
+              assert len(matching_parts) == 1, body['message_key']
+              html_part = matching_parts[0]
+              assert html_part['media_type'] == 'text/html' and html_part['authoritative']
+              assert html_part['decoded_size_bytes'] == body['size_bytes'] > 0
+              assert html_part['decoded_sha256'] == body['sha256']
           text_part = next(
               part for part in parts
               if part['message_key'] == 'msg_58f39dbbca78135b' and part['source_body_key']
@@ -87,7 +86,7 @@ jobs:
                   'mime_part_count': len(parts),
                   'body_record_count': len(bodies),
                   'deterministic_mime_jsonl': True,
-                  'unresolved_html_non_authoritative': True,
+                  'recovered_html_authoritative': True,
                   'text_decoded_hash_present': True,
               }, indent=2) + '\n', encoding='utf-8'
           )

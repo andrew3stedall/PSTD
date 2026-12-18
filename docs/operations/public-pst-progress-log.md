@@ -294,3 +294,24 @@ plus one structured To recipient that had been missing with the legacy fixture
 encoding. Independent structure validation, repeat extraction, inline MIME and
 external materialization, and truncated-file rejection passed for all six
 variants. Stage C still uses the controlled attachment Property Context layout.
+
+## Large Property Context body recovery (#639)
+
+Unicode SLENTRY slots in the approved Tika corpus carry a local 32-bit NID
+with nonzero upper bytes. Property-reference lookup now matches the local NID
+within the owning namespace and rejects collisions, including entries that
+differ only in the upper bytes. Full-width BIDs and data-tree validation still
+govern the resolved bytes.
+
+`tika-testPST.pst` gains four text and three HTML payloads, bringing valid
+bodies from 4 files / 816 bytes to 11 files / 20,887 bytes. The same property
+lookup also recovers five transport-header references. Canonical TAR size
+changes from 796,160 to 1,419,776 bytes. All nine recipients and all three
+attachment payloads (40,756 bytes) remain byte-identical. The standalone child
+EML now includes recovered HTML, while the canonical method-5 attachment
+retains its validated plain-text projection.
+
+`tika-various-body-types.pst` gains two HTML payloads (1,804 and 2,576
+bytes). The authoritative MIME rows carry the same lengths and hashes.
+The original `sample.pst` progress workflow still reports 11 folders, one
+extracted message and zero attachments.

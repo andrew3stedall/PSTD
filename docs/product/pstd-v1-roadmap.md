@@ -36,9 +36,9 @@ Current merged baseline (through ATT-11 and ROBUST-07):
 - eight folders (with `Éléments supprimés` nested under `/Début du fichier de données Outlook` via NBT parent IDs) and seven exact top-level physical message owners;
 - eight messages including two data-tree Property Context messages with recovered subject/sender and one separately linked method-5 child;
 - nine directly owned SMTP recipient records read from recipient tables by column tag;
-- 11 body records with four valid body payloads totalling 816 bytes (large Tika bodies that remain present-but-unresolved are tracked in #639);
+- 11 body records with 11 validated payloads totalling 20,887 bytes;
 - three attachment records and three exact attachment payloads totalling 40,756 bytes (including the 11,862-byte DOCX and 17,032-byte embedded child);
-- deterministic inline and external EML assembly, with the method-5 `message/rfc822` payload byte-identical to the 17,032-byte standalone child EML;
+- deterministic inline and external EML assembly, with a 17,032-byte method-5 `message/rfc822` payload and an 18,707-byte standalone child that adds recovered HTML;
 - fail-closed rejection of missing, mismatched, duplicate, nested, ambiguous, and unsafe child candidates.
 
 ### ANSI structural and controlled fixture baselines
