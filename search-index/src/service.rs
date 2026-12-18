@@ -1,0 +1,305 @@
+//! Local JSON-lines protocol over a Unix domain socket.
+use crate::{
+    query::{self, Access, BudgetExhausted, Index, Position},
+    store::is_digest,
+    Res,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, Permissions},
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const MAX_LINE: u64 = 64 << 10;
+const MAX_POLICY: u64 = 8 << 20;
+const CONNECTIONS: u64 = 384;
+const LEASE: Duration = Duration::from_secs(60);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    epoch: i64,
+    expires_unix: u64,
+    source_watermark: i64,
+    grants: BTreeMap<String, BTreeSet<String>>,
+    deleted: BTreeSet<(String, String)>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Health,
+    Metrics,
+    Search {
+        token: String,
+        query: Box<serde_json::value::RawValue>,
+    },
+    Next {
+        token: String,
+    },
+    Open {
+        token: String,
+        scope: String,
+        key: String,
+        rev: String,
+    },
+}
+
+struct Generation {
+    digest: String,
+    index: Index,
+}
+
+struct Cursor {
+    generation: Arc<Generation>,
+    query: Vec<u8>,
+    token: String,
+    after: Position,
+    expires: Instant,
+}
+
+struct Service {
+    root: PathBuf,
+    state: PathBuf,
+    lease: Duration,
+    latest: Mutex<Option<Arc<Generation>>>,
+    connections: AtomicU64,
+    requests: AtomicU64,
+    errors: AtomicU64,
+}
+
+fn bounded(path: &Path, limit: u64) -> Res<Vec<u8>> {
+    let mut data = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return Err("control file exceeds size limit".into());
+    }
+    Ok(data)
+}
+
+fn error(code: &str) -> Value {
+    json!({"error":{"code":code}})
+}
+
+impl Service {
+    fn generation(&self) -> Res<Arc<Generation>> {
+        let mut latest = self.latest.lock().map_err(|_| "generation lock poisoned")?;
+        let bytes = bounded(&self.state.join("current"), 128)?;
+        let digest = std::str::from_utf8(&bytes)?.trim();
+        if !is_digest(digest) {
+            return Err("invalid generation pointer".into());
+        }
+        if let Some(current) = latest.as_ref().filter(|g| g.digest == digest) {
+            return Ok(current.clone());
+        }
+        let generation = Arc::new(Generation {
+            digest: digest.to_owned(),
+            index: query::load(&self.root, digest)?,
+        });
+        *latest = Some(generation.clone());
+        Ok(generation)
+    }
+
+    fn policy(&self) -> Res<(Vec<u8>, Policy)> {
+        let raw = bounded(&self.state.join("policy.json"), MAX_POLICY)?;
+        let policy: Policy = serde_json::from_slice(&raw)?;
+        if policy.expires_unix <= SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() {
+            return Err("policy expired".into());
+        }
+        Ok((raw, policy))
+    }
+
+    fn handle(&self, request: Request, cursor: &mut Option<Cursor>) -> Res<Value> {
+        if cursor
+            .as_ref()
+            .is_some_and(|saved| Instant::now() >= saved.expires)
+        {
+            *cursor = None;
+        }
+        let mut exact = None;
+        let (generation, query, token, after, expires) = match request {
+            Request::Health => {
+                let generation = self.generation()?;
+                let (_, policy) = self.policy()?;
+                if policy.epoch != generation.index.policy_epoch()
+                    || policy.source_watermark < generation.index.watermark()
+                {
+                    return Ok(error("stale_policy"));
+                }
+                return Ok(json!({"status":"ready","generation":generation.digest}));
+            }
+            Request::Metrics => {
+                return Ok(json!({
+                    "connections":self.connections.load(Relaxed),
+                    "requests":self.requests.load(Relaxed),
+                    "errors":self.errors.load(Relaxed),
+                }))
+            }
+            Request::Search { token, query } => {
+                *cursor = None;
+                (
+                    self.generation()?,
+                    query.get().as_bytes().to_vec(),
+                    token,
+                    None,
+                    Instant::now() + self.lease,
+                )
+            }
+            Request::Next { token } => {
+                let Some(saved) = cursor.take() else {
+                    return Ok(error("cursor_expired"));
+                };
+                if Instant::now() >= saved.expires || saved.token != token {
+                    return Ok(error("cursor_expired"));
+                }
+                (
+                    saved.generation,
+                    saved.query,
+                    token,
+                    Some(saved.after),
+                    saved.expires,
+                )
+            }
+            Request::Open {
+                token,
+                scope,
+                key,
+                rev,
+            } => {
+                let query = serde_json::to_vec(&json!({"scopes":[scope],"limit":1}))?;
+                exact = Some((scope, key, rev));
+                (
+                    self.generation()?,
+                    query,
+                    token,
+                    None,
+                    Instant::now() + self.lease,
+                )
+            }
+        };
+        let (raw, policy) = self.policy()?;
+        if policy.epoch != generation.index.policy_epoch()
+            || policy.source_watermark < generation.index.watermark()
+        {
+            return Ok(error("stale_policy"));
+        }
+        let Some(scopes) = policy.grants.get(&token).filter(|s| !s.is_empty()) else {
+            return Ok(error("access_denied"));
+        };
+        let access = Access {
+            scopes,
+            deleted: &policy.deleted,
+            after: after.as_ref(),
+            exact: exact.as_ref(),
+            byte_budget: 128 << 20,
+        };
+        let answer = match generation.index.serve(&query, &access) {
+            Ok(Some(answer)) => answer,
+            Ok(None) => return Ok(error("invalid_query")),
+            Err(e) if e.is::<BudgetExhausted>() => return Ok(error("budget_exhausted")),
+            Err(e) => return Err(e),
+        };
+        let current = self.generation()?;
+        if current.index.policy_epoch() != policy.epoch
+            || current.index.watermark() > policy.source_watermark
+        {
+            return Ok(error("stale_policy"));
+        }
+        if raw != self.policy()?.0 {
+            return Ok(error("policy_changed"));
+        }
+        if Instant::now() >= expires {
+            return Ok(error("cursor_expired"));
+        }
+        let digest = generation.digest.clone();
+        if exact.is_none() {
+            *cursor = answer.hits.last().map(|hit| Cursor {
+                generation,
+                query,
+                token,
+                after: hit.position(),
+                expires,
+            });
+        }
+        Ok(json!({"generation":digest,"page":answer,"cursor":exact.is_none() && cursor.is_some()}))
+    }
+
+    fn connection(&self, stream: UnixStream) -> Res<()> {
+        stream.set_read_timeout(Some(LEASE))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let mut reader = BufReader::new(stream);
+        let mut cursor = None;
+        loop {
+            let mut line = Vec::new();
+            let size = reader
+                .by_ref()
+                .take(MAX_LINE + 1)
+                .read_until(b'\n', &mut line)?;
+            if size == 0 || size as u64 > MAX_LINE || line.last() != Some(&b'\n') {
+                return Ok(());
+            }
+            self.requests.fetch_add(1, Relaxed);
+            let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match serde_json::from_slice(&line) {
+                    Ok(request) => self
+                        .handle(request, &mut cursor)
+                        .unwrap_or_else(|_| error("unavailable")),
+                    Err(_) => error("invalid_request"),
+                }
+            }))
+            .unwrap_or_else(|_| {
+                cursor = None;
+                error("unavailable")
+            });
+            if response.get("error").is_some() {
+                self.errors.fetch_add(1, Relaxed);
+            }
+            serde_json::to_writer(reader.get_mut(), &response)?;
+            reader.get_mut().write_all(b"\n")?;
+        }
+    }
+}
+
+pub(crate) fn run(root: PathBuf, state: PathBuf, socket: &Path, lease: Duration) -> Res<()> {
+    let listener = UnixListener::bind(socket)?;
+    fs::set_permissions(socket, Permissions::from_mode(0o600))?;
+    let service = Arc::new(Service {
+        root,
+        state,
+        lease,
+        latest: Mutex::new(None),
+        connections: AtomicU64::new(0),
+        requests: AtomicU64::new(0),
+        errors: AtomicU64::new(0),
+    });
+    for stream in listener.incoming() {
+        let stream = stream?;
+        if service.connections.fetch_add(1, Relaxed) >= CONNECTIONS {
+            service.connections.fetch_sub(1, Relaxed);
+            continue;
+        }
+        let worker = service.clone();
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let _ = worker.connection(stream);
+                worker.connections.fetch_sub(1, Relaxed);
+            })
+            .is_err()
+        {
+            service.connections.fetch_sub(1, Relaxed);
+        }
+    }
+    Ok(())
+}
