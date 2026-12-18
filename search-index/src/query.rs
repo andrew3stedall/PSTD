@@ -980,7 +980,7 @@ struct Candidate {
 }
 
 #[derive(Serialize)]
-struct Hit {
+pub(crate) struct Hit {
     key: String,
     rev: String,
     scope: String,
@@ -1005,9 +1005,80 @@ struct Stats {
 }
 
 #[derive(Serialize)]
-struct Answer {
-    hits: Vec<Hit>,
+pub(crate) struct Answer {
+    pub(crate) hits: Vec<Hit>,
     stats: Stats,
+}
+
+pub(crate) type Position = (Age, String, String, String);
+
+impl Hit {
+    pub(crate) fn position(&self) -> Position {
+        (
+            age(self.sent_us),
+            self.key.clone(),
+            self.scope.clone(),
+            self.rev.clone(),
+        )
+    }
+}
+
+pub(crate) struct Access<'a> {
+    pub scopes: &'a BTreeSet<String>,
+    pub deleted: &'a BTreeSet<(String, String)>,
+    pub after: Option<&'a Position>,
+    pub exact: Option<&'a (String, String, String)>,
+    pub byte_budget: u64,
+}
+
+impl Access<'_> {
+    fn permits(&self, scope: &[u8], key: &[u8], rev: &[u8], age: Age) -> bool {
+        let (Ok(scope), Ok(key), Ok(rev)) = (
+            std::str::from_utf8(scope),
+            std::str::from_utf8(key),
+            std::str::from_utf8(rev),
+        ) else {
+            return false;
+        };
+        self.scopes.contains(scope)
+            && !self.deleted.contains(&(scope.to_owned(), key.to_owned()))
+            && self.after.is_none_or(|(a, k, s, r)| {
+                (age, key, scope, rev) > (*a, k.as_str(), s.as_str(), r.as_str())
+            })
+            && self
+                .exact
+                .is_none_or(|(s, k, r)| (scope, key, rev) == (s.as_str(), k.as_str(), r.as_str()))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct BudgetExhausted;
+impl std::fmt::Display for BudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("query read budget exhausted")
+    }
+}
+impl std::error::Error for BudgetExhausted {}
+
+impl Index {
+    pub(crate) fn policy_epoch(&self) -> i64 {
+        self.manifest.policy_epoch
+    }
+
+    pub(crate) fn serve(&self, line: &[u8], access: &Access<'_>) -> Res<Option<Answer>> {
+        let mut query = match parse(line) {
+            Ok(query) => query,
+            Err(_) => return Ok(None),
+        };
+        query.facets.push(
+            access
+                .scopes
+                .iter()
+                .map(|s| facet(FACET_SCOPE, s))
+                .collect(),
+        );
+        self.search(&query, Some(access)).map(Some)
+    }
 }
 
 struct RoutingSlot {
@@ -1016,8 +1087,8 @@ struct RoutingSlot {
     open: OnceLock<(RoutingPack, u64, u64)>,
 }
 
-struct Index<'a> {
-    root: &'a Path,
+pub(crate) struct Index {
+    root: std::path::PathBuf,
     manifest: Manifest,
     shelf: Shelf<Part>,
     cache: Arc<PageCache>,
@@ -1026,11 +1097,11 @@ struct Index<'a> {
     order: Vec<usize>,
 }
 
-impl Index<'_> {
+impl Index {
     fn open(&self, i: usize, reads: &Reads) -> Res<Arc<Part>> {
         let part = self.shelf.get(i, || {
             self.manifest
-                .open_cached(self.root, i, Some(self.cache.clone()), &Reads::default())
+                .open_cached(&self.root, i, Some(self.cache.clone()), &Reads::default())
         })?;
         reads.enter(&part);
         Ok(part)
@@ -1042,7 +1113,7 @@ impl Index<'_> {
             None => {
                 let own = Reads::default();
                 let opened = self.manifest.open_routing(
-                    self.root,
+                    &self.root,
                     slot.pack_index,
                     Some(self.cache.clone()),
                     &own,
@@ -1165,7 +1236,7 @@ impl Index<'_> {
         Ok(allowed)
     }
 
-    fn search(&self, q: &Query) -> Res<Answer> {
+    fn search(&self, q: &Query, access: Option<&Access<'_>>) -> Res<Answer> {
         let reads = Reads::default();
         let part_count = self.manifest.part_count();
         let mut in_range = vec![false; part_count];
@@ -1208,7 +1279,7 @@ impl Index<'_> {
                     part: &part,
                     reads: &reads,
                 },
-                cutoff,
+                (cutoff, access),
                 &mut found,
             )?;
             found.sort_by_key(|c| c.age);
@@ -1218,8 +1289,11 @@ impl Index<'_> {
             found.retain(|c| c.age <= last);
         }
         let mut hits = self.cards(found, &reads)?;
-        hits.sort_by(|a, b| (age(a.sent_us), &a.key).cmp(&(age(b.sent_us), &b.key)));
+        hits.sort_by(|a, b| a.position().cmp(&b.position()));
         hits.truncate(q.limit);
+        if access.is_some_and(|a| reads.bytes.get() > a.byte_budget) {
+            return Err(BudgetExhausted.into());
+        }
         Ok(Answer {
             hits,
             stats: Stats {
@@ -1235,9 +1309,10 @@ impl Index<'_> {
         q: &Query,
         index: usize,
         view: View,
-        cutoff: Option<Age>,
+        boundary: (Option<Age>, Option<&Access<'_>>),
         found: &mut Vec<Candidate>,
     ) -> Res<()> {
+        let (cutoff, access) = boundary;
         let View { part, reads } = view;
         let mut filters = vec![];
         for names in &q.facets {
@@ -1292,6 +1367,23 @@ impl Index<'_> {
             if part.is_dead(doc) {
                 continue;
             }
+            if let Some(access) = access {
+                if reads.bytes.get() > access.byte_budget {
+                    return Err(BudgetExhausted.into());
+                }
+                let number = doc / CARD_BLOCK as u32;
+                let data = part.cards(number, reads)?;
+                let mut fields = Fields(&data);
+                for _ in 0..doc % CARD_BLOCK as u32 {
+                    card(&mut fields, None).ok_or_else(damaged)?;
+                }
+                let key = fields.bytes().ok_or_else(damaged)?;
+                let rev = fields.bytes().ok_or_else(damaged)?;
+                let scope = fields.bytes().ok_or_else(damaged)?;
+                if !access.permits(scope, key, rev, age(docs.sent[doc as usize])) {
+                    continue;
+                }
+            }
             left -= 1;
             let (a, b) = (
                 docs.attachments[doc as usize],
@@ -1324,8 +1416,12 @@ impl Index<'_> {
         for group in found.chunk_by(|a, b| a.part == b.part) {
             let i = group[0].part;
             let part = self.shelf.get(i, || {
-                self.manifest
-                    .open_cached(self.root, i, Some(self.cache.clone()), &Reads::default())
+                self.manifest.open_cached(
+                    &self.root,
+                    i,
+                    Some(self.cache.clone()),
+                    &Reads::default(),
+                )
             })?;
             let same = |a: &Candidate, b: &Candidate| {
                 a.doc as usize / CARD_BLOCK == b.doc as usize / CARD_BLOCK
@@ -1408,7 +1504,7 @@ const GROUP: usize = 256;
 
 fn answer(index: &Index, line: &[u8]) -> Res<Vec<u8>> {
     let mut out = match parse(line) {
-        Ok(q) => serde_json::to_vec(&index.search(&q)?)?,
+        Ok(q) => serde_json::to_vec(&index.search(&q, None)?)?,
         Err(refusal) => {
             let (code, message) = match refusal {
                 Refusal::Invalid(m) => ("invalid_query", m),
@@ -1421,7 +1517,7 @@ fn answer(index: &Index, line: &[u8]) -> Res<Vec<u8>> {
     Ok(out)
 }
 
-pub fn run(root: &Path, digest: &str, queries: &Path) -> Res<()> {
+pub(crate) fn load(root: &Path, digest: &str) -> Res<Index> {
     let manifest = Manifest::load(root, digest)?;
     let newest = |i: usize| manifest.packs[i].part.as_ref().map(|p| age(p.newest));
     let live = |i: &usize| {
@@ -1440,14 +1536,18 @@ pub fn run(root: &Path, digest: &str, queries: &Path) -> Res<()> {
             open: OnceLock::new(),
         })
         .collect();
-    let index = Index {
-        root,
+    Ok(Index {
+        root: root.to_owned(),
         shelf: Shelf::new(manifest.part_count()),
         cache: Arc::new(PageCache::default()),
         routings,
         order,
         manifest,
-    };
+    })
+}
+
+pub fn run(root: &Path, digest: &str, queries: &Path) -> Res<()> {
+    let index = load(root, digest)?;
     let file = File::open(queries).map_err(|e| format!("cannot read the queries: {e}"))?;
     let mut lines = BufReader::new(file).split(b'\n');
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());

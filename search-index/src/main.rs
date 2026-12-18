@@ -9,6 +9,8 @@ mod part;
 mod query;
 mod read;
 mod routing;
+#[cfg(unix)]
+mod service;
 mod sha;
 mod store;
 mod tables;
@@ -22,7 +24,8 @@ const USAGE: &str = "usage:
   mail-index build   --input DIR --root DIR [--threads N] [--memory-mb N]
   mail-index compact --root DIR --manifest SHA --run ID [--small-docs N] [--threads N] [--memory-mb N]
   mail-index query   --root DIR --manifest SHA --queries FILE
-  mail-index list    --root DIR --manifest SHA";
+  mail-index list    --root DIR --manifest SHA
+  mail-index serve   --root DIR --state DIR --socket PATH";
 
 /// Limits for building and compaction.
 pub struct Options {
@@ -123,6 +126,15 @@ fn run() -> Res<()> {
         "list" => {
             let args = Args::parse(rest, &["root", "manifest"])?;
             return query::list(&PathBuf::from(args.get("root")?), args.get("manifest")?);
+        }
+        #[cfg(unix)]
+        "serve" => {
+            let args = Args::parse(rest, &["root", "state", "socket"])?;
+            return service::run(
+                args.get("root")?.into(),
+                args.get("state")?.into(),
+                std::path::Path::new(args.get("socket")?),
+            );
         }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
