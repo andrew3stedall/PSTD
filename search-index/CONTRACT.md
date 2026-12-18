@@ -68,6 +68,11 @@ Peak resident memory stays under 1.25 x memory-mb + 64 MiB, for memory-mb from
 256 up, as long as one message's text is below an eighth of memory-mb. A larger message may fail with a clear
 error. It must not be truncated.
 
+An exploratory synthetic 1M-message worker-scaling run is recorded in
+[the build performance note](../docs/operations/search-index-build-scaling.md).
+It shows the observed build-time trend and the limits of that measurement; it is
+not a production sizing guarantee.
+
 `build` and `compact` print one JSON line on success:
 `{"status":"built","manifest":"<sha256>"}` or
 `{"status":"no_changes","manifest":"<parent sha256>"}`.
