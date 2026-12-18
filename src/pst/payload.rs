@@ -14,6 +14,7 @@ use crate::pst::trailer::BlockTrailer;
 
 #[derive(Debug, Clone)]
 pub struct PayloadBlock {
+    pub(crate) bid_width: usize,
     pub block_id: BlockId,
     pub block_ref: BlockRef,
     pub bytes: Vec<u8>,
@@ -72,6 +73,7 @@ pub(crate) fn payload_for_read<'a>(
             .to_string()
     };
     Ok(std::borrow::Cow::Owned(PayloadBlock {
+        bid_width: reader.bid_width()?,
         block_id,
         block_ref,
         bytes,

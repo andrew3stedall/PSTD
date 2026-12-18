@@ -17,14 +17,9 @@ use crate::pst::payload::PayloadBlock;
 use crate::pst::payload_bytes::PayloadPool;
 use crate::pst::property_context::{PropertyContext, PropertyContextParseReport};
 use crate::pst::reader::PstByteReader;
-use crate::pst::subnodes::{loaded_subnode_subtree, unicode_subnode_entries};
+use crate::pst::subnodes::{loaded_subnode_subtree, subnode_entries};
 
 const HEAP_CLIENT_PROPERTY_CONTEXT: u8 = 0xbc;
-const UNICODE_SLBLOCK_TYPE: u8 = 0x02;
-const UNICODE_SLBLOCK_LEAF_LEVEL: u8 = 0x00;
-const UNICODE_SLBLOCK_HEADER_BYTES: usize = 8;
-const UNICODE_SLENTRY_BYTES: usize = 24;
-const COMPACT_SLENTRY_BYTES: usize = 12;
 const HNID_TYPE_MASK: u32 = 0x1f;
 const NID_TYPE_NORMAL_MESSAGE: u32 = 0x04;
 
@@ -591,9 +586,9 @@ fn embedded_object_reference(
     let data_nid = attachment_object_nid(attachment_block, attachment_properties)?;
     let mut objects = blocks
         .iter()
-        .filter_map(|payload| unicode_subnode_entries(payload).map(|entries| (payload, entries)))
+        .filter_map(|payload| subnode_entries(payload).map(|entries| (payload, entries)))
         .flat_map(|(payload, entries)| entries.into_iter().map(move |entry| (payload, entry)))
-        .filter(|(_, entry)| entry.node_id == data_nid)
+        .filter(|(_, entry)| entry.node_id == u64::from(data_nid) && entry.data_block_id.0 != 0)
         .collect::<Vec<_>>();
     if objects.len() != 1 {
         return Err(format!(
@@ -943,7 +938,7 @@ fn resolved_subnode_data_reference(
     let data_nid = attachment_data_nid(properties)?;
     let references = blocks
         .iter()
-        .flat_map(|block| slblock_data_bids_for_nid(&block.bytes, data_nid))
+        .flat_map(|block| slblock_data_bids_for_nid(block, data_nid))
         .collect::<Vec<_>>();
     if references.len() != 1 {
         return None;
@@ -964,7 +959,7 @@ fn unloaded_subnode_data_bid(properties: &PropertyContext, blocks: &[PayloadBloc
     let data_nid = attachment_data_nid(properties)?;
     let references = blocks
         .iter()
-        .flat_map(|block| slblock_data_bids_for_nid(&block.bytes, data_nid))
+        .flat_map(|block| slblock_data_bids_for_nid(block, data_nid))
         .collect::<Vec<_>>();
     let [data_bid] = references[..] else {
         return None;
@@ -991,50 +986,12 @@ fn attachment_data_nid(properties: &PropertyContext) -> Option<u32> {
     None
 }
 
-fn slblock_data_bids_for_nid(bytes: &[u8], target_nid: u32) -> Vec<u64> {
-    if bytes.len() < UNICODE_SLBLOCK_HEADER_BYTES
-        || bytes[0] != UNICODE_SLBLOCK_TYPE
-        || bytes[1] != UNICODE_SLBLOCK_LEAF_LEVEL
-        || bytes[4..8] != [0, 0, 0, 0]
-    {
-        return Vec::new();
-    }
-    let declared_entry_count = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
-    if declared_entry_count == 0 {
-        return Vec::new();
-    }
-
-    // Unicode uses 8-byte NIDs/BIDs; compact legacy tables use 4-byte fields.
-    // Try the wide representation first so a padded Unicode entry cannot be
-    // mistaken for a compact entry.
-    for entry_width in [UNICODE_SLENTRY_BYTES, COMPACT_SLENTRY_BYTES] {
-        let available_entry_count =
-            bytes.len().saturating_sub(UNICODE_SLBLOCK_HEADER_BYTES) / entry_width;
-        if declared_entry_count > available_entry_count {
-            continue;
-        }
-
-        let mut bids = Vec::new();
-        for index in 0..declared_entry_count {
-            let start = UNICODE_SLBLOCK_HEADER_BYTES + index * entry_width;
-            let (nid, bid_data) = if entry_width == UNICODE_SLENTRY_BYTES {
-                (
-                    u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap()),
-                    u64::from_le_bytes(bytes[start + 8..start + 16].try_into().unwrap()),
-                )
-            } else {
-                (
-                    u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap()) as u64,
-                    u32::from_le_bytes(bytes[start + 4..start + 8].try_into().unwrap()) as u64,
-                )
-            };
-            if nid == u64::from(target_nid) && bid_data != 0 {
-                bids.push(bid_data);
-            }
-        }
-        return bids;
-    }
-    Vec::new()
+fn slblock_data_bids_for_nid(block: &PayloadBlock, target_nid: u32) -> impl Iterator<Item = u64> {
+    subnode_entries(block)
+        .into_iter()
+        .flatten()
+        .filter(move |entry| entry.node_id == u64::from(target_nid) && entry.data_block_id.0 != 0)
+        .map(|entry| entry.data_block_id.0)
 }
 
 fn positive_integer32_property(properties: &PropertyContext, tag: u32) -> Option<i32> {
@@ -1076,8 +1033,7 @@ mod tests {
     use super::{
         embedded_attachment_record, embedded_message_nid_from_object_allocation,
         embedded_object_reference, filename_attachment_record, resolve_attachment_payload,
-        slblock_data_bids_for_nid, COMPACT_SLENTRY_BYTES, UNICODE_SLBLOCK_LEAF_LEVEL,
-        UNICODE_SLBLOCK_TYPE,
+        slblock_data_bids_for_nid,
     };
     use crate::pst::bbt::{BbtEntry, BbtIndex};
     use crate::pst::limits::ParserLimits;
@@ -1102,6 +1058,7 @@ mod tests {
 
     fn payload(block_id: u64, bytes: Vec<u8>) -> PayloadBlock {
         PayloadBlock {
+            bid_width: 8,
             block_id: BlockId(block_id),
             block_ref: BlockRef {
                 block_id: BlockId(block_id),
@@ -1117,14 +1074,14 @@ mod tests {
         slblock_with_sub(nid, bid_data, 0)
     }
 
-    fn compact_slblock(nid: u32, bid_data: u32) -> Vec<u8> {
-        let mut bytes = vec![0; 8 + COMPACT_SLENTRY_BYTES];
-        bytes[0] = UNICODE_SLBLOCK_TYPE;
-        bytes[1] = UNICODE_SLBLOCK_LEAF_LEVEL;
-        bytes[2..4].copy_from_slice(&1u16.to_le_bytes());
-        bytes[8..12].copy_from_slice(&nid.to_le_bytes());
-        bytes[12..16].copy_from_slice(&bid_data.to_le_bytes());
-        bytes
+    fn ansi_slblock(nid: u32, bid_data: u32) -> PayloadBlock {
+        let mut bytes = vec![2, 0, 1, 0];
+        bytes.extend_from_slice(&nid.to_le_bytes());
+        bytes.extend_from_slice(&bid_data.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let mut block = payload(0x6c6, bytes);
+        block.bid_width = 4;
+        block
     }
 
     fn slblock_with_sub(nid: u32, bid_data: u64, bid_sub: u64) -> Vec<u8> {
@@ -1343,56 +1300,62 @@ mod tests {
     }
 
     #[test]
-    fn resolves_compact_four_byte_slblocks_and_rejects_truncation() {
+    fn selects_ansi_slblock_width_and_rejects_mixed_or_truncated_entries() {
+        let ansi = ansi_slblock(0x833f, 0x650);
         assert_eq!(
-            slblock_data_bids_for_nid(&compact_slblock(0x833f, 0x650), 0x833f),
+            slblock_data_bids_for_nid(&ansi, 0x833f).collect::<Vec<_>>(),
             vec![0x650]
         );
-
-        let mut truncated = compact_slblock(0x833f, 0x650);
-        truncated[2..4].copy_from_slice(&2u16.to_le_bytes());
-        assert_eq!(
-            slblock_data_bids_for_nid(&truncated, 0x833f),
-            Vec::<u64>::new()
-        );
+        let mut wrong_width = ansi.clone();
+        wrong_width.bid_width = 8;
+        assert!(slblock_data_bids_for_nid(&wrong_width, 0x833f)
+            .next()
+            .is_none());
+        let mut wide = payload(0x6c6, slblock(0x833f, 0x650));
+        wide.bid_width = 4;
+        assert!(slblock_data_bids_for_nid(&wide, 0x833f).next().is_none());
+        let mut truncated = ansi;
+        truncated.bytes[2..4].copy_from_slice(&2u16.to_le_bytes());
+        assert!(slblock_data_bids_for_nid(&truncated, 0x833f)
+            .next()
+            .is_none());
     }
 
     #[test]
-    fn resolves_method_six_ole_payload_through_wide_and_compact_references() {
+    fn resolves_method_six_ole_payload_through_unicode_reference() {
         let ole_bytes = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1compound-file".to_vec();
 
-        for slblock_bytes in [slblock(0x833f, 0x632), compact_slblock(0x833f, 0x632)] {
-            let first = ole_bytes[..8].to_vec();
-            let second = ole_bytes[8..].to_vec();
-            let root = xblock(&[0x640, 0x644], ole_bytes.len() as u32);
-            let blocks = vec![
-                payload(0x6c6, slblock_bytes.clone()),
-                payload(0x632, root.clone()),
-                payload(0x640, first.clone()),
-                payload(0x644, second.clone()),
-            ];
-            let (file, bbt) = fixture(&[
-                (0x6c6, slblock_bytes),
-                (0x632, root),
-                (0x640, first),
-                (0x644, second),
-            ]);
-            let reader = PstByteReader::open(file.path()).unwrap();
-            let properties = method_six_properties(ole_bytes.len(), 0x833f);
+        let slblock_bytes = slblock(0x833f, 0x632);
+        let first = ole_bytes[..8].to_vec();
+        let second = ole_bytes[8..].to_vec();
+        let root = xblock(&[0x640, 0x644], ole_bytes.len() as u32);
+        let blocks = vec![
+            payload(0x6c6, slblock_bytes.clone()),
+            payload(0x632, root.clone()),
+            payload(0x640, first.clone()),
+            payload(0x644, second.clone()),
+        ];
+        let (file, bbt) = fixture(&[
+            (0x6c6, slblock_bytes),
+            (0x632, root),
+            (0x640, first),
+            (0x644, second),
+        ]);
+        let reader = PstByteReader::open(file.path()).unwrap();
+        let properties = method_six_properties(ole_bytes.len(), 0x833f);
 
-            let (bytes, status) = resolve_attachment_payload(
-                &properties,
-                &blocks,
-                &reader,
-                &bbt,
-                ParserLimits::default(),
-            )
-            .expect("valid method-six reference");
+        let (bytes, status) = resolve_attachment_payload(
+            &properties,
+            &blocks,
+            &reader,
+            &bbt,
+            ParserLimits::default(),
+        )
+        .expect("valid method-six reference");
 
-            assert_eq!(bytes, ole_bytes);
-            assert!(status.contains("data_nid=0x0000833f"));
-            assert!(status.contains("data_bid=0x632"));
-        }
+        assert_eq!(bytes, ole_bytes);
+        assert!(status.contains("data_nid=0x0000833f"));
+        assert!(status.contains("data_bid=0x632"));
     }
 
     #[test]
@@ -1506,17 +1469,19 @@ mod tests {
     #[test]
     fn rejects_truncated_or_mismatched_unicode_slblocks() {
         assert_eq!(
-            slblock_data_bids_for_nid(&slblock(0x833f, 0x650), 0x833f),
+            slblock_data_bids_for_nid(&payload(0x6c6, slblock(0x833f, 0x650)), 0x833f)
+                .collect::<Vec<_>>(),
             vec![0x650]
         );
         assert_eq!(
-            slblock_data_bids_for_nid(&slblock(0x833f, 0x650), 0x835f),
+            slblock_data_bids_for_nid(&payload(0x6c6, slblock(0x833f, 0x650)), 0x835f)
+                .collect::<Vec<_>>(),
             Vec::<u64>::new()
         );
         let mut truncated = slblock(0x833f, 0x650);
         truncated[2..4].copy_from_slice(&2u16.to_le_bytes());
         assert_eq!(
-            slblock_data_bids_for_nid(&truncated, 0x833f),
+            slblock_data_bids_for_nid(&payload(0x6c6, truncated), 0x833f).collect::<Vec<_>>(),
             Vec::<u64>::new()
         );
     }

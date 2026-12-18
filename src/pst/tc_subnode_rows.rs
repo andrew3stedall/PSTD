@@ -1,9 +1,6 @@
 use crate::pst::payload::PayloadBlock;
 
-const SLBLOCK_TYPE: u8 = 0x02;
-const SLBLOCK_LEAF_LEVEL: u8 = 0x00;
-const UNICODE_SLBLOCK_HEADER_BYTES: usize = 8;
-const UNICODE_SLENTRY_BYTES: usize = 24;
+use crate::pst::subnodes::subnode_entries;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TcSubnodeRowResolutionReport {
@@ -36,8 +33,10 @@ pub fn resolve_subnode_row_storage(
 ) -> TcSubnodeRowResolutionReport {
     let data_bids = payloads
         .iter()
-        .filter(|payload| is_unicode_slblock(&payload.bytes))
-        .flat_map(|payload| matching_data_bids(&payload.bytes, rows_nid))
+        .filter_map(subnode_entries)
+        .flatten()
+        .filter(|entry| entry.node_id == u64::from(rows_nid) && entry.data_block_id.0 != 0)
+        .map(|entry| entry.data_block_id)
         .collect::<Vec<_>>();
     let matching_entry_count = data_bids.len();
     let matching_payloads = data_bids
@@ -45,7 +44,7 @@ pub fn resolve_subnode_row_storage(
         .flat_map(|bid| {
             payloads
                 .iter()
-                .filter(move |payload| payload.block_id.0 == *bid)
+                .filter(move |payload| payload.block_id == *bid)
         })
         .collect::<Vec<_>>();
     resolve_row_storage(
@@ -313,35 +312,6 @@ fn infer_ordinal_row_width(row_references: &[u32], row_data_byte_len: usize) -> 
     row_data_byte_len / row_references.len()
 }
 
-fn is_unicode_slblock(bytes: &[u8]) -> bool {
-    bytes.len() >= UNICODE_SLBLOCK_HEADER_BYTES
-        && bytes[0] == SLBLOCK_TYPE
-        && bytes[1] == SLBLOCK_LEAF_LEVEL
-        && bytes[4..8] == [0, 0, 0, 0]
-}
-
-fn matching_data_bids(bytes: &[u8], rows_nid: u32) -> Vec<u64> {
-    let declared_entry_count = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
-    let available_entry_count =
-        bytes.len().saturating_sub(UNICODE_SLBLOCK_HEADER_BYTES) / UNICODE_SLENTRY_BYTES;
-    let parsed_entry_count = declared_entry_count.min(available_entry_count);
-
-    (0..parsed_entry_count)
-        .filter_map(|index| {
-            let start = UNICODE_SLBLOCK_HEADER_BYTES + index * UNICODE_SLENTRY_BYTES;
-            let nid = read_u64_le(bytes, start);
-            let bid_data = read_u64_le(bytes, start + 8);
-            (nid == u64::from(rows_nid) && bid_data != 0).then_some(bid_data)
-        })
-        .collect()
-}
-
-fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
-    let mut value = [0u8; 8];
-    value.copy_from_slice(&bytes[offset..offset + 8]);
-    u64::from_le_bytes(value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{resolve_heap_row_storage, resolve_subnode_row_storage};
@@ -467,6 +437,7 @@ mod tests {
 
     fn payload(block_id: u64, bytes: Vec<u8>) -> PayloadBlock {
         PayloadBlock {
+            bid_width: 8,
             block_id: BlockId(block_id),
             block_ref: BlockRef {
                 block_id: BlockId(block_id),

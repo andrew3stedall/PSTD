@@ -253,6 +253,7 @@ mod tests {
 
     fn payload(block_id: u64, bytes: Vec<u8>) -> PayloadBlock {
         PayloadBlock {
+            bid_width: 8,
             block_id: BlockId(block_id),
             block_ref: BlockRef {
                 block_id: BlockId(block_id),
