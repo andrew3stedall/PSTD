@@ -284,3 +284,13 @@ attachment bytes matched the default `export-files` output:
 
 Canonical `batch` retained three complete, one partial, and zero failed inputs.
 Sample progress and PQ32–36 summaries were identical to #648.
+
+## ANSI-width subnode attachment recovery (#642)
+
+The six controlled ANSI Stage-C variants now use 4-byte SLBLOCK headers and
+12-byte entries. Each recovers one attachment, matching the prior 42-byte
+payload and SHA-256 `fc1107a00b29da722c39c00794f0458c1626402f8eeab7f080ce596ba01142c1`,
+plus one structured To recipient that had been missing with the legacy fixture
+encoding. Independent structure validation, repeat extraction, inline MIME and
+external materialization, and truncated-file rejection passed for all six
+variants. Stage C still uses the controlled attachment Property Context layout.

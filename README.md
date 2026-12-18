@@ -227,7 +227,7 @@ pstd batch --input <pst-file-or-directory> --output <output-dir>
 python -m pstd --help
 ```
 
-Implemented capabilities include bounded parsing of PST headers, typed Unicode/ANSI/OST/unknown input capability classification, crypt/root readiness diagnostics, file/read/resource budgets, O(1)-indexed BBT/NBT pages, Unicode block trailer CRC verification, blocks, subnodes, Heap-on-Node allocations, BTH structures, single-block and XBLOCK/XXBLOCK data-tree Property Contexts, general column-tag Table Contexts, NBT-parent folder nesting, attachment-table reconciliation, selected MAPI values, class-aware item routing statuses, bodies, table-only recipient records, structured folder/item envelope outputs, canonical `email_content.jsonl` and attachment storage/text projections, batch state, deterministic output adapters, end-to-end typed output filtering, attachment allow-lists, and standards-aware generated MIME headers. Controlled ANSI Stage-A/B/C fixtures are validated, though Stage-C attachment discovery still requires Unicode-width SLBLOCKs (#642) and broad ANSI/producer compatibility remains Partial.
+Implemented capabilities include bounded parsing of PST headers, typed Unicode/ANSI/OST/unknown input capability classification, crypt/root readiness diagnostics, file/read/resource budgets, O(1)-indexed BBT/NBT pages, Unicode block trailer CRC verification, blocks, subnodes, Heap-on-Node allocations, BTH structures, single-block and XBLOCK/XXBLOCK data-tree Property Contexts, general column-tag Table Contexts, NBT-parent folder nesting, attachment-table reconciliation, selected MAPI values, class-aware item routing statuses, bodies, table-only recipient records, structured folder/item envelope outputs, canonical `email_content.jsonl` and attachment storage/text projections, batch state, deterministic output adapters, end-to-end typed output filtering, attachment allow-lists, and standards-aware generated MIME headers. Controlled ANSI Stage-A/B/C fixtures validate header-selected SLBLOCK widths, with broad ANSI producer compatibility still partial.
 
 ## Microsoft Purview corpus target
 
@@ -243,7 +243,7 @@ PSTD must not add java-libpst, libpst, libpff, Apache Tika, Outlook, or another 
 
 ## Important limitations
 
-PSTD is not yet a general-purpose or absolute-coverage PST-to-EML converter. Current evidence is fixture-limited and no approved Microsoft Purview export fixture is committed. Open tracked parser/scale gaps include large Tika bodies that remain present but unresolved (#639), ANSI-width SLBLOCK attachment discovery (#642), remaining super-linear paths (#618), and attachment-table reconciliation inside embedded messages. Unicode block trailer checksum verification (#624) does not yet cover ANSI/4K-page files or raw reads bypassing the payload loader. The Tika parent sender remains a raw native Exchange distinguished name rather than resolved SMTP, and broad producer/corrupt/ANSI/OST/non-mail coverage remains incomplete. Do not infer broad compatibility from the milestone count.
+PSTD is not yet a general-purpose or absolute-coverage PST-to-EML converter. Current evidence is fixture-limited and no approved Microsoft Purview export fixture is committed. Open tracked parser/scale gaps include large Tika bodies that remain present but unresolved (#639), remaining super-linear paths (#618), and attachment-table reconciliation inside embedded messages. Unicode block trailer checksum verification (#624) does not yet cover ANSI/4K-page files or raw reads bypassing the payload loader. The Tika parent sender remains a raw native Exchange distinguished name rather than resolved SMTP, and broad producer/corrupt/ANSI/OST/non-mail coverage remains incomplete. Do not infer broad compatibility from the milestone count.
 
 ## Validation gate
 
@@ -364,7 +364,6 @@ sits at the fixed subnode NID `0x692`, and its cell existence bitmap is
 most-significant-bit first. The stage-B SLBLOCK uses the ANSI layout (4-byte header,
 12-byte entries), and the stage-B message again reads one `to` recipient,
 `Recipient <recipient@example.test>`, from its recipient table. Stage-C attachment
-variants share this layout except for the SLBLOCK, which intentionally stays
-Unicode-width because PSTD's attachment discovery reads Unicode-width SLBLOCKs only
-(#642), and still stores the attachment Property Context at subnode `0x31` without an
-attachment table.
+variants also use ANSI-width SLBLOCKs and recover both the recipient and
+the attachment. The controlled fixture stores its attachment Property Context at
+subnode `0x31` without an attachment table.
