@@ -643,7 +643,7 @@ class Service(Base):
         self.addCleanup(wire.close)
 
         def request(op, **kwargs):
-            wire.write(json.dumps({"op": op, **kwargs}).encode() + b"\n")
+            wire.write(json.dumps({op: kwargs} if kwargs else op).encode() + b"\n")
             wire.flush()
             return json.loads(wire.readline())
 

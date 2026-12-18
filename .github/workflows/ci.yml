@@ -163,3 +163,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t pstd:local -f docker/Dockerfile .
+
+  local-search:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: search-index
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --all
+      - run: cargo build --locked --release --bins --examples
+      - run: python3 tests/acceptance.py --quick
