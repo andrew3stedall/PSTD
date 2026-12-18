@@ -6,6 +6,7 @@
 Standard library only. --quick skips the memory test.
 """
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from threading import Thread
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +32,7 @@ import unicodedata as ud
 import phrase_cases
 import verify
 
-RELEASE = HERE / "target" / "release"
+RELEASE = HERE / "target" / os.environ.get("MAIL_INDEX_PROFILE", "release")
 EXE = os.environ.get("MAIL_INDEX", str(RELEASE / "mail-index"))
 FIXTURE = str(RELEASE / "examples" / "export_fixture")
 CORPUS = str(RELEASE / "examples" / "gen_corpus")
@@ -647,6 +649,7 @@ class Service(Base):
             wire.flush()
             return json.loads(wire.readline())
 
+        self.socket_path = path
         return request
 
     def test_publication_compaction_revocation_and_expiry(self):
@@ -710,6 +713,145 @@ class Service(Base):
         self.assertTrue(expiring("search", token="reader", query=query)["cursor"])
         time.sleep(1.05)
         self.assertEqual(expiring("next", token="reader")["error"]["code"], "cursor_expired")
+
+
+    def test_rest_and_mcp(self):
+        sys.path.insert(0, str(HERE / "api"))
+        self.addCleanup(sys.path.remove, str(HERE / "api"))
+        from server import Gateway, Handler, Server, encode, opaque
+
+        sha = self.build(self.export(self.spec([
+            [message("a", 2, "Net revenue", body=["approve payments"],
+                     people=[person("FROM", "a@example.org"), person("TO", "b@example.org"),
+                             person("CC", "c@example.org")],
+                     files=[attached("x", text=["net revenue"])]),
+             message("b", 1, "Net revenue", files=[attached("y")])],
+            [message("private", 3, "Net revenue", scope="t2")],
+        ])))
+        policy = {"epoch": 1, "source_watermark": 1,
+                  "expires_unix": int(time.time()) + 120,
+                  "grants": {"reader": ["t1"], "other": ["t1"]}, "deleted": []}
+        self.publish("policy.json", json.dumps(policy))
+        self.publish("current", sha)
+        self.connect()
+        server = Server(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        server.gateway = Gateway(self.socket_path, 60, 1000)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        port = server.server_port
+        token_file = self.path("token")
+        token_file.touch(mode=0o600)
+        token_file.write_text("reader")
+        mcp = subprocess.Popen([sys.executable, HERE / "api/mcp_stdio.py",
+                                "--port", str(port), "--token-file", token_file],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(mcp.stdout.close)
+        self.addCleanup(mcp.stdin.close)
+        self.addCleanup(mcp.wait, timeout=10)
+        self.addCleanup(mcp.terminate)
+
+        def rpc(method, params, notification=False):
+            request = {"jsonrpc": "2.0", "method": method, "params": params}
+            if not notification:
+                request["id"] = 1
+            mcp.stdin.write(encode(request) + b"\n")
+            mcp.stdin.flush()
+            if not notification:
+                return json.loads(mcp.stdout.readline())["result"]
+
+        def rest(body=None, path="/v1/search", token="reader"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.request("GET" if body is None else "POST", path,
+                             encode(body) if body is not None else None,
+                             {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+                response = conn.getresponse()
+                return response.status, json.loads(response.read())
+            finally:
+                conn.close()
+
+        def call(name, args, expected, path="/v1/search"):
+            status, payload = rest(args if name == "search_mail" else None, path)
+            self.assertEqual(status, expected, payload)
+            result = rpc("tools/call", {"name": name, "arguments": args})
+            self.assertEqual(result["isError"], expected >= 400)
+            actual = result["structuredContent"]
+            # Each first-page request issues its own expiring capability.
+            for value in (actual, payload):
+                if value.get("cursor"):
+                    value["cursor"] = "signed"
+            self.assertEqual(actual, payload)
+            return payload
+
+        self.assertEqual(rpc("initialize", {"protocolVersion": "2025-06-18"})["protocolVersion"],
+                         "2025-06-18")
+        rpc("notifications/initialized", {}, notification=True)
+        self.assertEqual([tool["name"] for tool in rpc("tools/list", {})["tools"]],
+                         ["search_mail", "open_mail"])
+        query = {"subject": {"phrase": "NET revenue"}, "limit": 1}
+        first = call("search_mail", {"query": query}, 200)
+        self.assertEqual(first["generation"], sha)
+        hit = first["hits"][0]
+        self.assertEqual(hit["matched_sources"], [{"field": "subject"}])
+        self.assertEqual(hit["key"], "a")
+        args = {"id": hit["id"], "revision": hit["rev"]}
+        path = f"/v1/messages/{args['id']}?revision={args['revision']}"
+        self.assertEqual(call("open_mail", args, 200, path)["message"]["key"], "a")
+        cursor = rest({"query": query})[1]["cursor"]
+        page_args = {"query": query, "cursor": cursor}
+        page = call("search_mail", page_args, 200)
+        self.assertEqual([hit["key"] for hit in page["hits"]], ["b"])
+        self.assertIsNone(page["cursor"])
+        call("search_mail", {**page_args, "cursor": "A" + cursor}, 400)
+        call("search_mail", {**page_args, "query": {**query, "limit": 2}}, 400)
+        self.assertEqual(rest(page_args, token="other")[0], 400)
+        call("search_mail", {"query": {"scopes": ["t2"]}}, 403)
+        foreign = {"id": opaque(encode(["t2", "private"])), "revision": "r1"}
+        call("open_mail", foreign, 403, f"/v1/messages/{foreign['id']}?revision=r1")
+        call("search_mail", {"query": {"subject": {"substring": "revenue"}}}, 400)
+        call("search_mail", {"query": {"sender": [""]}}, 400)
+        call("search_mail", {"query": {"subject": {"phrase": "…"}}}, 400)
+        combined = call("search_mail", {"query": {
+            "sender": ["a@example.org"], "recipient": ["b@example.org"],
+            "cc": ["c@example.org"], "any_participant": ["b@example.org"],
+            "domain": {"exact": "example.org", "role": "to"},
+            "date_range": {"from": "1970-01-01T00:00:00Z"},
+            "subject": {"ordered": {"text": "net revenue"}},
+            "body": {"broad": {"text": "approving payments", "language": "en", "lemma": True}},
+            "attachment": {"name": {"exact": "FILE.TXT"}, "content": {"all": ["revenue"]}},
+        }}, 200)
+        self.assertEqual([h["key"] for h in combined["hits"]], ["a"])
+        self.assertEqual(combined["hits"][0]["matched_sources"], [
+            {"field": "subject"}, {"field": "body"},
+            {"field": "attachment_name", "attachment_key": "x"},
+            {"field": "attachment_content", "attachment_key": "x"},
+        ])
+        content = {"query": {"attachment": {"content": {"all": ["missing"]}}}}
+        self.assertEqual(call("search_mail", content, 200)["coverage_warnings"],
+                         ["attachment_text_coverage_unknown"])
+        call("search_mail", {**content, "require_complete": True}, 409)
+
+        delta = self.build(self.export(self.spec([[message("new", 3, "Net revenue")]],
+                                                 sha, watermark=2)))
+        policy["source_watermark"] = 2
+        self.publish("policy.json", json.dumps(policy))
+        self.publish("current", delta)
+        self.assertEqual(call("search_mail", page_args, 200)["generation"], sha)
+        policy["grants"].pop("reader")
+        self.publish("policy.json", json.dumps(policy))
+        call("open_mail", args, 403, path)
+        call("search_mail", page_args, 403)
+        policy["grants"]["reader"] = ["t1"]
+        self.publish("policy.json", json.dumps(policy))
+        server.gateway.lease = 0.2
+        short = rest({"query": query})[1]["cursor"]
+        time.sleep(.22)
+        call("search_mail", {"query": query, "cursor": short}, 410)
+        server.gateway.rate = 0
+        call("search_mail", {"query": query}, 429)
 
 
 

@@ -94,3 +94,8 @@ Lucene refresh p95 was 7.1% below its warm p95. Every benchmark response
 matched the expected generation and scope. Both processes recorded zero
 physical read bytes in the cached-filesystem run. Mail index median logical
 read volume was 84,016 bytes warm and 60,954.5 bytes during refresh.
+
+## REST and MCP clients
+
+See the [local REST and MCP guide](api/README.md) for setup, schemas, and client
+configuration.
