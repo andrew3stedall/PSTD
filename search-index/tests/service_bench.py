@@ -54,7 +54,14 @@ def measure(command, state, initial, refreshed, users, expect):
         samples = []
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(60)
-            client.connect(path)
+            for attempt in range(100):
+                try:
+                    client.connect(path)
+                    break
+                except ConnectionRefusedError:
+                    if attempt == 99:
+                        raise
+                    time.sleep(.01)
             with client.makefile("rwb") as wire:
                 if count > 1:
                     phase.wait()
@@ -70,7 +77,8 @@ def measure(command, state, initial, refreshed, users, expect):
                         raise RuntimeError(result)
                     hits = result["page"]["hits"]
                     keys = tuple(h["key"] for h in hits)
-                    if keys not in expect or any(h["scope"] != "t1" for h in hits):
+                    if keys != expect[int(refresh and n >= count // 2)] or any(
+                            h["scope"] != "t1" for h in hits):
                         raise RuntimeError("mixed generation or unexpected result")
                     samples.append((elapsed, result["page"].get("stats", {}).get("bytes")))
         return samples
@@ -143,8 +151,8 @@ def main():
         lucene = [java, "-Xms32m", "-Xmx512m", "-cp", f"{state}:{args.lucene_jar}", "LuceneBaseline"]
         for name, size in (("one", args.docs), ("two", args.docs + 100)):
             subprocess.run([*lucene, "build", state / name, str(size)], check=True)
-        expect = {tuple(f"k{i}" for i in range(n - 1, -1, -1) if i % 3 == 0 and i % 5 != 0)[:10]
-                  for n in (args.docs, args.docs + 100)}
+        expect = [tuple(f"k{i}" for i in range(n - 1, -1, -1) if i % 3 == 0 and i % 5 != 0)[:10]
+                  for n in (args.docs, args.docs + 100)]
         print(json.dumps({
             "users": args.users, "docs": args.docs,
             "mail_index": measure([EXE, "serve", "--root", fixture.root, "--state", state, "--socket"],

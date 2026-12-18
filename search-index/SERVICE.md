@@ -74,3 +74,23 @@ Linux physical read bytes and process peak RSS. Process-cold measurements may
 benefit from a warm filesystem cache. The Lucene reference exercises lexical
 matching and card reads for this query, with the allowed scope fixed in the
 benchmark. Refresh p95 is compared with each engine's warm p95.
+
+### Recorded 300-user run
+
+The local run used 10,000 synthetic messages, a 100-message refresh, ten
+process-cold samples, and 6,000 requests each for the warm and refresh waves.
+
+| Engine | Phase | p50 / p95 / p99 (ms) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: |
+| Mail index | Process-cold | 2.402 / 2.651 / 2.651 | 5.1 |
+| Mail index | Warm | 115.295 / 352.955 / 468.833 | 18.1 |
+| Mail index | Refresh | 108.085 / 338.243 / 454.637 | 18.7 |
+| Lucene 9.12.3 | Process-cold | 256.521 / 297.900 / 297.900 | 73.7 |
+| Lucene 9.12.3 | Warm | 134.128 / 550.619 / 826.540 | 184.9 |
+| Lucene 9.12.3 | Refresh | 134.494 / 511.341 / 744.990 | 247.6 |
+
+Mail index refresh p95 was 4.2% below warm p95, within the 10% target.
+Lucene refresh p95 was 7.1% below its warm p95. Every benchmark response
+matched the expected generation and scope. Both processes recorded zero
+physical read bytes in the cached-filesystem run. Mail index median logical
+read volume was 84,016 bytes warm and 60,954.5 bytes during refresh.
