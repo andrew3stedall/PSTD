@@ -438,6 +438,11 @@ fn parse(line: &[u8]) -> Parsed<Query> {
                             _ => return invalid("date_range has an unknown key"),
                         }
                     }
+                    if (from.is_none() && before.is_none())
+                        || from.zip(before).is_some_and(|(f, b)| f >= b)
+                    {
+                        return invalid("date_range must have a nonempty interval");
+                    }
                     q.range = Some((from, before));
                 }
                 "scopes" => {
@@ -1069,10 +1074,16 @@ impl Index {
         self.manifest.source_watermark
     }
 
-    pub(crate) fn serve(&self, line: &[u8], access: &Access<'_>) -> Res<Option<Answer>> {
+    pub(crate) fn serve_page(
+        &self,
+        line: &[u8],
+        access: &Access<'_>,
+        lookahead: bool,
+    ) -> Res<Result<(Answer, bool), &'static str>> {
         let mut query = match parse(line) {
             Ok(query) => query,
-            Err(_) => return Ok(None),
+            Err(Refusal::Invalid(_)) => return Ok(Err("invalid_query")),
+            Err(Refusal::Unsupported(_)) => return Ok(Err("unsupported_query")),
         };
         query.facets.push(
             access
@@ -1081,7 +1092,12 @@ impl Index {
                 .map(|s| facet(FACET_SCOPE, s))
                 .collect(),
         );
-        self.search(&query, Some(access)).map(Some)
+        let limit = query.limit;
+        query.limit += usize::from(lookahead);
+        let mut answer = self.search(&query, Some(access))?;
+        let more = answer.hits.len() > limit;
+        answer.hits.truncate(limit);
+        Ok(Ok((answer, more)))
     }
 }
 

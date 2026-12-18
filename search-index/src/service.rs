@@ -46,6 +46,18 @@ enum Request {
         token: String,
         query: Box<serde_json::value::RawValue>,
     },
+    ApiSearch {
+        token: String,
+        query: Box<serde_json::value::RawValue>,
+        page: Option<PageStart>,
+        require_complete: bool,
+    },
+    ApiOpen {
+        token: String,
+        scope: String,
+        key: String,
+        rev: String,
+    },
     Next {
         token: String,
     },
@@ -55,6 +67,13 @@ enum Request {
         key: String,
         rev: String,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageStart {
+    generation: String,
+    after: Position,
 }
 
 struct Generation {
@@ -129,6 +148,8 @@ impl Service {
             *cursor = None;
         }
         let mut exact = None;
+        let mut api = false;
+        let mut require_complete = false;
         let (generation, query, token, after, expires) = match request {
             Request::Health => {
                 let generation = self.generation()?;
@@ -157,6 +178,40 @@ impl Service {
                     Instant::now() + self.lease,
                 )
             }
+            Request::ApiSearch {
+                token,
+                query,
+                page,
+                require_complete: strict,
+            } => {
+                api = true;
+                require_complete = strict;
+                let (generation, after) = if let Some(page) = page {
+                    if !is_digest(&page.generation) {
+                        return Ok(error("invalid_cursor"));
+                    }
+                    let current = self.generation()?;
+                    let digest = page.generation;
+                    let generation = if current.digest == digest {
+                        current
+                    } else {
+                        Arc::new(Generation {
+                            index: query::load(&self.root, &digest)?,
+                            digest,
+                        })
+                    };
+                    (generation, Some(page.after))
+                } else {
+                    (self.generation()?, None)
+                };
+                (
+                    generation,
+                    query.get().as_bytes().to_vec(),
+                    token,
+                    after,
+                    Instant::now() + self.lease,
+                )
+            }
             Request::Next { token } => {
                 let Some(saved) = cursor.take() else {
                     return Ok(error("cursor_expired"));
@@ -172,12 +227,23 @@ impl Service {
                     saved.expires,
                 )
             }
-            Request::Open {
-                token,
-                scope,
-                key,
-                rev,
-            } => {
+            request @ (Request::Open { .. } | Request::ApiOpen { .. }) => {
+                api = matches!(request, Request::ApiOpen { .. });
+                let (Request::Open {
+                    token,
+                    scope,
+                    key,
+                    rev,
+                }
+                | Request::ApiOpen {
+                    token,
+                    scope,
+                    key,
+                    rev,
+                }) = request
+                else {
+                    unreachable!();
+                };
                 let query = serde_json::to_vec(&json!({"scopes":[scope],"limit":1}))?;
                 exact = Some((scope, key, rev));
                 (
@@ -198,6 +264,19 @@ impl Service {
         let Some(scopes) = policy.grants.get(&token).filter(|s| !s.is_empty()) else {
             return Ok(error("access_denied"));
         };
+        let api_query: Value = if api {
+            serde_json::from_slice(&query)?
+        } else {
+            Value::Null
+        };
+        if api_query["scopes"].as_array().is_some_and(|requested| {
+            requested
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|scope| !scopes.contains(scope))
+        }) {
+            return Ok(error("access_denied"));
+        }
         let access = Access {
             scopes,
             deleted: &policy.deleted,
@@ -205,12 +284,16 @@ impl Service {
             exact: exact.as_ref(),
             byte_budget: 128 << 20,
         };
-        let answer = match generation.index.serve(&query, &access) {
-            Ok(Some(answer)) => answer,
-            Ok(None) => return Ok(error("invalid_query")),
-            Err(e) if e.is::<BudgetExhausted>() => return Ok(error("budget_exhausted")),
-            Err(e) => return Err(e),
-        };
+        let (answer, more) =
+            match generation
+                .index
+                .serve_page(&query, &access, api && exact.is_none())
+            {
+                Ok(Ok(result)) => result,
+                Ok(Err(code)) => return Ok(error(if api { code } else { "invalid_query" })),
+                Err(e) if e.is::<BudgetExhausted>() => return Ok(error("budget_exhausted")),
+                Err(e) => return Err(e),
+            };
         let current = self.generation()?;
         if current.index.policy_epoch() != policy.epoch
             || current.index.watermark() > policy.source_watermark
@@ -224,6 +307,28 @@ impl Service {
             return Ok(error("cursor_expired"));
         }
         let digest = generation.digest.clone();
+        if api {
+            // Packs expose attachment states on returned cards, but contain no
+            // authorized corpus-wide completeness attestation for text searches.
+            let partial = api_query["attachment"].get("content").is_some();
+            let warnings = if partial {
+                vec!["attachment_text_coverage_unknown"]
+            } else {
+                vec![]
+            };
+            if partial && require_complete {
+                return Ok(
+                    json!({"error":{"code":"partial_coverage"},"coverage_warnings":warnings}),
+                );
+            }
+            let after = if more {
+                answer.hits.last().map(|hit| hit.position())
+            } else {
+                None
+            };
+            return Ok(json!({"generation":digest,"page":answer,"after":after,
+                             "coverage_warnings":warnings}));
+        }
         if exact.is_none() {
             *cursor = answer.hits.last().map(|hit| Cursor {
                 generation,
