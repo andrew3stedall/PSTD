@@ -721,7 +721,10 @@ class Service(Base):
         from server import Gateway, Handler, Server, encode, opaque
 
         sha = self.build(self.export(self.spec([
-            [message("a", 2, "Net revenue", files=[attached("x", text=["net revenue"])]),
+            [message("a", 2, "Net revenue", body=["approve payments"],
+                     people=[person("FROM", "a@example.org"), person("TO", "b@example.org"),
+                             person("CC", "c@example.org")],
+                     files=[attached("x", text=["net revenue"])]),
              message("b", 1, "Net revenue", files=[attached("y")])],
             [message("private", 3, "Net revenue", scope="t2")],
         ])))
@@ -811,6 +814,21 @@ class Service(Base):
         call("search_mail", {"query": {"subject": {"substring": "revenue"}}}, 400)
         call("search_mail", {"query": {"sender": [""]}}, 400)
         call("search_mail", {"query": {"subject": {"phrase": "…"}}}, 400)
+        combined = call("search_mail", {"query": {
+            "sender": ["a@example.org"], "recipient": ["b@example.org"],
+            "cc": ["c@example.org"], "any_participant": ["b@example.org"],
+            "domain": {"exact": "example.org", "role": "to"},
+            "date_range": {"from": "1970-01-01T00:00:00Z"},
+            "subject": {"ordered": {"text": "net revenue"}},
+            "body": {"broad": {"text": "approving payments", "language": "en", "lemma": True}},
+            "attachment": {"name": {"exact": "FILE.TXT"}, "content": {"all": ["revenue"]}},
+        }}, 200)
+        self.assertEqual([h["key"] for h in combined["hits"]], ["a"])
+        self.assertEqual(combined["hits"][0]["matched_sources"], [
+            {"field": "subject"}, {"field": "body"},
+            {"field": "attachment_name", "attachment_key": "x"},
+            {"field": "attachment_content", "attachment_key": "x"},
+        ])
         content = {"query": {"attachment": {"content": {"all": ["missing"]}}}}
         self.assertEqual(call("search_mail", content, 200)["coverage_warnings"],
                          ["attachment_text_coverage_unknown"])

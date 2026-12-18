@@ -438,11 +438,6 @@ fn parse(line: &[u8]) -> Parsed<Query> {
                             _ => return invalid("date_range has an unknown key"),
                         }
                     }
-                    if (from.is_none() && before.is_none())
-                        || from.zip(before).is_some_and(|(f, b)| f >= b)
-                    {
-                        return invalid("date_range must have a nonempty interval");
-                    }
                     q.range = Some((from, before));
                 }
                 "scopes" => {
