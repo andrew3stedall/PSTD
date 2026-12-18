@@ -35,7 +35,7 @@ Track compatibility by independently testable capability and approved fixture. P
 | Bcc recipients | Exact | Not exercised | Not admitted | Controlled Purview Bcc evidence |
 | SMTP addresses | Exact | Exact for all 9 rows (column-tag reader + MSB-first bitmap + data-tree PC) | Not admitted | Purview SMTP-native and Exchange combinations |
 | Legacy Exchange/native addresses | Not exercised | Exact preservation for native sender; all 9 recipients resolve to SMTP | Not admitted | Purview authoritative SMTP mapping evidence and explicit unresolved cases |
-| Plain-text body | Exact | Exact for validated payloads (4 files / 816 bytes); large unresolved Tika bodies tracked in #639 | Not admitted | Synthetic 60 KB subnode-backed body is exact; Purview encodings and large bodies remain unadmitted |
+| Plain-text body | Exact | Exact for validated payloads, including all four large text bodies recovered by #639 | Not admitted | Synthetic 60 KB subnode-backed body is exact; Purview encodings and large bodies remain unadmitted |
 | HTML body recovered from RTF | Exact | Unsupported for invalid four-byte child/parent values | Not admitted | Independent valid Purview HTML and RTF evidence |
 | Plain-text-only attachmentless EML | Not exercised | Historical 453-byte baseline superseded by 17,032-byte attachment-bearing child EML | Not admitted | Independently validated ordinary Purview plain-only messages |
 | Multipart alternative EML | Exact: 956-byte historical baseline (current `pstd-eml` adds validated synthetic body attachments when present) | Not exercised on current Tika message | Not admitted | Purview messages with independently valid plain and HTML forms |
@@ -43,7 +43,7 @@ Track compatibility by independently testable capability and approved fixture. P
 | By-value attachment payload | Not exercised | Exact: 11,862-byte DOCX + child attachment (40,756 bytes total across 3 payloads) | Not admitted | Generic direct/data-tree extraction implemented; Purview formats, non-ASCII filenames, and larger payloads remain unadmitted |
 | Multipart mixed EML | Not exercised | Deterministic parent EML with DOCX and recovered 17,032-byte `message/rfc822` parts | Not admitted | Multiple Purview attachments and mixed HTML body |
 | Method-5 embedded-message link | Not exercised | Exact: one separately owned child with exact standalone EML and payload | Not admitted | Additional Purview producer/layout evidence |
-| Embedded-message attachment payload | Not exercised | Exact: 17,032-byte `message/rfc822`, byte-identical to standalone child EML | Not admitted | Additional Purview layouts and bounded recursion |
+| Embedded-message attachment payload | Not exercised | Exact: 17,032-byte plain-text `message/rfc822` with validated child attachment | Not admitted | Additional Purview layouts and bounded recursion |
 | Nested embedded messages | Not exercised | Child attachment subnodes walked under depth budget | Not admitted | Controlled Purview recursive fixture and nested attachment-table reconciliation |
 | Inline attachments and Content-ID | Not exercised | Not exercised | Not admitted | Dedicated synthetic inline-CID fixture (`fixtures/inline-cid/`) is exact against `readpst`; Purview inline CID remains unadmitted |
 | Contacts | Not exercised | Unknown | Not admitted | Canonical `ContactRecord` + vCard projection implemented; synthetic contact scenario tested; Purview contact fixture unadmitted |
@@ -53,7 +53,7 @@ Track compatibility by independently testable capability and approved fixture. P
 | Malformed or truncated PST handling | Partial bounded parser tests | Partial bounded parser tests | Not admitted | Unicode block trailer CRC checks (#624), attachment-table reconciliation (#625), and synthetic fault scenarios are exact; Purview corrupt derivatives remain unadmitted |
 | Ambiguous ownership rejection | Exact focused tests | Exact for duplicate embedded-child rejection | Not admitted | Purview duplicate, cross-scope, and conflicting ownership cases |
 | Encrypted or unsupported exports | Partial diagnostic boundaries | Partial diagnostic boundaries | Not admitted | NDB crypto methods 0/1/2 and opaque encrypted-body preservation implemented; Purview encrypted evidence remains unadmitted |
-| Deterministic output | Exact | Exact: 796,160-byte canonical TAR, deterministic inline/external EMLs and `email_content.jsonl` | Not admitted | Two byte-identical PSTD runs for every admitted Purview fixture |
+| Deterministic output | Exact | Exact: 1,419,776-byte canonical TAR, deterministic inline/external EMLs and `email_content.jsonl` | Not admitted | Two byte-identical PSTD runs for every admitted Purview fixture |
 | Completeness accounting | Partial fixture-specific counts | Exact fixture-specific counts + truncation/checksum/missing-attachment statuses | Not admitted | Exact Purview counts plus explicit unavailable, unsupported, ambiguous, corrupt, and incomplete statuses |
 | Large-file performance and memory | Unknown | Measured (~10 ms user CPU on Tika; PERF-01..03, SCALE-01) | Not admitted | 1,200-message synthetic and 16k-message output benchmarks pass; Purview large-file benchmarks and #618/#627 remain open |
 

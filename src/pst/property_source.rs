@@ -88,8 +88,15 @@ fn find_data_bid(
     find_subnode_entry(root, nid, reader, bbt, limits).map(|(data, _)| data)
 }
 
-/// Parsed once for the common single leaf. Preserve wide keys, duplicate
-/// entries and zero BIDs until lookup.
+// The local NID is 32 bits. Unicode SLENTRYs reserve an eight-byte slot
+// for it, and the approved Tika fixture has nonzero bytes above the NID.
+// Keep BIDs full width and treat entries sharing a local NID as ambiguous.
+fn local_nid(entry: &SubnodeEntry) -> u32 {
+    entry.node_id as u32
+}
+
+/// Parsed once for the common single leaf. Preserve duplicate entries and
+/// zero BIDs until lookup.
 #[derive(Debug)]
 pub(super) struct RootLeaf {
     reference: crate::pst::primitives::BlockRef,
@@ -99,7 +106,7 @@ pub(super) struct RootLeaf {
 impl RootLeaf {
     pub(super) fn parse(block: &PayloadBlock) -> Option<Self> {
         let mut entries = subnode_entries(block)?;
-        entries.sort_unstable_by_key(|entry| entry.node_id);
+        entries.sort_unstable_by_key(local_nid);
         Some(Self {
             reference: block.block_ref,
             entries,
@@ -107,15 +114,14 @@ impl RootLeaf {
     }
 
     fn lookup(&self, nid: u32) -> Option<(BlockId, Option<BlockId>)> {
-        let key = u64::from(nid);
-        let i = self.entries.partition_point(|entry| entry.node_id < key);
+        let i = self.entries.partition_point(|entry| local_nid(entry) < nid);
         let entry = self.entries.get(i)?;
-        if entry.node_id != key
+        if local_nid(entry) != nid
             || entry.data_block_id.0 == 0
             || self
                 .entries
                 .get(i + 1)
-                .is_some_and(|next| next.node_id == key)
+                .is_some_and(|next| local_nid(next) == nid)
         {
             return None;
         }
@@ -159,7 +165,7 @@ pub(crate) fn find_subnode_entry(
         }
         if bytes[1] == 0 {
             for entry in subnode_entries(&payload)? {
-                if entry.node_id == u64::from(nid) {
+                if local_nid(&entry) == nid {
                     if entry.data_block_id.0 == 0 {
                         return None;
                     }
@@ -357,27 +363,44 @@ mod tests {
     }
 
     #[test]
-    fn preserves_exact_wide_keys_and_ignores_unrelated_empty_siblings() {
-        let mut values = leaf(&[(0x31f, 0x200), (0x31f, 0x204), (0x33f, 0)]);
-        // This unrelated wide key must neither abort resolution nor alias 0x31f.
-        values[36..40].copy_from_slice(&1u32.to_le_bytes());
+    fn resolves_32_bit_nids_with_nonzero_upper_bytes_and_rejects_aliases() {
+        let mut values = leaf(&[(0x31f, 0x200), (0x33f, 0)]);
+        values[12..16].copy_from_slice(&1u32.to_le_bytes());
         let mut owner = leaf(&[(0x8021, 0x200), (0x805f, 0)]);
         owner[24..32].copy_from_slice(&0x102u64.to_le_bytes());
+        let mut aliases = leaf(&[(0x31f, 0x200), (0x31f, 0x204)]);
+        aliases[36..40].copy_from_slice(&1u32.to_le_bytes());
         let (file, bbt) = fixture(&[
             (0x102, values),
-            (0x106, owner),
-            (0x200, b"exact".to_vec()),
-            (0x204, b"other".to_vec()),
+            (0x106, aliases),
+            (0x10a, owner),
+            (0x200, b"owned".to_vec()),
+            (0x204, b"ambiguous".to_vec()),
         ]);
         let reader = PstByteReader::open(file.path()).unwrap();
         let limits = ParserLimits::default();
         let pc = load_payload_block(&reader, &bbt, BlockId(0x200), limits).unwrap();
-        let owners = vec![load_payload_block(&reader, &bbt, BlockId(0x106), limits).unwrap()];
-        assert_eq!(owning_subnode_root(&pc, &owners), Some(BlockId(0x102)));
-        let mut bth = map(0x31f);
-        resolve_values(&mut bth, Some(BlockId(0x102)), &reader, &bbt, limits);
-        assert_eq!(bth.entries[0].value, b"exact");
-        assert_eq!(bth.entries[0].unresolved_hnid, None);
+        let owner = load_payload_block(&reader, &bbt, BlockId(0x10a), limits).unwrap();
+        assert_eq!(owning_subnode_root(&pc, &[owner]), Some(BlockId(0x102)));
+        for root in [BlockId(0x102), BlockId(0x106)] {
+            let scoped = reader.for_message(
+                &bbt,
+                Some(&crate::pst::subnodes::SubnodeReference {
+                    node_id: crate::pst::primitives::NodeId(1),
+                    subnode_block_id: root,
+                    status: String::new(),
+                }),
+                limits,
+            );
+            assert!(scoped.message_blocks().unwrap().root_leaf.is_some());
+            let expected = (root == BlockId(0x102)).then_some((BlockId(0x200), None));
+            for source in [&reader, &scoped] {
+                assert_eq!(
+                    find_subnode_entry(root, 0x31f, source, &bbt, limits),
+                    expected
+                );
+            }
+        }
     }
 
     #[test]

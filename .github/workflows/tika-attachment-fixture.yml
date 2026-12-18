@@ -295,24 +295,46 @@ jobs:
               raise SystemExit(f'embedded child ownership changed: {child!r}')
           if len(bodies) != 11:
               raise SystemExit(f'unexpected body record count: {len(bodies)}')
-          unresolved_html = sorted(
-              body['message_key']
-              for body in bodies
-              if body['body_type'] == 'html'
-              and body['size_bytes'] == 0
-              and body['status'] == (
-                  'body_payload_property_present_but_unresolved; body_type=html'
-              )
-              and not (archive / body['archive_path']).exists()
-          )
-          if unresolved_html != [
-              'msg_0ff529af59d373d5',
-              'msg_4bc9d7bd77cbe661',
-              'msg_c6163b9157944cc9',
-          ]:
-              raise SystemExit(
-                  f'unexpected unresolved HTML body evidence: {unresolved_html!r}'
-              )
+          recovered_forms = {
+              ('msg_d7325f9579306ba3', 'text'): (
+                  1627, '75373d0a2aec04d8fe2d425d1ad3fd07be6a3d3af6257d4cb5f0af007daa4e6f',
+              ),
+              ('msg_33144a866cb58408', 'text'): (
+                  1111, 'eedbff7e1cafcbce6483f9f6c9a57d5b36140174ed786e03aa44ff36a7d7b689',
+              ),
+              ('msg_5e70ad45c1c42472', 'text'): (
+                  1598, '75558ed48cdb19aaa2ee8a6c7b89a47822645103b2073d77b0940549889d9189',
+              ),
+              ('msg_4bc9d7bd77cbe661', 'text'): (
+                  2107, 'a53eeeebd7ba3af3c628ce3ad93a01da280b55cca986b30dbf9c72b7593d33ef',
+              ),
+              ('msg_4bc9d7bd77cbe661', 'html'): (
+                  10761, '0c1a686eacc1d4a11b7387fbf5b5e8c96a67e688edbe81700fcb89ae82de2aa4',
+              ),
+              ('msg_c6163b9157944cc9', 'html'): (
+                  1435, 'ce12b96095c16b76bfbfddc518f6786c257e37914e69bc97b1f4a66c9b868bb9',
+              ),
+              ('msg_0ff529af59d373d5', 'html'): (
+                  1432, 'c5abb3102b6ab7eb8e183529225234325cf93db580d9878223b9041ab2c15871',
+              ),
+          }
+          bodies_by_form = {(body['message_key'], body['body_type']): body for body in bodies}
+          for form, (size, sha256) in recovered_forms.items():
+              body = bodies_by_form[form]
+              payload = (archive / body['archive_path']).read_bytes()
+              assert body['status'] == 'extracted', form
+              assert body['size_bytes'] == len(payload) == size, form
+              assert body['sha256'] == hashlib.sha256(payload).hexdigest() == sha256, form
+
+          def assert_html_body(message, message_key):
+              part = message.get_body(preferencelist=('html',))
+              if part is None:
+                  raise SystemExit(f'HTML body missing from MIME: {message_key}')
+              size, sha256 = recovered_forms[(message_key, 'html')]
+              payload = part.get_payload(decode=True)
+              assert len(payload) == size, message_key
+              assert hashlib.sha256(payload).hexdigest() == sha256, message_key
+
           expected_recipients = [
               {
                   'recipient_key': 'rcpt_379c07577f6a2435',
@@ -660,18 +682,17 @@ jobs:
               'conversation_topic': 'First email',
               'normalized_subject': '\u0001\u0001first email',
               'has_text_body': True,
-              'has_html_body': False,
+              'has_html_body': True,
               'has_attachments': True,
               'attachment_count': 1,
               'metadata_status': (
                   'embedded_property_context_loaded; data_bid=0x670; '
                   'property_count=58; selected_properties=23; '
-                  'unknown_properties=35; decode_errors=1'
+                  'unknown_properties=35; decode_errors=0'
               ),
               'body_status': (
-                  'body_payload_extracted; payloads=1; '
-                  'supported_body_properties=2; body_types=text; '
-                  'preferred_body_type=text; unresolved_body_types=html'
+                  'body_payload_extracted; payloads=2; '
+                  'supported_body_properties=2; body_types=html,text'
               ),
               'attachment_status': (
                   'attachment_property_context_payloads_extracted; '
@@ -707,11 +728,9 @@ jobs:
                   'body_type': 'html',
                   'archive_path': 'bodies/msg_0ff529af59d373d5.html',
                   'encoding': None,
-                  'size_bytes': 0,
-                  'sha256': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-                  'status': (
-                      'body_payload_property_present_but_unresolved; body_type=html'
-                  ),
+                  'size_bytes': 1432,
+                  'sha256': 'c5abb3102b6ab7eb8e183529225234325cf93db580d9878223b9041ab2c15871',
+                  'status': 'extracted',
               },
           ]
           if embedded_bodies != expected_embedded_bodies:
@@ -720,9 +739,6 @@ jobs:
               b'Docx file attached.\r\n\r\n'
           ):
               raise SystemExit('embedded plain body bytes changed')
-          if (archive / embedded_bodies[1]['archive_path']).exists():
-              raise SystemExit('embedded raw HTML reference was materialized')
-
           body_payloads = [path for path in (archive / 'bodies').rglob('*') if path.is_file()]
           attachment_payloads = [
               path for path in (archive / 'attachments').rglob('*') if path.is_file()
@@ -731,12 +747,13 @@ jobs:
           eml_status = int(evidence.joinpath('eml-exit-code.txt').read_text().strip())
           if eml_status != 0:
               raise SystemExit(f'unexpected EML exit code: {eml_status}')
-          if len(eml_files) != 2:
+          if len(eml_files) != 3:
               raise SystemExit(f'unexpected EML file count: {len(eml_files)}')
           eml_by_name = {path.name: path for path in eml_files}
           expected_eml_names = {
               'msg_c6163b9157944cc9.eml',
               'msg_0ff529af59d373d5.eml',
+              'msg_4bc9d7bd77cbe661.eml',
           }
           if set(eml_by_name) != expected_eml_names:
               raise SystemExit(f'unexpected EML filenames: {sorted(eml_by_name)}')
@@ -760,8 +777,12 @@ jobs:
               raise SystemExit(f'unexpected EML Date: {parsed_eml["Date"]!r}')
           if b'From: Luis Filipe da Cruz Nassif </o=PF/' not in eml_bytes:
               raise SystemExit('native Exchange sender address was not preserved')
-          if b'Content-Type: text/html' in eml_bytes:
-              raise SystemExit('unusable four-byte HTML payload must not be emitted')
+          assert_html_body(parsed_eml, 'msg_c6163b9157944cc9')
+          alternative = BytesParser(policy=policy.default).parsebytes(
+              eml_by_name['msg_4bc9d7bd77cbe661.eml'].read_bytes()
+          )
+          assert alternative.get_content_type() == 'multipart/alternative'
+          assert_html_body(alternative, 'msg_4bc9d7bd77cbe661')
           body = parsed_eml.get_body(preferencelist=('plain',))
           if body is None or body.get_content() != 'Forwarding mail…\r\n':
               raise SystemExit(f'unexpected EML plain body: {body!r}')
@@ -800,10 +821,10 @@ jobs:
 
           child_eml_path = eml_by_name['msg_0ff529af59d373d5.eml']
           child_eml_bytes = child_eml_path.read_bytes()
-          if len(child_eml_bytes) != 17032:
+          if len(child_eml_bytes) != 18707:
               raise SystemExit(f'unexpected child EML size: {len(child_eml_bytes)}')
           if hashlib.sha256(child_eml_bytes).hexdigest() != (
-              '44f7e7bd7d8fbb8a8b7c506ffd6283024a86721f27870dd7dfb9da62065588db'
+              '6284cbb61b09e037bee003bd2ebe62cac0b147d479c5e4775ea33c3b22e86635'
           ):
               raise SystemExit('child EML checksum mismatch')
           if b'\n' in child_eml_bytes.replace(b'\r\n', b'') or b'\r' in child_eml_bytes.replace(b'\r\n', b''):
@@ -824,8 +845,7 @@ jobs:
           child_body = child_eml.get_body(preferencelist=('plain',))
           if child_body is None or child_body.get_content() != 'Docx file attached.\r\n':
               raise SystemExit('child EML plain body changed')
-          if b'Content-Type: text/html' in child_eml_bytes or b'\x7f\x83\x00\x00' in child_eml_bytes:
-              raise SystemExit('child raw HTML evidence leaked into MIME output')
+          assert_html_body(child_eml, 'msg_0ff529af59d373d5')
           child_eml_attachments = list(child_eml.iter_attachments())
           if len(child_eml_attachments) != 1:
               raise SystemExit(
@@ -839,8 +859,11 @@ jobs:
               )
           if child_eml_attachment.get_payload(decode=True) != child_payload:
               raise SystemExit('child EML attachment payload differs from extracted bytes')
-          if embedded_payload != child_eml_bytes:
-              raise SystemExit('method-5 payload differs from standalone child EML')
+          # Method-5 archive materialization keeps its plain-text projection.
+          attached_child = BytesParser(policy=policy.default).parsebytes(embedded_payload)
+          assert attached_child.get_body(preferencelist=('html',)) is None
+          assert attached_child.get_body(preferencelist=('plain',)).get_content() == child_body.get_content()
+          assert list(attached_child.iter_attachments())[0].get_payload(decode=True) == child_payload
 
           external_root = evidence / 'external'
           external_status = int(
@@ -898,11 +921,11 @@ jobs:
                   raise SystemExit('external EML mode header is absent')
               if external_eml['X-PSTD-Attachment-Manifest'] != 'attachments.jsonl':
                   raise SystemExit('external EML manifest link is absent')
-              if external_eml.get_content_type() != 'text/plain':
-                  raise SystemExit(
-                      f'external EML unexpectedly contains MIME attachments: '
-                      f'{external_eml.get_content_type()}'
-                  )
+              if (external_eml_path.stem, 'html') in recovered_forms:
+                  assert external_eml.get_content_type() == 'multipart/alternative'
+                  assert_html_body(external_eml, external_eml_path.stem)
+              else:
+                  assert external_eml.get_content_type() == 'text/plain'
               if list(external_eml.iter_attachments()):
                   raise SystemExit('external EML contains an inline attachment part')
               if b'Content-Transfer-Encoding: base64' in external_eml_bytes:
@@ -942,18 +965,18 @@ jobs:
               'body_records': 11,
               'recipient_records': 9,
               'attachment_records': 3,
-              'body_payload_files': 4,
-              'body_payload_bytes': 816,
+              'body_payload_files': 11,
+              'body_payload_bytes': 20887,
               'attachment_payload_files': 3,
               'attachment_payload_bytes': 40756,
-              'eml_files': 2,
-              'messages_jsonl_bytes': 30302,
-              'bodies_jsonl_bytes': 3348,
+              'eml_files': 3,
+              'messages_jsonl_bytes': 54238,
+              'bodies_jsonl_bytes': 3025,
               'recipients_jsonl_bytes': 2601,
               'attachments_jsonl_bytes': 2073,
-              'headers_jsonl_bytes': 4638,
-              'tar_bytes': 796160,
-              'stable_archive_bytes': 796160,
+              'headers_jsonl_bytes': 148854,
+              'tar_bytes': 1419776,
+              'stable_archive_bytes': 1419776,
           }
           stable_metrics = {
               key: value

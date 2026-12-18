@@ -18,7 +18,7 @@ Provide the authoritative view of the merged extraction baseline and the next ev
 | Embedded message | Partial bounded recovery | One separately linked child remains exact for the approved layout (17,032-byte EML including its validated attachment); child attachment subnodes and nested method-5 children are walked under the depth budget, while additional producer layouts and nested attachment-table reconciliation remain unproven. |
 | Folder/message ownership | Exact on the Tika fixture (nested) | Eight folders (with `Éléments supprimés` nested under `/Début du fichier de données Outlook` via NBT parent IDs) and seven top-level physical message owners resolved from authoritative contents-table rows; the embedded child remains isolated. |
 | Scale & performance | SCALE-01 + PERF-01..03 | 100k candidate / 262,144 B-tree page ceilings, O(1) NBT/BBT lookups, positional reads, 47× faster 16k-message content output, ~2× lower fixture extraction CPU time, and 2.69 MB stripped release binary; remaining super-linear paths tracked in #618. |
-| Independent body forms | Exact on approved fixtures | Four-byte Property Context body locators remain explicit unavailable forms; valid plain-text siblings are retained independently. Encrypted text/HTML source bytes are now retained as opaque hashed body artefacts with base64 MIME projection and fail-closed reference handling. |
+| Independent body forms | Exact on approved fixtures | Owner-scoped Property Context locators recover all eleven body forms in Tika testPST. Missing or ambiguous locators remain explicit unavailable forms, and valid siblings are retained independently. Encrypted text/HTML source bytes are now retained as opaque hashed body artefacts with base64 MIME projection and fail-closed reference handling. |
 | ANSI input baseline | Stage B message plus Stage C direct/indirect method-1, method-2, method-3, method-4, and external-ID2 attachment exact for seven controlled shapes | Deterministic Linux Rust v14 fixtures cover one `Synthetic Mail` folder/message with a plain-text body and structured To row, plus direct and HNID/SLBLOCK-resolved ANSI/String8 property-context method-1 variants and method-2/method-3/method-4 reference variants with exact method metadata, filename, MIME, payload hash, canonical bytes, inline MIME/base64, external raw-file/manifest, and independent validation. Stage-C attachments and recipients resolve through ANSI-width SLBLOCKs (#642). Broad ANSI producers, external ID2/path references, embedded/OLE attachments, HTML/RTF, and typed items remain unproven. |
 | Microsoft Purview Unicode exports | Active corpus target | No approved Purview export fixture is yet committed. Compatibility must be established capability-by-capability on controlled synthetic Purview exports rather than inferred from the existing fixtures. |
 | External PST implementations | Comparison-only tooling | Pinned external tools may generate or independently inventory controlled fixtures, but PSTD acceptance must come from its own Rust implementation and exact deterministic output. |
@@ -33,19 +33,19 @@ Provide the authoritative view of the merged extraction baseline and the next ev
 | Folders | 8 exact (with nested `/Début du fichier de données Outlook/Éléments supprimés`) |
 | Messages | 8, including one embedded child and two recovered data-tree PC messages |
 | Body records | 11 |
-| Valid body payload files / bytes | 4 / 816 |
+| Valid body payload files / bytes | 11 / 20,887 |
 | Recipient records | 9 (9/9 SMTP via column-tag recipient tables) |
 | Attachment records | 3 |
 | Attachment payload files / bytes | 3 / 40,756 |
-| EML files / bytes | 2 / deterministic; inline parent carries both recovered payloads |
-| Messages JSONL bytes | 30,302 |
-| Bodies JSONL bytes | 3,348 |
+| EML files / bytes | 3 / 74,389; inline parent carries both validated attachments |
+| Messages JSONL bytes | 54,238 |
+| Bodies JSONL bytes | 3,025 |
 | Recipients JSONL bytes | 2,601 |
 | Attachments JSONL bytes | 2,073 |
-| Headers JSONL bytes | 4,638 |
-| Extraction TAR bytes | 796,160 |
+| Headers JSONL bytes | 148,854 |
+| Extraction TAR bytes | 1,419,776 |
 
-The method-5 record `att_a9c94a13d70f1cb3` publishes a 17,032-byte `message/rfc822` payload with SHA-256 `44f7e7bd7d8fbb8a8b7c506ffd6283024a86721f27870dd7dfb9da62065588db`. The recovered child now includes its validated attachment; the older 453-byte child baseline is historical. Those bytes are identical to standalone child `msg_0ff529af59d373d5.eml`. Inline parent EML now carries both the validated DOCX and recovered embedded-message payload; external mode publishes the same bytes at manifest-linked paths.
+The method-5 record `att_a9c94a13d70f1cb3` publishes a 17,032-byte `message/rfc822` payload with SHA-256 `44f7e7bd7d8fbb8a8b7c506ffd6283024a86721f27870dd7dfb9da62065588db`. The recovered child now includes its validated attachment; the older 453-byte child baseline is historical. The embedded attachment retains that plain-text projection. The 18,707-byte standalone child `msg_0ff529af59d373d5.eml` also includes its recovered HTML. Inline parent EML now carries both the validated DOCX and recovered embedded-message payload; external mode publishes the same bytes at manifest-linked paths.
 
 ## Synthetic robustness evidence — FIXTURE-01 & ROBUST-01..08
 
@@ -62,7 +62,7 @@ do not establish general producer compatibility.
 
 ## Latest completed work
 
-Attachment reference resolution now accepts the validated compact 4-byte SLENTRY form as well as the existing Unicode wide-entry form, with ambiguity and truncation remaining explicit failures. Method-6 `PR_ATTACH_DATA_OBJ` property-context references now have exact-byte wide/compact OLE data-tree regression coverage and reject duplicate mappings; broad reference/OLE producer coverage remains Partial.
+Attachment reference resolution uses the file version to choose ANSI or Unicode SLENTRY width, with ambiguity and truncation remaining explicit failures. Method-6 `PR_ATTACH_DATA_OBJ` property-context references have exact-byte Unicode OLE data-tree regression coverage and reject duplicate mappings; broad reference/OLE producer coverage remains Partial.
 
 Generic PC property resolution preserves inline, HID, and NID provenance, resolves owner-scoped subnodes and data trees, and leaves missing or ambiguous HNIDs explicit. For attachment extraction, an unresolved `PR_ATTACH_DATA_BIN` reference can still use a unique validated SLBLOCK-to-BID mapping; unresolved four-byte references are never emitted as inline payloads. The Tika fixture recovers the exact 11,862-byte DOCX and 17,032-byte embedded EML in archive and EML workflows.
 
@@ -196,8 +196,7 @@ in `tika-various-body-types.pst` three messages gain text bodies and one an RTF
 body. Recipients now come only from a recipient table read by column tag: the
 evidence-selected projection is removed, so a message whose Property Context is not
 a heap, such as the flat ANSI stage-B synthetic message, has no recipient records
-(#638 makes those fixtures spec-valid). The two recovered Tika messages' bodies stay
-present but unresolved, like other large Tika bodies (#639).
+(#638 makes those fixtures spec-valid). The two data-tree Tika messages now also recover their body subnodes (#639).
 
 ### ROBUST-08: ANSI stage-B and stage-C fixtures with leaf BIDs and heap Property Contexts (#638)
 

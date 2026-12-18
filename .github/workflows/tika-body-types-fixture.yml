@@ -88,11 +88,11 @@ jobs:
                   ('text', 195, 'extracted'),
               ],
               'msg_5745cddf4a8063e4': [
-                  ('html', 0, 'body_payload_property_present_but_unresolved; body_type=html'),
+                  ('html', 2576, 'extracted'),
                   ('text', 210, 'extracted'),
               ],
               'msg_58f39dbbca78135b': [
-                  ('html', 0, 'body_payload_property_present_but_unresolved; body_type=html'),
+                  ('html', 1804, 'extracted'),
                   ('text', 37, 'extracted'),
               ],
               'msg_6e55e2f20573a339': [('text', 202, 'extracted')],
@@ -109,21 +109,15 @@ jobs:
           if actual_forms != expected_forms:
               raise SystemExit(f'unexpected independent body-form baseline: {actual_forms!r}')
 
-          unresolved_html = next(
-              body
-              for body in bodies
-              if body['message_key'] == 'msg_58f39dbbca78135b'
-              and body['body_type'] == 'html'
-          )
-          unresolved_html_path = archive / unresolved_html['archive_path']
-          if unresolved_html_path.exists():
-              raise SystemExit(
-                  f'unresolved HTML reference was materialized: {unresolved_html_path}'
-              )
-          if unresolved_html['sha256'] != hashlib.sha256(b'').hexdigest():
-              raise SystemExit(
-                  f"unexpected unresolved HTML hash: {unresolved_html['sha256']}"
-              )
+          expected_html_hashes = {
+              'msg_5745cddf4a8063e4': '2c2c3e32dffcafd5509ce2cdb667afdbf6ba87b533b559f7b6983c8a05c61d18',
+              'msg_58f39dbbca78135b': '35c55a39190fb1ab2b125f868bc19b6aad7ed641cbc4e45a0bdf7c1bad334314',
+          }
+          for body in bodies:
+              if body['body_type'] == 'html':
+                  payload = (archive / body['archive_path']).read_bytes()
+                  assert len(payload) == body['size_bytes'], body['message_key']
+                  assert hashlib.sha256(payload).hexdigest() == body['sha256'] == expected_html_hashes[body['message_key']]
 
           selected_message = next(
               message
@@ -131,8 +125,8 @@ jobs:
               if message['message_key'] == 'msg_58f39dbbca78135b'
           )
           expected_body_status = (
-              'body_payload_extracted; payloads=1; supported_body_properties=2; '
-              'body_types=text; preferred_body_type=text; unresolved_body_types=html'
+              'body_payload_extracted; payloads=2; supported_body_properties=2; '
+              'body_types=html,text'
           )
           if selected_message['body_status'] != expected_body_status:
               raise SystemExit(
@@ -140,8 +134,8 @@ jobs:
               )
           if selected_message['has_text_body'] is not True:
               raise SystemExit('selected message must retain its plain-text body')
-          if selected_message['has_html_body'] is not False:
-              raise SystemExit('unresolved HTML must not set has_html_body')
+          if selected_message['has_html_body'] is not True:
+              raise SystemExit('selected message must expose its recovered HTML body')
 
           report = {
               'fixture': {
@@ -151,16 +145,7 @@ jobs:
               },
               'message_count': len(messages),
               'body_record_count': len(bodies),
-              'unresolved_html': {
-                  'message_key': unresolved_html['message_key'],
-                  'body_key': unresolved_html['body_key'],
-                  'size_bytes': unresolved_html['size_bytes'],
-                  'sha256': unresolved_html['sha256'],
-                  'source_reference_hex': '7f800000',
-                  'payload_present': False,
-                  'classification': 'property_present_reference_not_materialized',
-                  'preferred_body_type': 'text',
-              },
+              'recovered_html_hashes': expected_html_hashes,
               'messages': [],
           }
 

@@ -13,7 +13,7 @@ _Last reviewed: 14 December 2026._
 | Vertical extraction & content | Complete through Vertical 39 + ATT-10/ATT-11 | Canonical `email_content.jsonl`, stable attachment IDs, `archive\|disk\|both\|none` storage, ID-based retrieval, opt-in Office/PDF text projection, and synthetic body attachments in `pstd-eml`. |
 | Scale & performance | SCALE-01 + PERF-01..PERF-03 | 100,000-item candidate ceiling, 262,144-page B-tree limit, O(1) NBT/BBT lookups, positional reads, 47× faster 16k-message content output, ~2× lower fixture CPU time, and 2.69 MB stripped release binary. |
 | Parser robustness | FIXTURE-01 + ROBUST-01..ROBUST-08 | Subnode-backed and XBLOCK/XXBLOCK data-tree Property Contexts, general column-tag Table Context reader, NBT-parent folder nesting, Unicode block trailer CRC verification, attachment-table reconciliation, and spec-valid ANSI Stage-B/C heap layouts. All `tests/synthetic_pst.rs` manifest exclusions (#622–#626, #629) are resolved. |
-| EML reconstruction | Deterministic inline and external assembly | The original fixture retains its historical 956-byte plain/HTML baseline; current standalone `pstd-eml` adds validated synthetic body attachment parts when present. Tika emits the parent and recovered 17,032-byte child with their validated attachments; external mode writes the same payloads beside linked EML records. |
+| EML reconstruction | Deterministic inline and external assembly | The original fixture retains its historical 956-byte plain/HTML baseline; current standalone `pstd-eml` adds validated synthetic body attachment parts when present. Tika emits the parent and standalone child with their recovered HTML and validated attachments; external mode writes the same payloads beside linked EML records. |
 | Readpst parity workboard | NOT PARITY-COMPLETE (11 Implemented, 54 Partial, 10 Gap) | Canonical typed records feed deterministic output projections; broad input/producer/differential/import evidence is still required before any general parity claim. |
 
 ### RP-M4-03
@@ -184,7 +184,7 @@ The Table Context path validates four 52-byte rows. The fixture has separately p
 
 On `main`, these values are published as four complete row-aligned recipient records and assembled into the original fixture's readable EML.
 
-The Tika attachment fixture emits eight folders (with `Éléments supprimés` nested under `/Début du fichier de données Outlook` via NBT parent IDs), seven top-level messages assigned by exact contents-table rows to `/Début du fichier de données Outlook` (including two messages whose XBLOCK data-tree Property Contexts now recover subject, sender, and recipient-table entries), one separately linked embedded child, nine directly owned SMTP recipient records read by column tag, 11 body records, four valid body payloads totalling 816 bytes, three attachment records, three exact attachment payloads totalling 40,756 bytes, and two deterministic EML files. The method-`5` payload is byte-identical to the 17,032-byte standalone child EML and uses `message/rfc822`; inline assembly includes the validated attachments in both parent and child MIME trees, while external assembly writes them at manifest-linked paths. The current canonical extraction TAR is 796,160 bytes (`messages.jsonl` 30,302 B, `bodies.jsonl` 3,348 B, `recipients.jsonl` 2,601 B, `attachments.jsonl` 2,073 B, `headers.jsonl` 4,638 B).
+The Tika attachment fixture emits eight folders (with `Éléments supprimés` nested under `/Début du fichier de données Outlook` via NBT parent IDs), seven top-level messages assigned by exact contents-table rows to `/Début du fichier de données Outlook` (including two messages whose XBLOCK data-tree Property Contexts now recover subject, sender, and recipient-table entries), one separately linked embedded child, nine directly owned SMTP recipient records read by column tag, 11 body records, 11 valid body payloads totalling 20,887 bytes, three attachment records, three exact attachment payloads totalling 40,756 bytes, and three deterministic inline EML files. The method-`5` attachment stays a 17,032-byte plain-text `message/rfc822` projection. The 18,707-byte standalone child includes recovered HTML alongside its plain-text body and validated attachment. External assembly writes attachments at manifest-linked paths. The current canonical extraction TAR is 1,419,776 bytes (`messages.jsonl` 54,238 B, `bodies.jsonl` 3,025 B, `recipients.jsonl` 2,601 B, `attachments.jsonl` 2,073 B, `headers.jsonl` 148,854 B).
 
 The dedicated inline-CID fixture adds a deterministic Unicode PST with three messages and five attachment payloads. It validates one unique HTML `cid:` match, duplicate and unmatched relationships, direct HTML-body preservation, and inline EML `Content-ID`/disposition output against `readpst`; the fixture is synthetic, uses only `example.test` addresses, and is documented under `fixtures/inline-cid/`.
 
@@ -243,7 +243,7 @@ PSTD must not add java-libpst, libpst, libpff, Apache Tika, Outlook, or another 
 
 ## Important limitations
 
-PSTD is not yet a general-purpose or absolute-coverage PST-to-EML converter. Current evidence is fixture-limited and no approved Microsoft Purview export fixture is committed. Open tracked parser/scale gaps include large Tika bodies that remain present but unresolved (#639), remaining super-linear paths (#618), and attachment-table reconciliation inside embedded messages. Unicode block trailer checksum verification (#624) does not yet cover ANSI/4K-page files or raw reads bypassing the payload loader. The Tika parent sender remains a raw native Exchange distinguished name rather than resolved SMTP, and broad producer/corrupt/ANSI/OST/non-mail coverage remains incomplete. Do not infer broad compatibility from the milestone count.
+PSTD is not yet a general-purpose or absolute-coverage PST-to-EML converter. Current evidence is fixture-limited and no approved Microsoft Purview export fixture is committed. Open tracked parser/scale gaps include remaining super-linear paths (#618), and attachment-table reconciliation inside embedded messages. Unicode block trailer checksum verification (#624) does not yet cover ANSI/4K-page files or raw reads bypassing the payload loader. The Tika parent sender remains a raw native Exchange distinguished name rather than resolved SMTP, and broad producer/corrupt/ANSI/OST/non-mail coverage remains incomplete. Do not infer broad compatibility from the milestone count.
 
 ## Validation gate
 
@@ -352,8 +352,7 @@ becomes `Hong-Thai.Nguyen@polyspot.com` instead of a truncated Exchange address)
 in `tika-various-body-types.pst` three messages gain text bodies and one an RTF
 body. Recipients now come only from a recipient table read by column tag: the
 evidence-selected projection is removed, so a message whose Property Context is not
-a heap has no recipient records. The two recovered Tika messages' bodies stay
-present but unresolved, like other large Tika bodies (#639).
+a heap has no recipient records. The two data-tree Tika messages now also recover their body subnodes (#639).
 
 ### ROBUST-08: ANSI stage-B and stage-C fixtures with leaf BIDs and heap Property Contexts (#638)
 
