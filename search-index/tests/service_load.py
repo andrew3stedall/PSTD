@@ -248,7 +248,8 @@ def measure(root, state, sock, cache, clients, order, names, args):
     out = summarize(results, names)
     host = {k: host2[k] - host1[k] for k in FIELDS}
     out.update(
-        cache=cache, clients=clients, generation_load_ms=round(load_ms, 3),
+        cache=cache, clients=clients, planned=sum(map(len, plans)),
+        generation_load_ms=round(load_ms, 3),
         generation_load_read_bytes=int(io1["read_bytes"]) - int(io0["read_bytes"]),
         service_peak_rss_kib=int(status["VmHWM"]), service_rss_end_kib=int(status["VmRSS"]),
         service_cpu_s=round(cpu2 - cpu1, 3),
@@ -329,9 +330,9 @@ def main():
             wave_result = measure(root, state, sock, cache, clients, order, names, args)
             result["waves"].append(wave_result)
             ok = wave_result["statuses"].get("ok", 0)
-            bad += wave_result["requests"] - ok + len(wave_result["client_failures"])
+            bad += wave_result["planned"] - ok + len(wave_result["client_failures"])
             print(json.dumps({k: wave_result.get(k) for k in (
-                "cache", "clients", "requests", "statuses", "p50_ms", "p95_ms", "p99_ms", "max_ms",
+                "cache", "clients", "planned", "requests", "statuses", "p50_ms", "p95_ms", "p99_ms", "max_ms",
                 "throughput_rps", "service_peak_rss_kib", "storage_read_bytes", "client_failures")}),
                 flush=True)
             args.out.write_text(json.dumps(result, indent=2) + "\n")
