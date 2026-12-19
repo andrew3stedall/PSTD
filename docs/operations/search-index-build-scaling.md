@@ -181,7 +181,58 @@ the 783 seconds a linear projection from the 1M first build gives, and
 generation took about 1.3 times its linear projection. Logical bytes read
 per message were almost unchanged, but at 1M about 41% of reads were
 served from the page cache, while at 15M about 97% came from storage.
-The 97 GB input is far larger than the 15.2 GiB of RAM, which is the
-likely cause of the slowdown, but this run did not collect per-phase
-timings, so that is unconfirmed. The build finished 115 seconds inside
-the 2,400-second limit, so a larger local run needs a higher limit.
+The build finished 115 seconds inside the 2,400-second limit, so a larger
+local run needs a higher limit. The follow-up below found that the host,
+not the input size, was the likely cause of the slowdown.
+
+### Build time beyond memory size (#675)
+
+The 15M slowdown was investigated with per-role finish times. Setting
+`MAIL_INDEX_TIMINGS` makes `mail-index build` write one JSON line to
+stderr with the count, first and last finish time in seconds of each role:
+`read`, `verify`, `digest`, `work`, `write`, the end of the parallel stage
+(`scope`) and `publish`. It records no message data and does not change
+the published index. `search-index/tests/cache_build.py` runs one build
+with its input evicted from or loaded into page cache and records the
+timings with CPU clock, package temperature and host-wide CPU use.
+
+All builds used 6 threads and a 2,048 MiB memory budget on the host
+described above. The disk is LUKS-encrypted Btrfs with zstd compression,
+so storage reads also use CPU in kernel threads.
+
+With the power-saver profile and another heavy workload on the host, two
+measurements were unreliable. Four consecutive 1M builds drifted from 54
+to 67 seconds with cold or cached input. A cold 5M build took 954 seconds,
+with a mean clock of 1,520 MHz; other processes used about 7,700 of the
+roughly 11,000 CPU-seconds available during it.
+
+With the `performance` profile and an otherwise idle host, cold builds
+were run back to back:
+
+| Build | Wall time (s) | CPU time (s) | Wall s per 1M | Storage bytes read | Mean MHz | Max package °C |
+|---|---:|---:|---:|---:|---:|---:|
+| 1M | 53.333 | 199.131 | 53.3 | 13,287,419,904 | 2,690 | 79 |
+| 5M | 270.599 | 983.959 | 54.1 | 67,155,136,512 | 2,624 | 97 |
+| 1M | 52.537 | 191.901 | 52.5 | 12,295,897,088 | 2,717 | 84 |
+
+Wall and CPU time per message were flat from 1M to 5M, although the
+31 GB 5M input is about twice the host RAM and 97% of its reads came
+from storage. Earlier 1M builds also showed no difference between cold
+and cached input. Exceeding memory does not by itself slow the build.
+
+In every build the readers finished last. The verifiers that hash each
+input file finished at about 22% of wall time, and workers and writers
+finished within 2.2 seconds of the last reader. Publication took 1.3 to
+1.4 seconds at 1M and 8.9 seconds at 5M, about 6.5 times as long for 5
+times the messages. It is a small share of the total but should be
+checked again before a much larger run. The 1M manifests were
+`d231577791c2e7a6a8acffd76c80858cfd7ed07a8d09f00c1ca55ff96838d6f1`, the same as
+the earlier 1M runs, and the 5M manifest was
+`c0660f32cbf0272cbf3982e54a65cdf85dbde0942583a9b99416fe732c7ac865` both times.
+
+The 15M rehearsal most likely ran with the power-saver profile, which
+was the saved profile for mains power that day. Whether other workloads
+competed with it was not recorded, so its 2,285 seconds should
+not be used as a scaling estimate. At the measured rate, 15M projects to
+about 800 seconds; that projection has not been measured. Record the power
+profile and host-wide CPU use with any future timing run.

@@ -22,7 +22,54 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, PoisonError,
     },
+    time::Instant,
 };
+
+/// Opt-in finish times of each build role, written to stderr as one JSON line when
+/// `MAIL_INDEX_TIMINGS` is set. Records only role names, counts and seconds.
+struct Timings {
+    start: Instant,
+    marks: Option<Mutex<Vec<(&'static str, f64)>>>,
+}
+
+impl Timings {
+    fn new() -> Self {
+        let on = std::env::var_os("MAIL_INDEX_TIMINGS").is_some();
+        Timings {
+            start: Instant::now(),
+            marks: on.then(Mutex::default),
+        }
+    }
+
+    fn mark(&self, role: &'static str) {
+        if let Some(marks) = &self.marks {
+            lock(marks).push((role, self.start.elapsed().as_secs_f64()));
+        }
+    }
+
+    /// Prints the first and last finish time and the count for each role, in first-seen order.
+    fn report(&self) {
+        let Some(marks) = &self.marks else { return };
+        let mut roles: Vec<(&str, usize, f64, f64)> = vec![];
+        for &(role, at) in lock(marks).iter() {
+            match roles.iter_mut().find(|r| r.0 == role) {
+                Some(r) => {
+                    r.1 += 1;
+                    r.2 = r.2.min(at);
+                    r.3 = r.3.max(at);
+                }
+                None => roles.push((role, 1, at, at)),
+            }
+        }
+        let fields: Vec<String> = roles
+            .iter()
+            .map(|(role, n, first, last)| {
+                format!("\"{role}\":{{\"count\":{n},\"first\":{first:.3},\"last\":{last:.3}}}")
+            })
+            .collect();
+        eprintln!("{{\"timings\":{{{}}}}}", fields.join(","));
+    }
+}
 
 /// Text in one part. Small shards are split further, so that all threads help.
 const PART_TEXT: usize = 48 << 20;
@@ -1003,6 +1050,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
     let (applied, dead) = (&changes.applied, std::mem::take(&mut changes.dead));
 
     let fault = Fault::default();
+    let timings = Timings::new();
     let groups = plan_groups(&export.shards, input)?;
     let readers = (opt.threads / 2)
         .clamp(1, opt.memory.div_ceil(384 << 20))
@@ -1137,15 +1185,18 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                 }
                 Ok(())
             });
+            timings.mark("read");
             flow.producer_done();
             if bootstrap && readers_left.fetch_sub(1, Ordering::AcqRel) == 1 && !fault.is_set() {
                 fault.guard(|| {
                     *lock(&digest) = runs.digest()?;
                     Ok(())
                 });
+                timings.mark("digest");
             }
             if !fault.is_set() && claim_worker() {
                 fault.guard(|| work(&flow, &out));
+                timings.mark("work");
             }
             writes.producer_done();
         };
@@ -1160,8 +1211,10 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                     }
                     Ok(())
                 });
+                timings.mark("verify");
                 if !fault.is_set() && claim_worker() {
                     fault.guard(|| work(&flow, &out));
+                    timings.mark("work");
                 }
                 writes.producer_done();
             });
@@ -1177,13 +1230,18 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
         for _ in 0..base_workers {
             s.spawn(|| {
                 fault.guard(|| work(&flow, &out));
+                timings.mark("work");
                 writes.producer_done();
             });
         }
         for _ in 0..WRITERS {
-            s.spawn(|| fault.guard(|| out.write_all()));
+            s.spawn(|| {
+                fault.guard(|| out.write_all());
+                timings.mark("write");
+            });
         }
     });
+    timings.mark("scope");
     fault.result()?;
     let mut parts = done.into_inner().unwrap_or_else(PoisonError::into_inner);
     if let (Some(parent), true) = (&export.parent, parts.is_empty()) {
@@ -1240,17 +1298,20 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
         counts,
         packs,
     };
+    let manifest = publish_with_routing(
+        &store,
+        manifest,
+        &dead,
+        &hash_store,
+        &new_indices,
+        &new_hashes,
+        opt.threads,
+    )?;
+    timings.mark("publish");
+    timings.report();
     Ok(Outcome {
         built: true,
-        manifest: publish_with_routing(
-            &store,
-            manifest,
-            &dead,
-            &hash_store,
-            &new_indices,
-            &new_hashes,
-            opt.threads,
-        )?,
+        manifest,
     })
 }
 
