@@ -818,7 +818,6 @@ impl PartBuilder {
             last_word = word;
         }
         drop(pair_entries);
-        pack.add(Section::PairWords, &pair_words);
         pack.add(Section::PairRows, &rows);
         out.align();
         pack.add(Section::PairLists, out.bytes());
@@ -835,6 +834,7 @@ impl PartBuilder {
             put_varint(books, list_at);
             put_varint(books, list_len);
         }
+        books.extend_from_slice(&pair_words);
         Ok((words, window))
     }
 
@@ -1200,7 +1200,7 @@ mod tests {
         let part = Part::open(&path, want, vec![], None, &reads).unwrap();
         let books = part.books().unwrap();
         assert!(books.top_slot(b"h30").is_some() && books.top_slot(b"w00").is_none());
-        let pairs = part.pair_words(&reads).unwrap();
+        let pairs = part.pair_words().unwrap();
         assert_eq!(pairs.len(), 42);
         assert!(pairs.find(b"absent").is_none());
         let slot = |w: &str| pairs.find(w.as_bytes()).unwrap();

@@ -664,6 +664,7 @@ pub struct Books {
     words_book: OnceLock<DictBooks>,
     facets_book: OnceLock<DictBooks>,
     pub top_words: Vec<TopWord>,
+    pub pair_words: PairWords,
 }
 
 impl Books {
@@ -779,7 +780,6 @@ pub struct Part {
     word_dir: Shared<Directory>,
     facet_dir: Shared<Directory>,
     gap_names: Shared<Strings>,
-    pair_words: Shared<PairWords>,
 }
 
 /// The words whose adjacent pairs have posting lists, in byte order, and where their rows end.
@@ -804,8 +804,33 @@ impl PairWords {
         None
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.words.len()
+    }
+
+    /// Reads the table from the footer.
+    fn parse(f: &mut Fields) -> Option<Self> {
+        let n = f.size()?;
+        if n > PAIR_WORDS {
+            return None;
+        }
+        let mut out = PairWords::default();
+        let (mut row_end, mut prev) = (0u64, vec![]);
+        for _ in 0..n {
+            let keep = f.size()?;
+            let mut word = prev.get(..keep)?.to_vec();
+            word.extend_from_slice(f.bytes()?);
+            if !out.words.ends.is_empty() && word <= prev {
+                return None;
+            }
+            out.words.bytes.extend_from_slice(&word);
+            out.words.ends.push(out.words.bytes.len());
+            prev = word;
+            row_end = row_end.checked_add(f.varint()?)?;
+            out.row_ends.push(row_end);
+        }
+        Some(out)
     }
 
     fn row(&self, slot: usize) -> Option<(u64, u64)> {
@@ -854,7 +879,6 @@ impl Part {
             word_dir: Shared::new(3),
             facet_dir: Shared::new(4),
             gap_names: Shared::new(5),
-            pair_words: Shared::new(6),
         })
     }
 
@@ -900,6 +924,7 @@ impl Part {
                 list_len,
             });
         }
+        let pair_words = PairWords::parse(&mut tf)?;
         let (facets_raw, tail) = DictBooks::split(tf.0)?;
         tail.is_empty().then_some(Books {
             text_raw: text_raw.to_vec(),
@@ -911,6 +936,7 @@ impl Part {
             words_book: OnceLock::new(),
             facets_book: OnceLock::new(),
             top_words,
+            pair_words,
         })
     }
 
@@ -1119,42 +1145,18 @@ impl Part {
         Ok(Some(cursor))
     }
 
-    pub fn pair_words(&self, reads: &Reads) -> Res<&PairWords> {
-        self.pair_words.get(reads, |reads| {
-            let span = self.pack.all(Section::PairWords, reads)?;
-            let mut f = Fields(&span);
-            let n = f.size().ok_or_else(damaged)?;
-            if n > PAIR_WORDS {
-                return Err(damaged());
-            }
-            let mut out = PairWords::default();
-            let (mut row_end, mut prev) = (0u64, vec![]);
-            for _ in 0..n {
-                let keep = f.size().ok_or_else(damaged)?;
-                let mut word = prev.get(..keep).ok_or_else(damaged)?.to_vec();
-                word.extend_from_slice(f.bytes().ok_or_else(damaged)?);
-                if !out.words.ends.is_empty() && word <= prev {
-                    return Err(damaged());
-                }
-                out.words.bytes.extend_from_slice(&word);
-                out.words.ends.push(out.words.bytes.len());
-                prev = word;
-                row_end = row_end
-                    .checked_add(f.varint().ok_or_else(damaged)?)
-                    .ok_or_else(damaged)?;
-                out.row_ends.push(row_end);
-            }
-            let (a, b) = self.pack.footer.section(Section::PairRows);
-            if !f.0.is_empty() || row_end != b - a {
-                return Err(damaged());
-            }
-            Ok(out)
-        })
+    pub fn pair_words(&self) -> Res<&PairWords> {
+        let pairs = &self.books()?.pair_words;
+        let (a, b) = self.pack.footer.section(Section::PairRows);
+        if pairs.row_ends.last().copied().unwrap_or(0) != b - a {
+            return Err(damaged());
+        }
+        Ok(pairs)
     }
 
     /// The row of a pair word: its text code, where its lists start, and its pairs.
     fn pair_row(&self, slot: usize, reads: &Reads) -> Res<(u32, u64, Vec<u8>)> {
-        let (a, b) = self.pair_words(reads)?.row(slot).ok_or_else(damaged)?;
+        let (a, b) = self.pair_words()?.row(slot).ok_or_else(damaged)?;
         let span = self.pack.read(Section::PairRows, a, b, reads)?;
         let mut f = Fields(&span);
         let code = f

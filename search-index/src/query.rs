@@ -550,7 +550,7 @@ impl Filter {
                 if *extra == 0 && words.len() >= 2 {
                     let plain_two = words.len() == 2
                         && gaps.as_deref() == Some(&[vec![], b" ".to_vec(), vec![]][..]);
-                    let mut pairs = None;
+                    let pairs = part.pair_words()?;
                     for i in 0..words.len() - 1 {
                         if let (Some(s0), Some(s1)) = (top_slots[i], top_slots[i + 1]) {
                             let Some(c) = part.bigram_cursor(s0, s1, reads)? else {
@@ -564,10 +564,6 @@ impl Filter {
                             }
                             continue;
                         }
-                        let pairs = match pairs {
-                            Some(p) => p,
-                            None => *pairs.insert(part.pair_words(reads)?),
-                        };
                         let (Some(a), Some(b)) = (
                             pairs.find(words[i].as_bytes()),
                             pairs.find(words[i + 1].as_bytes()),

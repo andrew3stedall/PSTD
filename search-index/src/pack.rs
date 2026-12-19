@@ -28,7 +28,6 @@ pub enum Section {
     WordMarks,
     BigramDir,
     Bigrams,
-    PairWords,
     PairRows,
     PairLists,
     Facets,
