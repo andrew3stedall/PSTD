@@ -84,7 +84,8 @@ def host_profile(root):
     fstype = subprocess.run(["findmnt", "-no", "FSTYPE", "--target", root], capture_output=True,
                             text=True).stdout.strip() or None
     return {"cpu": model, "logical_cpus": os.cpu_count(),
-            "mem_total_kib": int(meminfo["MemTotal"].split()[0]),
+            **{f"{key.lower().replace('(', '_').rstrip(')')}_kib": int(meminfo[key].split()[0])
+               for key in ("MemTotal", "MemFree", "Cached", "Active(file)", "Inactive(file)")},
             "kernel": platform.release(), "python": platform.python_version(),
             "power_profile": power, "loadavg": os.getloadavg(), "filesystem": fstype,
             "free_bytes": shutil.disk_usage(root).free}
