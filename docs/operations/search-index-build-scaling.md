@@ -129,3 +129,59 @@ PYTHONDONTWRITEBYTECODE=1 python3 search-index/tests/scale_rehearsal.py "$HOME/p
 The 1M rates project about 24 minutes for generation and build, plus
 verification time. The time limit applies separately to generation and
 build.
+
+### Measured 15M result
+
+Measured on 2026-12-19 on the same host, storage and builder binary as the
+1M run. Rehearsal checkout: `1dbb9ef8ebd22de930313ea40009008f7bea411a`.
+A first attempt was interrupted during generation by the operator session
+ending, not by a tool failure; it was discarded and rerun from a new
+directory.
+
+The 96,723,725,862-byte input contained 15,000,000 message heads,
+75,000,346 participant rows, 8,996,976 attachment rows and 43,111,124 body
+or attachment chunks. Generation took 918.352 seconds with peak RSS of
+990,220 KiB.
+
+| Build metric | 15M single build |
+|---|---:|
+| Wall time (s) | 2,285.021 |
+| CPU time (s) | 6,924.907 |
+| Peak RSS (KiB) | 1,528,748 |
+| Logical bytes read | 208,094,267,402 |
+| Logical bytes written | 74,066,515,804 |
+| Storage bytes read | 202,869,923,840 |
+| Storage bytes written | 74,562,424,832 |
+| Published index bytes | 61,453,161,835 |
+
+The build produced 3,048 verified packs. The manifest recorded 1,500
+segments, 15,000,000 live messages, no suppressed messages or tombstones,
+7,871,483 indexed attachments, 1,125,493 encrypted attachments and no
+failed or pending attachments. All 15,000,000 expected keys, revisions
+and source sequences matched, and all 300 seeded queries ran. With a
+single build, query output was recorded but not compared to a repeat.
+
+| SHA-256 | Digest |
+|---|---|
+| Builder executable | `8cfaf948c7b4aad39eb7e7ad8a1c594e049146d3b9b82f625dcb32a4b8773adc` |
+| Generator executable | `e0c4406eab5cee97f84972caa9a4a378cea49920e32da67d946f91bf84d504dc` |
+| Input export manifest | `9c267cc981ba6f880c9dff1fc7ffd4948fa5cd4b69dce46be286c2c6b6604304` |
+| Index manifest | `56792bcdbc9d18173be3c0b955e4ade8e7d23a18340a931399b2e0c02e0237c9` |
+| Message listing | `f30fa5c5e90fe2b789fc83987301fdb71d091f7b990491514bd6835ef6b86c29` |
+| Ordered query hits | `13cf935ab90ab6ad7a20b298c5110ce18f82eab58bb8e099f8f00da2e4d4ad57` |
+
+Allocated space at the end of the run was 96.7 GB for the input, 61.5 GB
+for the index and 0.75 GB for the listing, within 0.4% of the pilot
+projection. The filesystem had 70.4 GB free after verification, above the
+30 GiB reserve.
+
+Peak RSS stayed near the 1M value, so memory use did not grow with corpus
+size. Build time did not scale linearly: 2,285 seconds is about 2.9 times
+the 783 seconds a linear projection from the 1M first build gives, and
+generation took about 1.3 times its linear projection. Logical bytes read
+per message were almost unchanged, but at 1M about 41% of reads were
+served from the page cache, while at 15M about 97% came from storage.
+The 97 GB input is far larger than the 15.2 GiB of RAM, which is the
+likely cause of the slowdown, but this run did not collect per-phase
+timings, so that is unconfirmed. The build finished 115 seconds inside
+the 2,400-second limit, so a larger local run needs a higher limit.
