@@ -95,6 +95,14 @@ matched the expected generation and scope. Both processes recorded zero
 physical read bytes in the cached-filesystem run. Mail index median logical
 read volume was 84,016 bytes warm and 60,954.5 bytes during refresh.
 
+### Concurrent load over large indexes
+
+`tests/service_load.py` measures latency, throughput, memory and storage reads
+with 1 to 64 concurrent clients over a built index, using the 300 seeded
+queries and checking every page against `mail-index query`. The method,
+commands and 1M and 15M results are in
+[search service load](../docs/operations/search-service-load.md).
+
 ## REST and MCP clients
 
 See the [local REST and MCP guide](api/README.md) for setup, schemas, and client
