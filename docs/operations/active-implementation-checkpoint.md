@@ -11,12 +11,16 @@
 - Consecutive 1M builds drifted 54 -> 66 s. 5M generation took 377 s (1.8x linear from 1M).
 - Host: power-profiles-daemon `power-saver`, platform profile `quiet`, EPP `power`, governor `powersave`. Disk is LUKS (kcryptd) + btrfs zstd; kernel workers use CPU for every storage read/write.
 
+- 5M cold build (2026-12-19 16:02): wall 954 s, build CPU 2,824 s, mean 1,520 MHz (max 4,100), host CPU ~98% busy; other processes used ~7,700 of ~11,000 CPU-s (another session compiling `datafusion`). Verifiers done 200 s, readers 935 s, publish 11.5 s. Manifest `c0660f32cbf0272c...`.
+- 1M cold rerun under lighter load: wall 77.6 s, CPU 292 s, mean 1,813 MHz. Same manifest as before.
+- Conclusion so far: measurements on this host are contaminated by concurrent workloads and the power-saver profile. The 15M slowdown cannot yet be attributed to the builder. Readers are the critical path at both 1M and 5M.
+
 ## Source changes
 - `search-index/src/build.rs`: opt-in `Timings` (env `MAIL_INDEX_TIMINGS`), one stderr JSON line with per-role count/first/last finish seconds.
 - Runner (scratchpad, not committed): `cachebuild.py` evicts or warms input, samples thread states, CPU MHz, /proc/stat deltas.
 
 ## Tests
-- `cargo fmt --check` ok; release build ok. `cargo test` for search-index not yet run on this branch.
+- `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, `cargo test` (16 passed) for search-index: ok.
 
 ## Next exact change
-Read the 5M cold build result (`~/pstd-675/out5`). Compare per-role times, MHz and system/iowait share with 1M. If host CPU (power profile, kcryptd/zstd) explains it, ask the user before changing the power profile and rerun 1M/5M under the same profile.
+Waiting on the user: run with no other heavy sessions and (with approval) a balanced/performance power profile. Then run 1M, 5M, 1M back-to-back with `cachebuild.py` and compare build CPU-seconds per message and MHz. If per-message CPU is flat, close #675 as host-bound; if it grows, add per-group read marks to locate the growth.
