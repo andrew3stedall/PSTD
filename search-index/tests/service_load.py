@@ -47,7 +47,8 @@ def digest(path):
 
 def proc_fields(pid, name):
     return {label: value.split()[0] for label, _, value in
-            (line.partition(":") for line in Path(f"/proc/{pid}/{name}").read_text().splitlines())}
+            (line.partition(":") for line in Path(f"/proc/{pid}/{name}").read_text().splitlines())
+            if value.strip()}
 
 
 def cpu_seconds(pid):
