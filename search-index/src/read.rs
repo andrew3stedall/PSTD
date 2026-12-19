@@ -1836,7 +1836,22 @@ struct ShelfInner<T> {
     hand: usize,
 }
 
-const KEEP_OPEN: usize = 400;
+/// How many packs a shelf keeps open. A query that visits every part of a large index
+/// would otherwise open most of them again each time. Each open pack holds a file, so
+/// the number leaves room for 1024 other files below the process limit.
+fn keep_open() -> usize {
+    static KEEP: OnceLock<usize> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let soft = std::fs::read_to_string("/proc/self/limits")
+            .ok()
+            .and_then(|s| {
+                let line = s.lines().find(|l| l.starts_with("Max open files"))?;
+                line.split_whitespace().nth(3)?.parse::<usize>().ok()
+            })
+            .unwrap_or(0);
+        soft.saturating_sub(1024).clamp(400, 8192)
+    })
+}
 
 impl<T> Shelf<T> {
     pub fn new(n: usize) -> Self {
@@ -1864,7 +1879,7 @@ impl<T> Shelf<T> {
             return Ok(existing);
         }
         let n = inner.slots.len();
-        if inner.open >= KEEP_OPEN && n > 0 {
+        if inner.open >= keep_open() && n > 0 {
             loop {
                 let h = inner.hand;
                 inner.hand = (h + 1) % n;
