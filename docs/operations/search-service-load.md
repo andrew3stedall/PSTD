@@ -10,7 +10,8 @@ cheap query over 10,000 messages. Index builds are described in
 ## Method
 
 `search-index/tests/service_load.py` serves one built index and replays the
-300 seeded queries from `search-index/tests/bench.py`: 30 each of `common`,
+300 seeded queries from `search-index/tests/bench.py` (330 since #683, see
+[the rerun](#pair-index-rerun-683)): 30 each of `common`,
 `mid`, `rare`, `phrase`, `no_phrase`, `ordered`, `attachment`, `people` and
 `mixed`, plus 30 `miss` queries that match nothing. The mix order is shuffled
 once with seed 676. Each client is a separate process with one persistent
@@ -187,10 +188,130 @@ built matched within 3%. Before a cold or warm measurement, evict other
 large indexes from the page cache; the script now records free memory and
 the active and inactive file-cache sizes before and after each run.
 
+## Pair index rerun (#683)
+
+The results above are from the `mailpk02` engine. Issue #683 added an
+adjacent-pair index and cut the reads a phrase needs per part, so that
+common-word phrase queries fit the unchanged 128 MiB budget at 15M. Both
+indexes were rebuilt with the new builder and the load script was rerun on
+the same host the same day, after evicting the other indexes from the page
+cache.
+
+### What changed
+
+- **Pair index (`mailpk03`).** Each part lists, for its 512 most frequent
+  words, the windows in which one is directly followed by another (see
+  [`FORMAT.md`](../../search-index/FORMAT.md)). Pairs of two top-32 words stay
+  in the bigram index. A `phrase`, or an `ordered` clause with
+  `max_extra_words` 0, narrows candidates with these lists. A pair that never
+  occurs in a part rules the part out. Every candidate is still checked
+  against word positions and normalised separators. `ordered` with
+  `max_extra_words` above 0 is unchanged.
+- **Ruling parts out early.** If the lists of a phrase never line up in a
+  part, the part is skipped before its times, sources, scope facets or word
+  dictionary are read.
+- **Per-part reads.** Opening a part now reads its footer only. Each 4096-byte
+  page of the checksum table is read when a page it covers is needed, and
+  counted once per part and request. Pair and bigram sections follow the
+  sources, so a phrase usually needs one table page. A bigram entry is read on
+  its own rather than the whole 8 KiB directory.
+- **Open parts.** The service kept 400 parts open. A query that visits every
+  part of the 15M index (about 3,000 parts) reopened most of them each time,
+  which cost about 130 ms per warm query. It now keeps up to 8,192 parts open,
+  leaving 1,024 files below the process's open-file limit, and keeps 400 when
+  that limit is low.
+- **Query mix.** `bench.py` adds 30 `ordered_common` queries, two words from
+  the 30 most common with `max_extra_words` 0 to 5, five of each. They come
+  after `miss`, so the first 300 queries and their order are unchanged. The
+  mix is now 330 queries, and the report gives p50, p95 and p99 for each class.
+
+### Results are unchanged
+
+`mail-index query` from `main` (`b0341b0`) on the old indexes and from this
+branch on the new indexes returned the same hits for each of the 330 queries,
+at 1M and at 15M. The first 300 reproduce the recorded digests `f77e0524…`
+(1M) and `13cf935a…` (15M), and the rehearsal validation of the new 15M
+build returned `13cf935a…`. Three 1M builds produced the same manifest.
+
+| Index | Manifest | Index bytes | Change | Packs |
+|---|---|---:|---:|---:|
+| 1M | `0e244e6e663b680abc8b9639648d7ce8947b4690c6280948471d7899082383a5` | 4,544,304,010 | +11.2% | 205 |
+| 15M | `82f8668081b6cf0350f02d539233501358f93b7dcb473b677c954bd595159af5` | 68,351,230,519 | +11.2% | 3,048 |
+
+In a median part, pair rows and lists take about 2.3 MB of 22 MB.
+
+| Build | Before | After | Change |
+|---|---:|---:|---:|
+| 1M, cached input, two alternating runs each | 52.2 / 50.9 s | 61.4 / 56.7 s | +14% |
+| 15M, cold input, one run | 764.1 s (#676 rebuild) | 904.7 s | +18% |
+
+The 15M build used 3,182 CPU-seconds against 2,784, and its peak RSS was
+1,713,900 KiB against 1,759,672 KiB. Its input was generated again from the
+same seed (export digest `9c267cc…`). Its builder binary (`2c52eded…`) predates
+the last reader-only commits, which do not change the pack format.
+
+### Load results
+
+Binary `98befd6f…` at `b9bab30`. No request in any wave returned an error,
+timed out or differed from the reference. Latency is in milliseconds.
+
+| Index | Cache | Clients | Requests | p50 / p95 / p99 | Requests/s | Peak RSS (MiB) | Storage read (GB) | Host busy |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1M | Cold | 1 | 330 | 14.3 / 93.6 / 169.1 | 35.7 | 152.9 | 0.853 | 7% |
+| 1M | Cold | 64 | 330 | 78.8 / 547.3 / 795.9 | 276.6 | 209.2 | 0.867 | 80% |
+| 1M | Warm | 1 | 330 | 6.3 / 19.2 / 21.5 | 125.4 | 152.9 | 0 | 12% |
+| 1M | Warm | 4 | 1,320 | 9.7 / 28.8 / 34.4 | 318.3 | 220.0 | 0 | 46% |
+| 1M | Warm | 16 | 5,280 | 26.7 / 84.7 / 103.6 | 459.9 | 272.5 | 0 | 98% |
+| 1M | Warm | 64 | 21,120 | 90.2 / 433.0 / 560.1 | 459.2 | 240.8 | 0 | 99% |
+| 15M | Cold | 1 | 330 | 22.9 / 834.7 / 1,293.9 | 7.7 | 883.3 | 2.981 | 3% |
+| 15M | Cold | 4 | 330 | 26.9 / 987.3 / 1,516.4 | 23.4 | 943.9 | 2.880 | 11% |
+| 15M | Cold | 16 | 330 | 37.0 / 1,207.2 / 2,496.4 | 47.8 | 985.1 | 3.056 | 32% |
+| 15M | Cold | 64 | 330 | 112.4 / 2,534.5 / 3,196.0 | 72.1 | 950.5 | 2.937 | 56% |
+| 15M | Warm | 1 | 330 | 7.5 / 52.4 / 66.3 | 67.6 | 883.4 | 0 | 11% |
+| 15M | Warm | 4 | 1,320 | 11.3 / 76.5 / 103.9 | 180.3 | 949.6 | 0 | 41% |
+| 15M | Warm | 16 | 5,280 | 27.2 / 217.1 / 318.3 | 266.8 | 966.7 | 0 | 95% |
+| 15M | Warm | 64 | 21,120 | 88.4 / 1,143.8 / 1,593.8 | 245.1 | 976.2 | 0 | 97% |
+
+Before #683 the 15M waves answered 249 of 300 queries, with a warm one-client
+p95 of 1,788 ms over all responses. At 1M, cold throughput at 4, 16 and 64
+clients rose to 104.4, 242.8 and 276.6 requests/s, from 41.0, 81.4 and 115.1.
+
+Classes the issue reports separately, p50 / p95 / p99 in milliseconds, with
+the largest logical read of any request of the class:
+
+| Class | 15M warm, 1 client | 15M warm, 16 clients | 15M cold, 1 client | Largest read (MiB) 1M / 15M |
+|---|---:|---:|---:|---:|
+| `phrase` | 26.3 / 60.6 / 64.8 | 103.9 / 257.2 / 294.9 | 167.9 / 1,048.5 / 1,163.8 | 33.3 / 103.4 |
+| `no_phrase` | 45.0 / 86.4 / 95.4 | 191.4 / 362.7 / 434.5 | 735.8 / 1,504.4 / 2,104.8 | 5.7 / 86.3 |
+| `ordered_common` | 6.5 / 12.6 / 17.8 | 23.0 / 45.4 / 56.0 | 7.1 / 16.8 / 18.6 | 5.4 / 7.0 |
+| `people` | 18.5 / 50.0 / 55.9 | 67.0 / 178.4 / 203.1 | 56.2 / 194.4 / 522.7 | 26.2 / 71.6 |
+| `miss` | 0.7 / 8.5 / 25.1 | 2.9 / 25.5 / 76.2 | 17.2 / 227.9 / 486.2 | 10.3 / 91.6 |
+
+At 1M, warm one-client p95 was 20.3 ms for `phrase`, 5.9 ms for `no_phrase`
+and 13.5 ms for `ordered_common`.
+
+### Observations
+
+- **Every query fits the budget.** The largest request at 15M read
+  103.4 MiB (a `phrase` with few matches, which visits every part), against
+  1,186 MiB for the median failing `no_phrase` before. The `miss` query that
+  needed 178 MiB now needs 91.6 MiB, because opening a part no longer counts
+  its whole checksum table.
+- **The phrase target is met when warm.** Warm one-client p95 at 15M is
+  60.6 ms for `phrase`, inside the 150 ms body goal of
+  `prototypes/storage-search/fields/phrases.md`, and 86.4 ms for `no_phrase`.
+  Cold, a `phrase` or `no_phrase` request that visits every part still takes
+  one to two seconds, bounded by about 3,000 storage reads.
+- **Common-word ordered queries are cheap.** Two common words in order fill
+  a page in the first part, so `ordered_common` stays below 20 ms at one
+  client for every `max_extra_words` from 0 to 5.
+- **Memory.** Keeping all 15M parts open raised peak service RSS from 211 MiB
+  to 883 MiB at one client. The highest peak, 985 MiB at 16 clients, is below
+  the 1.23 GiB recorded before #683.
+
 ## Follow-up
 
-- Decide whether the 128 MiB service read budget, the phrase evaluation or
-  the query mix should change, so that common-word phrase queries can be
-  answered at 15M or fail sooner.
+- `people` at 16 or more warm clients and cold `phrase`/`no_phrase` requests
+  that visit every part remain the slowest classes at 15M.
 - Run the clients on a separate host to separate client CPU from service
   contention at 16 and more clients.

@@ -60,6 +60,11 @@ def queries():
     out["miss"] = [q for i in range(10) for q in (
         {"body": {"all": [f"qqmissing{i}"]}}, {"sender": [f"missing.{i}@org1.example"]},
         {"attachment": {"name": {"exact": f"qqmissing {i}.pdf"}}})]
+    # Two common words in order with 0 to 5 extra words, five queries each. Added last so
+    # the queries above, and their order, stay as they were.
+    out["ordered_common"] = [
+        {"body": {"ordered": {"text": f"{pick(0, 30)} {pick(0, 30)}", "max_extra_words": i % 6}}}
+        for i in range(30)]
     return out
 
 

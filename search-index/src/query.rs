@@ -545,10 +545,12 @@ impl Filter {
                 };
                 let mut cursors: Vec<(Cursor, u32)> = vec![];
                 let mut covered = vec![false; words.len()];
+                let mut pair_slots: Vec<Option<usize>> = vec![None; words.len()];
                 let mut exact_from_cursors = false;
                 if *extra == 0 && words.len() >= 2 {
                     let plain_two = words.len() == 2
                         && gaps.as_deref() == Some(&[vec![], b" ".to_vec(), vec![]][..]);
+                    let pairs = part.pair_words()?;
                     for i in 0..words.len() - 1 {
                         if let (Some(s0), Some(s1)) = (top_slots[i], top_slots[i + 1]) {
                             let Some(c) = part.bigram_cursor(s0, s1, reads)? else {
@@ -560,7 +562,22 @@ impl Filter {
                             if plain_two {
                                 exact_from_cursors = true;
                             }
+                            continue;
                         }
+                        let (Some(a), Some(b)) = (
+                            pairs.find(words[i].as_bytes()),
+                            pairs.find(words[i + 1].as_bytes()),
+                        ) else {
+                            continue;
+                        };
+                        // Both are frequent, so a pair that never occurs rules out the part.
+                        let Some(c) = part.pair_cursor(a, b, reads)? else {
+                            return Ok(None);
+                        };
+                        cursors.push((c, reach_of(i)));
+                        (pair_slots[i], pair_slots[i + 1]) = (Some(a), Some(b));
+                        covered[i] = true;
+                        covered[i + 1] = true;
                     }
                 }
                 let mut word_refs: Vec<WordRef> = vec![];
@@ -570,8 +587,14 @@ impl Filter {
                         order[first]
                     } else {
                         let wi = word_refs.len();
+                        let pair_slot = (i..words.len())
+                            .filter(|&j| words[j] == *word)
+                            .find_map(|j| pair_slots[j]);
                         let (direct_code, found) = if let Some(slot) = top_slots[i] {
                             (Some(books.top_words[slot].code), None)
+                        } else if pair_slot.is_some() {
+                            // Its text code is in its pair row, read only if a window matches.
+                            (None, None)
                         } else {
                             let Some(found) = part.find_word(word.as_bytes(), reads)? else {
                                 return Ok(None);
@@ -581,6 +604,7 @@ impl Filter {
                         word_refs.push(WordRef {
                             word: word.clone(),
                             direct_code,
+                            pair_slot,
                             found,
                             opened: false,
                         });
@@ -589,24 +613,25 @@ impl Filter {
                     order.push(wi);
                     if !covered[i] && !word_refs[wi].opened {
                         let wref = &mut word_refs[wi];
-                        let cursor = if let Some(found) = &wref.found {
-                            part.cursor(found, true, windows, reads)?
-                        } else {
+                        if wref.found.is_none() {
                             let Some(found) = part.find_word(word.as_bytes(), reads)? else {
                                 return Ok(None);
                             };
-                            part.cursor(&found, true, windows, reads)?
-                        };
+                            wref.found = Some(found);
+                        }
+                        let found = wref.found.as_ref().ok_or_else(damaged)?;
+                        let cursor = part.cursor(found, true, windows, reads)?;
                         cursors.push((cursor, reach_of(i)));
                         wref.opened = true;
                     }
                 }
                 cursors.sort_by_key(|(c, _)| c.count);
                 let span = (words.len() as u64).saturating_add(*extra);
-                Ok(Some(Self::Near(Box::new(Near {
+                let mut near = Box::new(Near {
                     base,
                     cursors,
                     exact_from_cursors,
+                    floor: 0,
                     last_at: (u32::MAX, 0),
                     words: word_refs,
                     order,
@@ -616,7 +641,14 @@ impl Filter {
                     text: TextReader::new(),
                     ids: vec![],
                     block: None,
-                }))))
+                });
+                // Without a window where all lists align, no source of the part can match,
+                // and the part's messages and sources need not be read.
+                let Some(first) = near.next_window(0, windows)? else {
+                    return Ok(None);
+                };
+                near.floor = first;
+                Ok(Some(Self::Near(near)))
             }
         }
     }
@@ -761,6 +793,8 @@ fn all(filters: &mut [Filter], view: View, from: u32, limit: u32) -> Res<Option<
 struct WordRef {
     word: String,
     direct_code: Option<u32>,
+    /// Number among the pair words, which also gives the text code.
+    pair_slot: Option<usize>,
     found: Option<Found>,
     opened: bool,
 }
@@ -772,6 +806,8 @@ struct Near {
     cursors: Vec<(Cursor, u32)>,
     /// True when a single plain-space bigram cursor is already exact (2-word top-32 phrase).
     exact_from_cursors: bool,
+    /// No window before this one aligns.
+    floor: u32,
     /// `(source, window)` of the last candidate found by `seek_candidate`.
     last_at: (u32, u32),
     /// Each distinct word of the clause, for resolving text codes lazily.
@@ -794,7 +830,8 @@ const FAR: u64 = 8;
 
 impl Near {
     /// Finds the next window in `at..end` where all cursors align.
-    fn next_window(&mut self, mut at: u32, end: u32) -> Res<Option<u32>> {
+    fn next_window(&mut self, at: u32, end: u32) -> Res<Option<u32>> {
+        let mut at = at.max(self.floor);
         if self.exact_from_cursors {
             return Ok(self.cursors[0]
                 .0
@@ -864,6 +901,8 @@ impl Near {
                 codes.push(c);
             } else if let Some(found) = &w.found {
                 codes.push(part.code(w.word.as_bytes(), found, reads)?);
+            } else if let Some(slot) = w.pair_slot {
+                codes.push(part.pair_code(slot, reads)?);
             } else {
                 return Err(damaged());
             }
@@ -1336,13 +1375,9 @@ impl Index {
     ) -> Res<()> {
         let (cutoff, access) = boundary;
         let View { part, reads } = view;
+        // Text first: a phrase whose words never line up rules a part out before its
+        // facets, such as the scopes the service adds to every request, are read.
         let mut filters = vec![];
-        for names in &q.facets {
-            let Some(f) = Filter::facets(view, names)? else {
-                return Ok(());
-            };
-            filters.push(f);
-        }
         for (field, clause) in &q.text {
             let Some(f) = Filter::text(view, *field, clause)? else {
                 return Ok(());
@@ -1366,18 +1401,28 @@ impl Index {
             arrange(&mut inner);
             filters.push(Filter::Files(inner));
         }
+        for names in &q.facets {
+            let Some(f) = Filter::facets(view, names)? else {
+                return Ok(());
+            };
+            filters.push(f);
+        }
         arrange(&mut filters);
-        let docs = part.docs(reads)?;
+        // Times and attachments are read when a range or cutoff needs them, or once a
+        // message passes, so a part without one does not read them.
+        let mut docs = None;
         let mut next = 0;
-        let mut end = docs.sent.len();
+        let mut end = part.counts().docs as usize;
         if let Some((from, before)) = q.range {
-            let timed = docs.sent.partition_point(Option::is_some);
-            let sent = &docs.sent[..timed];
+            let sent = &docs.insert(part.docs(reads)?).sent;
+            let timed = sent.partition_point(Option::is_some);
+            let sent = &sent[..timed];
             next = before.map_or(0, |b| sent.partition_point(|&t| t >= Some(b)));
             end = from.map_or(timed, |f| sent.partition_point(|&t| t >= Some(f)));
         }
         if let Some(cutoff) = cutoff {
-            end = end.min(docs.sent.partition_point(|&t| age(t) <= cutoff));
+            let sent = &docs.get_or_insert(part.docs(reads)?).sent;
+            end = end.min(sent.partition_point(|&t| age(t) <= cutoff));
         }
         let (mut next, end) = (next as u32, end as u32);
         let mut left = q.limit;
@@ -1385,6 +1430,10 @@ impl Index {
         while left > 0 {
             let Some(doc) = all(&mut filters, view, next, end)? else {
                 break;
+            };
+            let docs = match docs {
+                Some(d) => d,
+                None => *docs.insert(part.docs(reads)?),
             };
             next = doc + 1;
             if part.is_dead(doc) {

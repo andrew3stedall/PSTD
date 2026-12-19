@@ -454,6 +454,38 @@ impl PartBuilder {
             top_slot_by_id[order[oi] as usize] = slot as u8;
             top_slot_by_order[oi] = slot as u8;
         }
+        // Pair words: the most frequent words by the same rule, so the top words are among
+        // them. Numbered in byte order.
+        let mut pair_pick: Vec<(u32, usize)> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(oi, &id)| {
+                let c = heads[id as usize].0;
+                (c > INLINE).then_some((c, oi))
+            })
+            .collect();
+        pair_pick.sort_unstable_by_key(|&(c, oi)| (Reverse(c), oi));
+        pair_pick.truncate(PAIR_WORDS);
+        let mut pair_order: Vec<usize> = pair_pick.into_iter().map(|(_, oi)| oi).collect();
+        pair_order.sort_unstable();
+        let p_count = pair_order.len();
+        const NO_PAIR: u16 = u16::MAX;
+        let pair_max_id = pair_order
+            .iter()
+            .map(|&oi| order[oi] as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut pair_slot_by_id = vec![NO_PAIR; pair_max_id];
+        let pair_top: Vec<bool> = pair_order
+            .iter()
+            .map(|&oi| top_slot_by_order[oi] != u8::MAX)
+            .collect();
+        for (slot, &oi) in pair_order.iter().enumerate() {
+            pair_slot_by_id[order[oi] as usize] = slot as u16;
+        }
+        // Pair number `first * p_count + second` and the window of the first word.
+        let mut pair_entries: Vec<u64> = vec![];
+        let mut pair_last = vec![u32::MAX; p_count * p_count];
         // Allocate postings in `id` order so hot words (low ids) stay in CPU cache, and
         // skip postings storage completely for words that occur once.
         const SINGLE: u32 = u32::MAX;
@@ -488,9 +520,23 @@ impl PartBuilder {
                 let (source, rest) = ids.split_at(len as usize);
                 let mut prev_slot = u8::MAX;
                 let mut prev_window = 0u32;
+                let mut prev_pair = NO_PAIR;
                 let mut w_pos = 0u32;
                 for part in source.chunks(WINDOW) {
                     for &id in part {
+                        let pair = pair_slot_by_id.get(id as usize).copied().unwrap_or(NO_PAIR);
+                        if pair != NO_PAIR
+                            && prev_pair != NO_PAIR
+                            && !(pair_top[pair as usize] && pair_top[prev_pair as usize])
+                        {
+                            let number = prev_pair as usize * p_count + pair as usize;
+                            let first = window - u32::from(w_pos.is_multiple_of(WINDOW as u32));
+                            if pair_last[number] != first {
+                                pair_last[number] = first;
+                                pair_entries.push((number as u64) << 32 | u64::from(first));
+                            }
+                        }
+                        prev_pair = pair;
                         let head = &mut heads[id as usize];
                         if head.1 != window {
                             if head.0 != SINGLE {
@@ -582,8 +628,119 @@ impl PartBuilder {
         huffman.save(books);
         save_classes(&classes, books);
 
-        // Encode `Text` + `Gaps` concurrently with `DictWriter::write` on large parts.
         let mut out = std::mem::take(&mut self.bits);
+        // Save BigramDir and Bigrams (each non-empty list is followed by a plain-space bitset).
+        out.clear();
+        let mut bg_dir: Vec<u32> = Vec::with_capacity(if b_count > 0 {
+            b_count * b_count * 2 + 1
+        } else {
+            0
+        });
+        let mut bg_wins: Vec<u32> = vec![];
+        let mut bg_plain: Vec<u8> = vec![];
+        for list in &bg_postings {
+            let off = out.align() as u32;
+            bg_dir.push(list.len() as u32);
+            bg_dir.push(off);
+            if !list.is_empty() {
+                bg_wins.clear();
+                bg_wins.extend(list.iter().map(|&v| v >> 1));
+                self.dict.write_posting_list(&mut out, &bg_wins, window);
+                out.align();
+                bg_plain.clear();
+                if is_dense(list.len() as u32, window) {
+                    bg_plain.resize((window as usize).div_ceil(8), 0);
+                    for &v in list {
+                        if v & 1 != 0 {
+                            let w = (v >> 1) as usize;
+                            bg_plain[w / 8] |= 1 << (w % 8);
+                        }
+                    }
+                } else {
+                    bg_plain.resize(list.len().div_ceil(8), 0);
+                    for (k, &v) in list.iter().enumerate() {
+                        if v & 1 != 0 {
+                            bg_plain[k / 8] |= 1 << (k % 8);
+                        }
+                    }
+                }
+                out.extend_bytes(&bg_plain);
+            }
+        }
+        if b_count > 0 {
+            bg_dir.push(out.align() as u32);
+        }
+        pack.add_u32(Section::BigramDir, &bg_dir);
+        pack.add(Section::Bigrams, out.bytes());
+        drop(bg_postings);
+
+        let mut class_base = [0u32; CLASSES];
+        let mut base_acc = 0u32;
+        for (b, &sz) in class_base.iter_mut().zip(&classes) {
+            *b = base_acc;
+            base_acc += sz;
+        }
+        let word_at = |oi: usize| {
+            let start = if oi == 0 { 0 } else { ends[oi - 1] as usize };
+            &bytes[start..ends[oi] as usize]
+        };
+        let text_code = |oi: usize| {
+            let (c, idx) = tokens[oi];
+            class_base[c as usize] + idx
+        };
+
+        // Save PairWords, PairRows and PairLists.
+        drop(pair_last);
+        pair_entries.sort_unstable();
+        out.clear();
+        let mut pair_words = vec![];
+        let mut rows = vec![];
+        let mut wins: Vec<u32> = vec![];
+        let mut entries = pair_entries.chunk_by(|a, b| a >> 32 == b >> 32).peekable();
+        put_varint(&mut pair_words, p_count as u64);
+        let mut last_word: &[u8] = &[];
+        for (first, &oi) in pair_order.iter().enumerate() {
+            let row_start = rows.len();
+            put_varint(&mut rows, text_code(oi).into());
+            put_varint(&mut rows, out.align() as u64);
+            let mut next = 0usize;
+            while let Some(group) = entries.next_if(|g| (g[0] >> 32) as usize / p_count == first) {
+                let second = (group[0] >> 32) as usize % p_count;
+                put_varint(&mut rows, (second - next) as u64);
+                next = second + 1;
+                put_varint(&mut rows, group.len() as u64);
+                if group.len() as u32 <= PAIR_INLINE {
+                    let mut prev = 0u32;
+                    for (k, &e) in group.iter().enumerate() {
+                        let w = e as u32;
+                        put_varint(&mut rows, u64::from(if k == 0 { w } else { w - prev - 1 }));
+                        prev = w;
+                    }
+                } else {
+                    wins.clear();
+                    wins.extend(group.iter().map(|&e| e as u32));
+                    let start = out.align();
+                    self.dict.write_posting_list(&mut out, &wins, window);
+                    put_varint(&mut rows, (out.align() - start) as u64);
+                }
+            }
+            let word = word_at(oi);
+            let keep = word
+                .iter()
+                .zip(last_word)
+                .take_while(|(a, b)| a == b)
+                .count();
+            put_varint(&mut pair_words, keep as u64);
+            put_bytes(&mut pair_words, &word[keep..]);
+            put_varint(&mut pair_words, (rows.len() - row_start) as u64);
+            last_word = word;
+        }
+        drop(pair_entries);
+        pack.add(Section::PairRows, &rows);
+        out.align();
+        pack.add(Section::PairLists, out.bytes());
+
+        // Encode `Text` + `Gaps` concurrently with `DictWriter::write` on large parts.
         out.clear();
         let stored_words: usize = self
             .fields
@@ -665,72 +822,20 @@ impl PartBuilder {
         pack.add_u32(Section::WordMarks, &dict.marks);
         books.extend_from_slice(&dict.books);
 
-        // Save BigramDir and Bigrams (each non-empty list is followed by a plain-space bitset).
-        out.clear();
-        let mut bg_dir: Vec<u32> = Vec::with_capacity(if b_count > 0 {
-            b_count * b_count * 2 + 1
-        } else {
-            0
-        });
-        let mut bg_wins: Vec<u32> = vec![];
-        let mut bg_plain: Vec<u8> = vec![];
-        for list in &bg_postings {
-            let off = out.align() as u32;
-            bg_dir.push(list.len() as u32);
-            bg_dir.push(off);
-            if !list.is_empty() {
-                bg_wins.clear();
-                bg_wins.extend(list.iter().map(|&v| v >> 1));
-                self.dict.write_posting_list(&mut out, &bg_wins, window);
-                out.align();
-                bg_plain.clear();
-                if is_dense(list.len() as u32, window) {
-                    bg_plain.resize((window as usize).div_ceil(8), 0);
-                    for &v in list {
-                        if v & 1 != 0 {
-                            let w = (v >> 1) as usize;
-                            bg_plain[w / 8] |= 1 << (w % 8);
-                        }
-                    }
-                } else {
-                    bg_plain.resize(list.len().div_ceil(8), 0);
-                    for (k, &v) in list.iter().enumerate() {
-                        if v & 1 != 0 {
-                            bg_plain[k / 8] |= 1 << (k % 8);
-                        }
-                    }
-                }
-                out.extend_bytes(&bg_plain);
-            }
-        }
-        if b_count > 0 {
-            bg_dir.push(out.align() as u32);
-        }
-        pack.add_u32(Section::BigramDir, &bg_dir);
-        pack.add(Section::Bigrams, out.bytes());
         self.bits = out;
 
         // Append top-words metadata (word string, text code number, df, outside list loc) to footer.
-        let mut class_base = [0u32; CLASSES];
-        let mut base_acc = 0u32;
-        for (b, &sz) in class_base.iter_mut().zip(&classes) {
-            *b = base_acc;
-            base_acc += sz;
-        }
         put_varint(books, b_count as u64);
         for (slot, &oi) in top_order.iter().enumerate() {
-            let start = if oi == 0 { 0 } else { ends[oi - 1] as usize };
-            let word_bytes = &bytes[start..ends[oi] as usize];
-            let (c, idx) = tokens[oi];
-            let text_code = class_base[c as usize] + idx;
             let df = lists[oi].1;
             let (list_at, list_len) = self.dict.top_lists[slot];
-            put_bytes(books, word_bytes);
-            books.extend(text_code.to_le_bytes());
+            put_bytes(books, word_at(oi));
+            books.extend(text_code(oi).to_le_bytes());
             put_varint(books, df.into());
             put_varint(books, list_at);
             put_varint(books, list_len);
         }
+        books.extend_from_slice(&pair_words);
         Ok((words, window))
     }
 
@@ -1053,6 +1158,76 @@ mod tests {
         let w_doc3 = sources.windows[body_base + 3];
         assert_eq!(cur.seek_plain(w_doc2).unwrap(), Some(w_doc2));
         assert_ne!(cur.seek_plain(w_doc3).unwrap(), Some(w_doc3));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pair_index_round_trip() {
+        // 31 hot words twice per body and "filler" are the 32 top words. Ten more words
+        // occur more than INLINE times, so they are pair words but not top words. Body 0
+        // has "w05 w07" across a window boundary.
+        let hot: Vec<String> = (0..31).map(|k| format!("h{k:02}")).collect();
+        let warm: Vec<String> = (0..10).map(|k| format!("w{k:02}")).collect();
+        let mut long = vec!["filler"; 300];
+        (long[127], long[128]) = ("w05", "w07");
+        let common = [&hot[..], &hot[..], &warm[..]].concat().join(" ");
+        let mut b = PartBuilder::default();
+        for i in 0..70 {
+            let body = if i == 0 {
+                long.join(" ")
+            } else {
+                common.clone()
+            };
+            b.text.source("", &mut b.fields[SUBJECT]);
+            b.text.source(&body, &mut b.fields[BODY]);
+            b.add_doc(Some(1000 - i as i64), 0, b"card");
+            let rev = Revision {
+                seq: 1,
+                content: [0; 8],
+            };
+            b.add_key(format!("k{i:03}").as_bytes(), b"r1", rev, Some(i as u32));
+        }
+        let (fin, _, _) = b.finish().unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test-pairs-{}.pack", std::process::id()));
+        std::fs::write(&path, &fin.bytes).unwrap();
+        let want = PackRef {
+            bytes: fin.bytes.len() as u64,
+            footer_len: fin.footer_len,
+            footer_crc: fin.footer_crc,
+        };
+        let reads = Reads::default();
+        let part = Part::open(&path, want, vec![], None, &reads).unwrap();
+        let books = part.books().unwrap();
+        assert!(books.top_slot(b"h30").is_some() && books.top_slot(b"w00").is_none());
+        let pairs = part.pair_words().unwrap();
+        assert_eq!(pairs.len(), 42);
+        assert!(pairs.find(b"absent").is_none());
+        let slot = |w: &str| pairs.find(w.as_bytes()).unwrap();
+        let pair = |a: &str, b: &str| part.pair_cursor(slot(a), slot(b), &reads).unwrap();
+        let sources = part.sources(&reads).unwrap();
+        let body = part.field(BODY) as usize;
+        // Outside lists, also for a top word followed by another pair word.
+        for (a, b) in [("w00", "w01"), ("h30", "w00")] {
+            let mut cur = pair(a, b).unwrap();
+            assert_eq!(cur.count, 69);
+            assert_eq!(cur.seek(0).unwrap(), Some(sources.windows[body + 1]));
+        }
+        // An inline pair whose first word ends a window.
+        let mut cur = pair("w05", "w07").unwrap();
+        assert_eq!(cur.count, 1);
+        assert_eq!(cur.seek(0).unwrap(), Some(sources.windows[body]));
+        // Pairs that never occur, and two top words, which are in Bigrams instead.
+        for (a, b) in [("w01", "w00"), ("w00", "w02"), ("h30", "h00")] {
+            assert!(pair(a, b).is_none(), "{a} {b}");
+        }
+        // Codes agree with the dictionary.
+        for w in hot.iter().chain(&warm) {
+            let found = part.find_word(w.as_bytes(), &reads).unwrap().unwrap();
+            let code = part.code(w.as_bytes(), &found, &reads).unwrap();
+            assert_eq!(part.pair_code(slot(w), &reads).unwrap(), code, "{w}");
+        }
         let _ = std::fs::remove_file(&path);
     }
 }

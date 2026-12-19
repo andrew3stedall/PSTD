@@ -4,15 +4,23 @@ use crate::bits::{
 };
 
 pub const PAGE: usize = 4096;
-pub const MAGIC: &[u8; 8] = b"mailpk02";
+pub const MAGIC: &[u8; 8] = b"mailpk03";
 /// Number of most frequent words indexed in the adjacent-pair (bigram) index and footer.
 pub const TOP_WORDS: usize = 32;
+/// Most frequent words whose adjacent pairs have their own posting lists.
+pub const PAIR_WORDS: usize = 512;
+/// Pairs with at most this many windows keep them in their row.
+pub const PAIR_INLINE: u32 = 4;
 
 /// Sections in file order.
 #[derive(Clone, Copy)]
 pub enum Section {
     Docs,
     Sources,
+    BigramDir,
+    Bigrams,
+    PairRows,
+    PairLists,
     Text,
     TextDir,
     Gaps,
@@ -22,8 +30,6 @@ pub enum Section {
     WordDir,
     WordLists,
     WordMarks,
-    BigramDir,
-    Bigrams,
     Facets,
     FacetDir,
     FacetLists,
