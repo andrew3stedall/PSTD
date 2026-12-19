@@ -131,3 +131,11 @@ PYTHONDONTWRITEBYTECODE=1 python3 search-index/tests/scale_rehearsal.py "$HOME/p
 The 1M rates project about 33 minutes for generation and build, plus
 verification time. The time limit applies separately to generation and
 build.
+
+A 100,000-message pilot on the local Btrfs volume verified all message
+identities, 22 packs and 300 query outputs. Allocated space was 646,881,280
+bytes for the input, 411,283,456 bytes for the index and 5,001,216 bytes for
+the listing. At that density, 20M projects to 212.6 GB for these files.
+With the 30 GiB reserve, the preflight requirement is about 245 GB before
+build scratch space. The local run was deferred because available space
+was below that requirement.
