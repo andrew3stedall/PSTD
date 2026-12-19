@@ -55,7 +55,9 @@ Responses carry the manifest digest, page hits and estimated index range-read
 counts and bytes. Results are newest-first with stable key ties. Scope grants,
 current policy deletions, and pack tombstones apply before a hit can take a
 page slot. Requests have a 64 KiB frame limit, a maximum 60-second cursor lease,
-and an index read budget that returns `budget_exhausted` without a partial page.
+and an index read budget of 128 MiB that returns `budget_exhausted` without a partial
+page. The estimate counts, for each part a request searches, the part's footer, every
+4096-byte page it reads, and once each page of the checksum table that those pages need.
 The listener supports up to 384 connections. `--lease-seconds` can shorten leases.
 
 ## Validation and benchmark

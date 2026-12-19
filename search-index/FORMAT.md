@@ -1,7 +1,7 @@
-# Pack format `mailpk02`
+# Pack format `mailpk03`
 
 A generation is a manifest and the packs that it lists. This file gives the exact
-bytes of part packs (`mailpk02`), routing packs (`mailrt01`), the state pack (`mailst01`),
+bytes of part packs (`mailpk03`), routing packs (`mailrt01`), the state pack (`mailst01`),
 and the extra manifest keys.
 
 * Integers are little endian. `u16`, `u32`, `u64` have fixed size.
@@ -34,29 +34,33 @@ empty source. With `D` messages and `A` attachments there are `2D + 2A` sources.
 ## Container
 
 ```text
-"mailpk02"                      8 bytes
-21 sections                     one after the other, no padding
+"mailpk03"                      8 bytes
+23 sections                     one after the other, no padding
 page table                      u32 CRC-32 per page
 footer                          length and CRC-32 are in the manifest
 ```
 
 Pages are 4096 bytes from the start of the file to the end of the last section. The
 last one can be shorter. Readers fetch whole pages and check each one. CRC-32 is the
-IEEE one, as in zlib.
+IEEE one, as in zlib. A reader needs only the 4096 bytes of the page table that hold
+the checksums of the pages it reads, and checks them against the footer.
+
+`mailpk02` packs, which have no pair index, are not read. Build such an index again.
 
 Footer:
 
 | Field | Type |
 |---|---|
 | messages, attachments, tombstones, words, facets, windows | 6 × u32. Words and facets are numbers of distinct terms |
-| end of each section in the file | 21 × u64 |
+| end of each section in the file | 23 × u64 |
 | CRC-32 of each 4096 bytes of the page table | u32 each |
-| code books and top-word metadata | rest, see below |
+| code books, top-word and pair-word tables | rest, see below |
 
-Sections in file order: Docs, Sources, Text, TextDir, Gaps, GapDir, GapNames, Words,
-WordDir, WordLists, WordMarks, BigramDir, Bigrams, Facets, FacetDir, FacetLists, Cards,
-CardDir, Keys, KeyDir, KeyHashes. All offsets in directories are relative to the section
-they point to.
+Sections in file order: Docs, Sources, BigramDir, Bigrams, PairRows, PairLists, Text,
+TextDir, Gaps, GapDir, GapNames, Words, WordDir, WordLists, WordMarks, Facets, FacetDir,
+FacetLists, Cards, CardDir, Keys, KeyDir, KeyHashes. All offsets in directories are
+relative to the section they point to. The sections a phrase needs first come first, so
+they usually share one page of the page table.
 
 ## Codes
 
@@ -84,7 +88,10 @@ Code books and metadata, in order:
 5. Top-word table: varint count `B <= 32`, followed by `B` entries for the most frequent
    words with more than 64 occurrences: string word, u32 text code number, varint posting
    count, varint offset in `WordLists`, varint length in `WordLists`.
-6. The same seven Huffman books of the facet dictionary.
+6. Pair-word table: varint count `P <= 512`, then for each pair word in byte order the
+   varint number of bytes shared with the word before, a string with the rest, and the
+   varint length of its row in `PairRows`.
+7. The same seven Huffman books of the facet dictionary.
 
 ## Docs and Sources
 
@@ -182,6 +189,26 @@ or Rice blocks) of starting windows containing adjacent `(top[i], top[j])` withi
 source, aligned and immediately followed by a plain-space bitset (one bit per window for
 dense bitmaps, or one bit per posting for block lists) marking windows where at least one
 occurrence has a plain single-space separator between the two words.
+
+## PairRows and PairLists
+
+The *pair words* are the 512 most frequent words with more than 64 occurrences, by
+number of occurrences descending, then bytes. So the top words are among them. They are
+numbered in byte order, and the footer lists them. The pair index holds, for each two
+pair words that are not both top words, the windows in which the first is directly
+followed by the second in the same source, whatever the separator. As in `Bigrams`, the
+window is that of the first word. Two pair words without such a window have no entry.
+
+`PairRows` has one row for each pair word, in order: varint text code number of the word,
+varint offset in `PairLists` of the row's first list, and then an entry for each second
+word that follows it, by number: varint second-word number less the number after the
+previous entry's (or less 0), varint number of windows `n`. With `n <= 4` the windows
+follow as varints: the first, then each less the one before, less one. Otherwise a varint
+length in bytes of its list in `PairLists`. Lists of a row follow each other from the
+row's offset, in entry order.
+
+`PairLists` holds those lists in the standard posting list form (aligned bitmap or Rice
+blocks) with the number of windows as the universe.
 
 ## Cards and keys
 
