@@ -202,6 +202,9 @@ def summarize(results, names):
     if times:
         out.update({f"p{p}_ms": round(percentile(times, p), 3) for p in (50, 95, 99)})
         out.update(max_ms=round(times[-1], 3), mean_ms=round(statistics.fmean(times), 3))
+    ok = sorted(t for _, t, status, _ in rows if status == "ok")
+    if ok:
+        out.update({f"ok_p{p}_ms": round(percentile(ok, p), 3) for p in (50, 95, 99)})
     logical = [b for _, _, _, b in rows if b is not None]
     if logical:
         out.update(logical_bytes_total=sum(logical), logical_bytes_median=statistics.median(logical))
