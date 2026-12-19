@@ -530,7 +530,7 @@ impl PartBuilder {
                             && !(pair_top[pair as usize] && pair_top[prev_pair as usize])
                         {
                             let number = prev_pair as usize * p_count + pair as usize;
-                            let first = window - u32::from(w_pos % WINDOW as u32 == 0);
+                            let first = window - u32::from(w_pos.is_multiple_of(WINDOW as u32));
                             if pair_last[number] != first {
                                 pair_last[number] = first;
                                 pair_entries.push((number as u64) << 32 | u64::from(first));
