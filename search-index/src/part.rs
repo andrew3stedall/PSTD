@@ -628,89 +628,7 @@ impl PartBuilder {
         huffman.save(books);
         save_classes(&classes, books);
 
-        // Encode `Text` + `Gaps` concurrently with `DictWriter::write` on large parts.
         let mut out = std::mem::take(&mut self.bits);
-        out.clear();
-        let stored_words: usize = self
-            .fields
-            .iter()
-            .flat_map(|f| &f.lens)
-            .enumerate()
-            .filter(|&(s, _)| aliases[s].is_none())
-            .map(|(_, &l)| l as usize)
-            .sum();
-        let fields = &self.fields;
-        let gap_terms = &self.text.gaps;
-        let postings = &self.postings;
-        let dict = &mut self.dict;
-        let entries = Entries {
-            bytes: &bytes,
-            ends: &ends,
-            lists: &lists,
-            postings,
-            universe: |_: &[u8]| window,
-            tokens: &tokens,
-        };
-        let encode_text_and_gaps =
-            |out: &mut BitWriter, pack: &mut PackWriter, books: &mut Vec<u8>| {
-                let mut dir = Vec::with_capacity((stored_words / TEXT_BLOCK + 1) * TEXT_ENTRY);
-                let mut units = [0; TEXT_BLOCK / TEXT_UNIT];
-                let mut count = 0usize;
-                let mut src_idx = 0usize;
-                for field in fields {
-                    let mut ids = &field.ids[..];
-                    for &len in &field.lens {
-                        let (mut source, rest) = ids.split_at(len as usize);
-                        ids = rest;
-                        let unique = aliases[src_idx].is_none();
-                        src_idx += 1;
-                        if !unique {
-                            continue;
-                        }
-                        while !source.is_empty() {
-                            if count.is_multiple_of(TEXT_UNIT) {
-                                let unit = count / TEXT_UNIT % units.len();
-                                if unit == 0 && count > 0 {
-                                    dir.extend(text_entry(&units));
-                                }
-                                units[unit..].fill(out.len());
-                            }
-                            let room = TEXT_UNIT - count % TEXT_UNIT;
-                            let (unit, tail) = source.split_at(room.min(source.len()));
-                            out.reserve(unit.len() * 8);
-                            for &id in unit {
-                                let code = codes[id as usize];
-                                out.put(code & ((1 << 56) - 1), (code >> 56) as u32);
-                            }
-                            count += unit.len();
-                            source = tail;
-                        }
-                    }
-                }
-                if count > 0 {
-                    dir.extend(text_entry(&units));
-                }
-                pack.add(Section::Text, out.bytes());
-                pack.add(Section::TextDir, &dir);
-                save_gaps(fields, gap_terms, aliases, out, pack, books);
-            };
-        if stored_words >= 300_000 {
-            std::thread::scope(|s| {
-                let dict_handle = s.spawn(|| {
-                    dict.write(&entries, &classes, &top_slot_by_order);
-                });
-                encode_text_and_gaps(&mut out, pack, books);
-                let _ = dict_handle.join();
-            });
-        } else {
-            encode_text_and_gaps(&mut out, pack, books);
-            dict.write(&entries, &classes, &top_slot_by_order);
-        }
-        drop(codes);
-        dict.save(pack, [Section::Words, Section::WordDir, Section::WordLists]);
-        pack.add_u32(Section::WordMarks, &dict.marks);
-        books.extend_from_slice(&dict.books);
-
         // Save BigramDir and Bigrams (each non-empty list is followed by a plain-space bitset).
         out.clear();
         let mut bg_dir: Vec<u32> = Vec::with_capacity(if b_count > 0 {
@@ -821,6 +739,89 @@ impl PartBuilder {
         pack.add(Section::PairRows, &rows);
         out.align();
         pack.add(Section::PairLists, out.bytes());
+
+        // Encode `Text` + `Gaps` concurrently with `DictWriter::write` on large parts.
+        out.clear();
+        let stored_words: usize = self
+            .fields
+            .iter()
+            .flat_map(|f| &f.lens)
+            .enumerate()
+            .filter(|&(s, _)| aliases[s].is_none())
+            .map(|(_, &l)| l as usize)
+            .sum();
+        let fields = &self.fields;
+        let gap_terms = &self.text.gaps;
+        let postings = &self.postings;
+        let dict = &mut self.dict;
+        let entries = Entries {
+            bytes: &bytes,
+            ends: &ends,
+            lists: &lists,
+            postings,
+            universe: |_: &[u8]| window,
+            tokens: &tokens,
+        };
+        let encode_text_and_gaps =
+            |out: &mut BitWriter, pack: &mut PackWriter, books: &mut Vec<u8>| {
+                let mut dir = Vec::with_capacity((stored_words / TEXT_BLOCK + 1) * TEXT_ENTRY);
+                let mut units = [0; TEXT_BLOCK / TEXT_UNIT];
+                let mut count = 0usize;
+                let mut src_idx = 0usize;
+                for field in fields {
+                    let mut ids = &field.ids[..];
+                    for &len in &field.lens {
+                        let (mut source, rest) = ids.split_at(len as usize);
+                        ids = rest;
+                        let unique = aliases[src_idx].is_none();
+                        src_idx += 1;
+                        if !unique {
+                            continue;
+                        }
+                        while !source.is_empty() {
+                            if count.is_multiple_of(TEXT_UNIT) {
+                                let unit = count / TEXT_UNIT % units.len();
+                                if unit == 0 && count > 0 {
+                                    dir.extend(text_entry(&units));
+                                }
+                                units[unit..].fill(out.len());
+                            }
+                            let room = TEXT_UNIT - count % TEXT_UNIT;
+                            let (unit, tail) = source.split_at(room.min(source.len()));
+                            out.reserve(unit.len() * 8);
+                            for &id in unit {
+                                let code = codes[id as usize];
+                                out.put(code & ((1 << 56) - 1), (code >> 56) as u32);
+                            }
+                            count += unit.len();
+                            source = tail;
+                        }
+                    }
+                }
+                if count > 0 {
+                    dir.extend(text_entry(&units));
+                }
+                pack.add(Section::Text, out.bytes());
+                pack.add(Section::TextDir, &dir);
+                save_gaps(fields, gap_terms, aliases, out, pack, books);
+            };
+        if stored_words >= 300_000 {
+            std::thread::scope(|s| {
+                let dict_handle = s.spawn(|| {
+                    dict.write(&entries, &classes, &top_slot_by_order);
+                });
+                encode_text_and_gaps(&mut out, pack, books);
+                let _ = dict_handle.join();
+            });
+        } else {
+            encode_text_and_gaps(&mut out, pack, books);
+            dict.write(&entries, &classes, &top_slot_by_order);
+        }
+        drop(codes);
+        dict.save(pack, [Section::Words, Section::WordDir, Section::WordLists]);
+        pack.add_u32(Section::WordMarks, &dict.marks);
+        books.extend_from_slice(&dict.books);
+
         self.bits = out;
 
         // Append top-words metadata (word string, text code number, df, outside list loc) to footer.

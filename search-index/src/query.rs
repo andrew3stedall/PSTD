@@ -1406,17 +1406,21 @@ impl Index {
             filters.push(Filter::Files(inner));
         }
         arrange(&mut filters);
-        let docs = part.docs(reads)?;
+        // Times and attachments are read when a range or cutoff needs them, or once a
+        // message passes, so a part without one does not read them.
+        let mut docs = None;
         let mut next = 0;
-        let mut end = docs.sent.len();
+        let mut end = part.counts().docs as usize;
         if let Some((from, before)) = q.range {
-            let timed = docs.sent.partition_point(Option::is_some);
-            let sent = &docs.sent[..timed];
+            let sent = &docs.insert(part.docs(reads)?).sent;
+            let timed = sent.partition_point(Option::is_some);
+            let sent = &sent[..timed];
             next = before.map_or(0, |b| sent.partition_point(|&t| t >= Some(b)));
             end = from.map_or(timed, |f| sent.partition_point(|&t| t >= Some(f)));
         }
         if let Some(cutoff) = cutoff {
-            end = end.min(docs.sent.partition_point(|&t| age(t) <= cutoff));
+            let sent = &docs.get_or_insert(part.docs(reads)?).sent;
+            end = end.min(sent.partition_point(|&t| age(t) <= cutoff));
         }
         let (mut next, end) = (next as u32, end as u32);
         let mut left = q.limit;
@@ -1424,6 +1428,10 @@ impl Index {
         while left > 0 {
             let Some(doc) = all(&mut filters, view, next, end)? else {
                 break;
+            };
+            let docs = match docs {
+                Some(d) => d,
+                None => *docs.insert(part.docs(reads)?),
             };
             next = doc + 1;
             if part.is_dead(doc) {
