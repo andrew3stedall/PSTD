@@ -34,11 +34,19 @@ Out of scope: query semantics/ranking, raising the budget, `people` latency, Sno
   BigramDir read per entry.
 
 ## Test state
-- `cargo test --release`: 17 pass (incl. `pair_index_round_trip`). `tests/acceptance.py --quick`: OK.
-- 1M rehearsal (earlier pk03 layout): hits digest `f77e0524…` = old engine; two builds same manifest.
-- 1M current layout (`~/pstd-683-1m/b`, manifest `0e244e6e…`): all classes < 23 MiB;
-  worst all-parts phrase "you we heta" 7.4 MiB (~37 KB/part ⇒ ~112 MiB projected at 15M).
+- `cargo test --release`: 17 pass. `tests/acceptance.py --quick`: OK. clippy/fmt clean.
+- Reference: `main` engine built at `~/pstd-main-ref`; old-engine outputs for all 330 queries
+  reproduce digests `f77e0524…` (1M) and `13cf935a…` (15M). New engine: all 330 identical at
+  1M (`~/pstd-683-1m/t-new-1`, manifest `0e244e6e…`) and 15M (`~/pstd-683-15m/first`,
+  manifest `82f86680…`).
+- Determinism: three 1M builds gave `0e244e6e…`.
+- Sizes: 1M 4,085,763,434 → 4,544,304,010 B (+11.2%); 15M 61,453,161,835 → 68,351,230,519 B (+11.2%).
+- Build time: 1M old 52.2/50.9 s vs new 61.4/56.7 s (cached input, alternating);
+  15M new 904.7 s (cold input) vs old 764.1 s (#676 rebuild).
+- 15M `mail-index query` read MiB max per class: phrase 68.3, no_phrase 85.3, miss 91.4,
+  people 40.8, ordered_common 6.3; none over 128.
 
 ## Next exact change
-Generate and build 15M (`scale_rehearsal.py ~/pstd-683-15m --shards 1500 --single-build`),
-check hits digest `13cf935a…`, then measure per-class bytes with `mail-index query`.
+Run `service_load.py` at 1M (running → `~/pstd-683-load-1m.json`) then 15M
+(`~/pstd-683-15m/first`, manifest `82f8668081b6cf0350f02d539233501358f93b7dcb473b677c954bd595159af5`),
+record in `docs/operations/search-service-load.md`, open PR, full gate, merge.
