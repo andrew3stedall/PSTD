@@ -454,6 +454,38 @@ impl PartBuilder {
             top_slot_by_id[order[oi] as usize] = slot as u8;
             top_slot_by_order[oi] = slot as u8;
         }
+        // Pair words: the most frequent words by the same rule, so the top words are among
+        // them. Numbered in byte order.
+        let mut pair_pick: Vec<(u32, usize)> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(oi, &id)| {
+                let c = heads[id as usize].0;
+                (c > INLINE).then_some((c, oi))
+            })
+            .collect();
+        pair_pick.sort_unstable_by_key(|&(c, oi)| (Reverse(c), oi));
+        pair_pick.truncate(PAIR_WORDS);
+        let mut pair_order: Vec<usize> = pair_pick.into_iter().map(|(_, oi)| oi).collect();
+        pair_order.sort_unstable();
+        let p_count = pair_order.len();
+        const NO_PAIR: u16 = u16::MAX;
+        let pair_max_id = pair_order
+            .iter()
+            .map(|&oi| order[oi] as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut pair_slot_by_id = vec![NO_PAIR; pair_max_id];
+        let pair_top: Vec<bool> = pair_order
+            .iter()
+            .map(|&oi| top_slot_by_order[oi] != u8::MAX)
+            .collect();
+        for (slot, &oi) in pair_order.iter().enumerate() {
+            pair_slot_by_id[order[oi] as usize] = slot as u16;
+        }
+        // Pair number `first * p_count + second` and the window of the first word.
+        let mut pair_entries: Vec<u64> = vec![];
+        let mut pair_last = vec![u32::MAX; p_count * p_count];
         // Allocate postings in `id` order so hot words (low ids) stay in CPU cache, and
         // skip postings storage completely for words that occur once.
         const SINGLE: u32 = u32::MAX;
@@ -488,9 +520,23 @@ impl PartBuilder {
                 let (source, rest) = ids.split_at(len as usize);
                 let mut prev_slot = u8::MAX;
                 let mut prev_window = 0u32;
+                let mut prev_pair = NO_PAIR;
                 let mut w_pos = 0u32;
                 for part in source.chunks(WINDOW) {
                     for &id in part {
+                        let pair = pair_slot_by_id.get(id as usize).copied().unwrap_or(NO_PAIR);
+                        if pair != NO_PAIR
+                            && prev_pair != NO_PAIR
+                            && !(pair_top[pair as usize] && pair_top[prev_pair as usize])
+                        {
+                            let number = prev_pair as usize * p_count + pair as usize;
+                            let first = window - u32::from(w_pos % WINDOW as u32 == 0);
+                            if pair_last[number] != first {
+                                pair_last[number] = first;
+                                pair_entries.push((number as u64) << 32 | u64::from(first));
+                            }
+                        }
+                        prev_pair = pair;
                         let head = &mut heads[id as usize];
                         if head.1 != window {
                             if head.0 != SINGLE {
@@ -708,25 +754,83 @@ impl PartBuilder {
         }
         pack.add_u32(Section::BigramDir, &bg_dir);
         pack.add(Section::Bigrams, out.bytes());
-        self.bits = out;
+        drop(bg_postings);
 
-        // Append top-words metadata (word string, text code number, df, outside list loc) to footer.
         let mut class_base = [0u32; CLASSES];
         let mut base_acc = 0u32;
         for (b, &sz) in class_base.iter_mut().zip(&classes) {
             *b = base_acc;
             base_acc += sz;
         }
+        let word_at = |oi: usize| {
+            let start = if oi == 0 { 0 } else { ends[oi - 1] as usize };
+            &bytes[start..ends[oi] as usize]
+        };
+        let text_code = |oi: usize| {
+            let (c, idx) = tokens[oi];
+            class_base[c as usize] + idx
+        };
+
+        // Save PairWords, PairRows and PairLists.
+        drop(pair_last);
+        pair_entries.sort_unstable();
+        out.clear();
+        let mut pair_words = vec![];
+        let mut rows = vec![];
+        let mut wins: Vec<u32> = vec![];
+        let mut entries = pair_entries.chunk_by(|a, b| a >> 32 == b >> 32).peekable();
+        put_varint(&mut pair_words, p_count as u64);
+        let mut last_word: &[u8] = &[];
+        for (first, &oi) in pair_order.iter().enumerate() {
+            let row_start = rows.len();
+            put_varint(&mut rows, text_code(oi).into());
+            put_varint(&mut rows, out.align() as u64);
+            let mut next = 0usize;
+            while let Some(group) = entries.next_if(|g| (g[0] >> 32) as usize / p_count == first) {
+                let second = (group[0] >> 32) as usize % p_count;
+                put_varint(&mut rows, (second - next) as u64);
+                next = second + 1;
+                put_varint(&mut rows, group.len() as u64);
+                if group.len() as u32 <= PAIR_INLINE {
+                    let mut prev = 0u32;
+                    for (k, &e) in group.iter().enumerate() {
+                        let w = e as u32;
+                        put_varint(&mut rows, u64::from(if k == 0 { w } else { w - prev - 1 }));
+                        prev = w;
+                    }
+                } else {
+                    wins.clear();
+                    wins.extend(group.iter().map(|&e| e as u32));
+                    let start = out.align();
+                    self.dict.write_posting_list(&mut out, &wins, window);
+                    put_varint(&mut rows, (out.align() - start) as u64);
+                }
+            }
+            let word = word_at(oi);
+            let keep = word
+                .iter()
+                .zip(last_word)
+                .take_while(|(a, b)| a == b)
+                .count();
+            put_varint(&mut pair_words, keep as u64);
+            put_bytes(&mut pair_words, &word[keep..]);
+            put_varint(&mut pair_words, (rows.len() - row_start) as u64);
+            last_word = word;
+        }
+        drop(pair_entries);
+        pack.add(Section::PairWords, &pair_words);
+        pack.add(Section::PairRows, &rows);
+        out.align();
+        pack.add(Section::PairLists, out.bytes());
+        self.bits = out;
+
+        // Append top-words metadata (word string, text code number, df, outside list loc) to footer.
         put_varint(books, b_count as u64);
         for (slot, &oi) in top_order.iter().enumerate() {
-            let start = if oi == 0 { 0 } else { ends[oi - 1] as usize };
-            let word_bytes = &bytes[start..ends[oi] as usize];
-            let (c, idx) = tokens[oi];
-            let text_code = class_base[c as usize] + idx;
             let df = lists[oi].1;
             let (list_at, list_len) = self.dict.top_lists[slot];
-            put_bytes(books, word_bytes);
-            books.extend(text_code.to_le_bytes());
+            put_bytes(books, word_at(oi));
+            books.extend(text_code(oi).to_le_bytes());
             put_varint(books, df.into());
             put_varint(books, list_at);
             put_varint(books, list_len);

@@ -106,6 +106,9 @@ pub struct Reads {
     pub bytes: Cell<u64>,
     /// Shared structures of the current part that were counted.
     seen: Cell<u32>,
+    /// The pack whose checksum pages in `tables` were counted.
+    table_pack: Cell<usize>,
+    tables: Cell<u64>,
 }
 
 impl Reads {
@@ -118,6 +121,20 @@ impl Reads {
     pub fn enter(&self, part: &Part) {
         self.seen.set(0);
         self.add(part.cost.0, part.cost.1);
+    }
+
+    /// Counts page `t` of the checksum table of a pack once for each pack in a row.
+    fn table_page(&self, pack: usize, t: usize, bytes: u64) {
+        if self.table_pack.get() != pack {
+            self.table_pack.set(pack);
+            self.tables.set(0);
+        }
+        let seen = self.tables.get();
+        if t >= 64 || seen >> t & 1 == 0 {
+            self.tables
+                .set(seen | 1u64.checked_shl(t as u32).unwrap_or(0));
+            self.add(1, bytes);
+        }
     }
 }
 
@@ -152,8 +169,9 @@ pub struct Pack {
     file: File,
     pub footer: Footer,
     books: Vec<u8>,
-    /// Checksum of every page.
-    crcs: Vec<u8>,
+    /// Where the checksum table starts, and its 4096-byte pages once read and checked.
+    table_at: u64,
+    table: Vec<OnceLock<Box<[u8]>>>,
     cache: Option<(u64, Arc<PageCache>)>,
 }
 
@@ -168,35 +186,74 @@ impl Pack {
         if file.metadata()?.len() != want.bytes || u64::from(want.footer_len) > want.bytes {
             return Err(damaged());
         }
-        // The checksum table sits before the footer. Its size follows from the total.
+        let mut magic = [0; MAGIC.len()];
+        file.read_exact_at(&mut magic, 0)?;
+        reads.add(1, magic.len() as u64);
+        if magic != *MAGIC {
+            return Err("a pack has another format; build the index again".into());
+        }
+        // The checksum table sits before the footer. Its size follows from the total. Its
+        // pages are read and checked when first needed.
         let rest = want.bytes - u64::from(want.footer_len);
         let pages = rest.div_ceil(PAGE as u64 + 4);
-        let table = pages * 4;
-        let data = rest.checked_sub(table).ok_or_else(damaged)?;
-        let mut buf = vec![0; (want.bytes - data) as usize];
-        file.read_exact_at(&mut buf, data)?;
-        reads.add(1, buf.len() as u64);
-        let footer = buf.split_off(table as usize);
+        let data = rest.checked_sub(pages * 4).ok_or_else(damaged)?;
+        let mut footer = vec![0; want.footer_len as usize];
+        file.read_exact_at(&mut footer, rest)?;
+        reads.add(1, footer.len() as u64);
         if crc32fast::hash(&footer) != want.footer_crc {
             return Err(damaged());
         }
         let (footer, books) = Footer::parse(&footer).ok_or_else(damaged)?;
         let books = books.to_vec();
-        let fine = footer.data_len() == data
-            && buf
-                .chunks(PAGE)
-                .map(crc32fast::hash)
-                .eq(footer.table_crcs.iter().copied());
-        if !fine {
+        if footer.data_len() != data
+            || footer.table_crcs.len() as u64 != (pages * 4).div_ceil(PAGE as u64)
+        {
             return Err(damaged());
         }
         Ok(Self {
             file,
-            footer,
             books,
-            crcs: buf,
+            table_at: data,
+            table: (0..footer.table_crcs.len())
+                .map(|_| OnceLock::new())
+                .collect(),
+            footer,
             cache,
         })
+    }
+
+    /// The checksum of page `page`, reading and checking its part of the table if needed.
+    fn crc(&self, page: u32) -> Res<u32> {
+        let per = PAGE / 4;
+        let t = page as usize / per;
+        let lock = self.table.get(t).ok_or_else(damaged)?;
+        let table = match lock.get() {
+            Some(v) => v,
+            None => {
+                let pages = self.footer.data_len().div_ceil(PAGE as u64) as usize;
+                let len = (pages - t * per).min(per) * 4;
+                let mut buf = vec![0; len];
+                self.file
+                    .read_exact_at(&mut buf, self.table_at + (t * PAGE) as u64)?;
+                if crc32fast::hash(&buf) != self.footer.table_crcs[t] {
+                    return Err(damaged());
+                }
+                lock.get_or_init(|| buf.into())
+            }
+        };
+        let at = page as usize % per * 4;
+        let b = table.get(at..at + 4).ok_or_else(damaged)?;
+        Ok(u32::from_le_bytes(b.try_into()?))
+    }
+
+    /// Counts the pages of the checksum table that pages `pages` need.
+    fn count_table(&self, pages: Range<u32>, reads: &Reads) {
+        let per = (PAGE / 4) as u32;
+        let total = self.footer.data_len().div_ceil(PAGE as u64) as u32;
+        for t in pages.start / per..=(pages.end - 1) / per {
+            let len = (total - t * per).min(per) * 4;
+            reads.table_page(self as *const Self as usize, t as usize, len.into());
+        }
     }
 
     /// Reads part of a section.
@@ -218,7 +275,7 @@ impl Pack {
         let first_page = (first / page) as u32;
         let num_pages = (last - first).div_ceil(page) as usize;
         reads.add(1, last - first);
-        let crcs = self.crcs.as_chunks::<4>().0;
+        self.count_table(first_page..first_page + num_pages as u32, reads);
         let range = (start - first) as usize..(end - first) as usize;
 
         if let Some((pack_id, cache)) = &self.cache {
@@ -235,8 +292,7 @@ impl Pack {
                 }
                 let mut buf = vec![0; (last - first) as usize];
                 self.file.read_exact_at(&mut buf, first)?;
-                let expected = u32::from_le_bytes(crcs[first_page as usize]);
-                if crc32fast::hash(&buf) != expected {
+                if crc32fast::hash(&buf) != self.crc(first_page)? {
                     return Err(damaged());
                 }
                 let shared: Arc<[u8]> = Arc::from(buf);
@@ -258,8 +314,7 @@ impl Pack {
                     let b0 = p * PAGE;
                     let b1 = ((p + 1) * PAGE).min(buf.len());
                     let slice = &buf[b0..b1];
-                    let expected = u32::from_le_bytes(crcs[first_page as usize + p]);
-                    if crc32fast::hash(slice) != expected {
+                    if crc32fast::hash(slice) != self.crc(first_page + p as u32)? {
                         return Err(damaged());
                     }
                     cache.insert(*pack_id, first_page + p as u32, Arc::from(slice));
@@ -287,8 +342,8 @@ impl Pack {
         }
         let mut buf = vec![0; (last - first) as usize];
         self.file.read_exact_at(&mut buf, first)?;
-        for (data, crc) in buf.chunks(PAGE).zip(&crcs[first_page as usize..]) {
-            if crc32fast::hash(data) != u32::from_le_bytes(*crc) {
+        for (p, data) in (first_page..).zip(buf.chunks(PAGE)) {
+            if crc32fast::hash(data) != self.crc(p)? {
                 return Err(damaged());
             }
         }
@@ -724,7 +779,39 @@ pub struct Part {
     word_dir: Shared<Directory>,
     facet_dir: Shared<Directory>,
     gap_names: Shared<Strings>,
-    bigram_dir: Shared<(Vec<(u32, u32)>, u32)>,
+    pair_words: Shared<PairWords>,
+}
+
+/// The words whose adjacent pairs have posting lists, in byte order, and where their rows end.
+#[derive(Default)]
+pub struct PairWords {
+    words: Strings,
+    row_ends: Vec<u64>,
+}
+
+impl PairWords {
+    /// Number of a word among the pair words.
+    pub fn find(&self, word: &[u8]) -> Option<usize> {
+        let (mut lo, mut hi) = (0, self.words.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match self.words.get(mid)?.cmp(word) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
+    }
+
+    fn row(&self, slot: usize) -> Option<(u64, u64)> {
+        let start = if slot == 0 {
+            0
+        } else {
+            *self.row_ends.get(slot - 1)?
+        };
+        Some((start, *self.row_ends.get(slot)?))
+    }
 }
 
 /// Byte strings one after the other.
@@ -763,7 +850,7 @@ impl Part {
             word_dir: Shared::new(3),
             facet_dir: Shared::new(4),
             gap_names: Shared::new(5),
-            bigram_dir: Shared::new(6),
+            pair_words: Shared::new(6),
         })
     }
 
@@ -982,39 +1069,30 @@ impl Part {
         if s0 >= b || s1 >= b {
             return Err(damaged());
         }
-        let (entries, total_bytes) = self.bigram_dir.get(reads, |reads| {
-            let span = self.pack.all(Section::BigramDir, reads)?;
-            if b == 0 {
-                if !span.is_empty() {
-                    return Err(damaged());
-                }
-                return Ok((vec![], 0));
-            }
-            let pairs = b * b;
-            if span.len() != pairs * 8 + 4 {
-                return Err(damaged());
-            }
-            let mut f = Fields(&span);
-            let mut entries = Vec::with_capacity(pairs);
-            for _ in 0..pairs {
-                let count = f.u32().ok_or_else(damaged)?;
-                let off = f.u32().ok_or_else(damaged)?;
-                entries.push((count, off));
-            }
-            let total = f.u32().ok_or_else(damaged)?;
-            let (ba, bb) = self.pack.footer.section(Section::Bigrams);
-            if u64::from(total) != bb - ba {
-                return Err(damaged());
-            }
-            Ok((entries, total))
-        })?;
-        let pair = s0 * b + s1;
-        let (count, start) = entries[pair];
+        let (dir_a, dir_b) = self.pack.footer.section(Section::BigramDir);
+        if dir_b - dir_a != (b * b * 8 + 4) as u64 {
+            return Err(damaged());
+        }
+        // The count and offset of the pair, then the offset after it (or the end).
+        let pair = (s0 * b + s1) as u64;
+        let span = self.pack.read(
+            Section::BigramDir,
+            pair * 8,
+            (pair * 8 + 16).min(dir_b - dir_a),
+            reads,
+        )?;
+        let mut f = Fields(&span);
+        let count = f.u32().ok_or_else(damaged)?;
+        let start = f.u32().ok_or_else(damaged)?;
+        if pair + 1 < (b * b) as u64 {
+            f.u32().ok_or_else(damaged)?;
+        }
+        let end = f.u32().ok_or_else(damaged)?;
         if count == 0 {
             return Ok(None);
         }
-        let end = entries.get(pair + 1).map_or(*total_bytes, |e| e.1);
-        if end < start {
+        let (ba, bb) = self.pack.footer.section(Section::Bigrams);
+        if end < start || u64::from(end) > bb - ba {
             return Err(damaged());
         }
         let data = self
@@ -1035,6 +1113,121 @@ impl Part {
         let plain = data.split_off(split);
         let cursor = Cursor::new_with_plain(count, universe, data, plain).ok_or_else(damaged)?;
         Ok(Some(cursor))
+    }
+
+    pub fn pair_words(&self, reads: &Reads) -> Res<&PairWords> {
+        self.pair_words.get(reads, |reads| {
+            let span = self.pack.all(Section::PairWords, reads)?;
+            let mut f = Fields(&span);
+            let n = f.size().ok_or_else(damaged)?;
+            if n > PAIR_WORDS {
+                return Err(damaged());
+            }
+            let mut out = PairWords::default();
+            let (mut row_end, mut prev) = (0u64, vec![]);
+            for _ in 0..n {
+                let keep = f.size().ok_or_else(damaged)?;
+                let mut word = prev.get(..keep).ok_or_else(damaged)?.to_vec();
+                word.extend_from_slice(f.bytes().ok_or_else(damaged)?);
+                if !out.words.ends.is_empty() && word <= prev {
+                    return Err(damaged());
+                }
+                out.words.bytes.extend_from_slice(&word);
+                out.words.ends.push(out.words.bytes.len());
+                prev = word;
+                row_end = row_end
+                    .checked_add(f.varint().ok_or_else(damaged)?)
+                    .ok_or_else(damaged)?;
+                out.row_ends.push(row_end);
+            }
+            let (a, b) = self.pack.footer.section(Section::PairRows);
+            if !f.0.is_empty() || row_end != b - a {
+                return Err(damaged());
+            }
+            Ok(out)
+        })
+    }
+
+    /// The row of a pair word: its text code, where its lists start, and its pairs.
+    fn pair_row(&self, slot: usize, reads: &Reads) -> Res<(u32, u64, Vec<u8>)> {
+        let (a, b) = self.pair_words(reads)?.row(slot).ok_or_else(damaged)?;
+        let span = self.pack.read(Section::PairRows, a, b, reads)?;
+        let mut f = Fields(&span);
+        let code = f
+            .varint()
+            .ok_or_else(damaged)?
+            .try_into()
+            .map_err(|_| damaged())?;
+        let lists = f.varint().ok_or_else(damaged)?;
+        let used = span.len() - f.0.len();
+        Ok((code, lists, span[used..].to_vec()))
+    }
+
+    /// Text code of a pair word.
+    pub fn pair_code(&self, slot: usize, reads: &Reads) -> Res<u32> {
+        Ok(self.pair_row(slot, reads)?.0)
+    }
+
+    /// Windows in which pair word `first` is directly followed by pair word `second` in
+    /// a source, or `None` if it never is. Pairs of two top words are in `Bigrams` instead.
+    pub fn pair_cursor(&self, first: usize, second: usize, reads: &Reads) -> Res<Option<Cursor>> {
+        let (_, mut at, row) = self.pair_row(first, reads)?;
+        let universe = self.counts().windows;
+        let mut f = Fields(&row);
+        let mut next = 0usize;
+        while !f.0.is_empty() {
+            let number = next
+                .checked_add(f.size().ok_or_else(damaged)?)
+                .ok_or_else(damaged)?;
+            next = number + 1;
+            let count: u32 = f
+                .varint()
+                .ok_or_else(damaged)?
+                .try_into()
+                .map_err(|_| damaged())?;
+            if count == 0 || count > universe {
+                return Err(damaged());
+            }
+            if count <= PAIR_INLINE {
+                let mut values = Vec::with_capacity(count as usize);
+                let mut last = 0u32;
+                for k in 0..count {
+                    let v: u32 = f
+                        .varint()
+                        .ok_or_else(damaged)?
+                        .try_into()
+                        .map_err(|_| damaged())?;
+                    last = if k == 0 {
+                        v
+                    } else {
+                        last.checked_add(v)
+                            .and_then(|x| x.checked_add(1))
+                            .ok_or_else(damaged)?
+                    };
+                    if last >= universe {
+                        return Err(damaged());
+                    }
+                    values.push(last);
+                }
+                if number == second {
+                    return Ok(Some(Cursor::from_values(values)));
+                }
+            } else {
+                let len = f.varint().ok_or_else(damaged)?;
+                let end = at.checked_add(len).ok_or_else(damaged)?;
+                if number == second {
+                    let data = self.pack.read(Section::PairLists, at, end, reads)?.to_vec();
+                    return Ok(Some(
+                        Cursor::new(count, universe, data).ok_or_else(damaged)?,
+                    ));
+                }
+                at = end;
+            }
+            if number > second {
+                break;
+            }
+        }
+        Ok(None)
     }
 
     pub fn find_facet(&self, name: &[u8], reads: &Reads) -> Res<Option<Found>> {
