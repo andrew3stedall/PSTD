@@ -1375,13 +1375,9 @@ impl Index {
     ) -> Res<()> {
         let (cutoff, access) = boundary;
         let View { part, reads } = view;
+        // Text first: a phrase whose words never line up rules a part out before its
+        // facets, such as the scopes the service adds to every request, are read.
         let mut filters = vec![];
-        for names in &q.facets {
-            let Some(f) = Filter::facets(view, names)? else {
-                return Ok(());
-            };
-            filters.push(f);
-        }
         for (field, clause) in &q.text {
             let Some(f) = Filter::text(view, *field, clause)? else {
                 return Ok(());
@@ -1404,6 +1400,12 @@ impl Index {
             }
             arrange(&mut inner);
             filters.push(Filter::Files(inner));
+        }
+        for names in &q.facets {
+            let Some(f) = Filter::facets(view, names)? else {
+                return Ok(());
+            };
+            filters.push(f);
         }
         arrange(&mut filters);
         // Times and attachments are read when a range or cutoff needs them, or once a
