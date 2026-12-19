@@ -23,5 +23,22 @@ Out of scope: query semantics/ranking, raising the budget, `people` latency, Sno
   longer charges the whole table; (4) BigramDir read per entry.
 - Pack magic bumps to `mailpk03`; mailpk02 generations must be rebuilt.
 
+## Implemented (branch commits)
+- `mailpk03` packs: sections Docs, Sources, BigramDir, Bigrams, PairRows, PairLists, Text, ...
+  Pair-word table (front-coded words + row lengths) in the footer after the top-word table.
+  Rows: varint text code, varint list start, then per second word: delta, count, inline
+  windows (count <= 4) or list length. Pair words = 512 most frequent with >64 occurrences.
+- Query: phrase/ordered(extra 0) uses pair cursors; absent pair rules out the part;
+  precheck `next_window(0, windows)` sets `Near::floor`; W words take codes from rows;
+  Docs read lazily in `search_part`; lazy page-table pages charged once per pack per query;
+  BigramDir read per entry.
+
+## Test state
+- `cargo test --release`: 17 pass (incl. `pair_index_round_trip`). `tests/acceptance.py --quick`: OK.
+- 1M rehearsal (earlier pk03 layout): hits digest `f77e0524…` = old engine; two builds same manifest.
+- 1M current layout (`~/pstd-683-1m/b`, manifest `0e244e6e…`): all classes < 23 MiB;
+  worst all-parts phrase "you we heta" 7.4 MiB (~37 KB/part ⇒ ~112 MiB projected at 15M).
+
 ## Next exact change
-Implement builder side in `search-index/src/part.rs::save_text` and pack sections.
+Generate and build 15M (`scale_rehearsal.py ~/pstd-683-15m --shards 1500 --single-build`),
+check hits digest `13cf935a…`, then measure per-class bytes with `mail-index query`.
