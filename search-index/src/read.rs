@@ -107,7 +107,7 @@ pub struct Reads {
     /// Shared structures of the current part that were counted.
     seen: Cell<u32>,
     /// The pack whose checksum pages in `tables` were counted.
-    table_pack: Cell<usize>,
+    table_pack: Cell<u64>,
     tables: Cell<u64>,
 }
 
@@ -124,7 +124,7 @@ impl Reads {
     }
 
     /// Counts page `t` of the checksum table of a pack once for each pack in a row.
-    fn table_page(&self, pack: usize, t: usize, bytes: u64) {
+    fn table_page(&self, pack: u64, t: usize, bytes: u64) {
         if self.table_pack.get() != pack {
             self.table_pack.set(pack);
             self.tables.set(0);
@@ -172,8 +172,12 @@ pub struct Pack {
     /// Where the checksum table starts, and its 4096-byte pages once read and checked.
     table_at: u64,
     table: Vec<OnceLock<Box<[u8]>>>,
+    /// Distinct for each pack opened by the process, from 1.
+    id: u64,
     cache: Option<(u64, Arc<PageCache>)>,
 }
+
+static PACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Pack {
     pub fn open(
@@ -217,6 +221,7 @@ impl Pack {
             table: (0..footer.table_crcs.len())
                 .map(|_| OnceLock::new())
                 .collect(),
+            id: PACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             footer,
             cache,
         })
@@ -252,7 +257,7 @@ impl Pack {
         let total = self.footer.data_len().div_ceil(PAGE as u64) as u32;
         for t in pages.start / per..=(pages.end - 1) / per {
             let len = (total - t * per).min(per) * 4;
-            reads.table_page(self as *const Self as usize, t as usize, len.into());
+            reads.table_page(self.id, t as usize, len.into());
         }
     }
 
