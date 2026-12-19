@@ -1159,4 +1159,74 @@ mod tests {
         assert_ne!(cur.seek_plain(w_doc3).unwrap(), Some(w_doc3));
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn pair_index_round_trip() {
+        // 31 hot words twice per body and "filler" are the 32 top words. Ten more words
+        // occur more than INLINE times, so they are pair words but not top words. Body 0
+        // has "w05 w07" across a window boundary.
+        let hot: Vec<String> = (0..31).map(|k| format!("h{k:02}")).collect();
+        let warm: Vec<String> = (0..10).map(|k| format!("w{k:02}")).collect();
+        let mut long = vec!["filler"; 300];
+        (long[127], long[128]) = ("w05", "w07");
+        let common = [&hot[..], &hot[..], &warm[..]].concat().join(" ");
+        let mut b = PartBuilder::default();
+        for i in 0..70 {
+            let body = if i == 0 {
+                long.join(" ")
+            } else {
+                common.clone()
+            };
+            b.text.source("", &mut b.fields[SUBJECT]);
+            b.text.source(&body, &mut b.fields[BODY]);
+            b.add_doc(Some(1000 - i as i64), 0, b"card");
+            let rev = Revision {
+                seq: 1,
+                content: [0; 8],
+            };
+            b.add_key(format!("k{i:03}").as_bytes(), b"r1", rev, Some(i as u32));
+        }
+        let (fin, _, _) = b.finish().unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test-pairs-{}.pack", std::process::id()));
+        std::fs::write(&path, &fin.bytes).unwrap();
+        let want = PackRef {
+            bytes: fin.bytes.len() as u64,
+            footer_len: fin.footer_len,
+            footer_crc: fin.footer_crc,
+        };
+        let reads = Reads::default();
+        let part = Part::open(&path, want, vec![], None, &reads).unwrap();
+        let books = part.books().unwrap();
+        assert!(books.top_slot(b"h30").is_some() && books.top_slot(b"w00").is_none());
+        let pairs = part.pair_words(&reads).unwrap();
+        assert_eq!(pairs.len(), 42);
+        assert!(pairs.find(b"absent").is_none());
+        let slot = |w: &str| pairs.find(w.as_bytes()).unwrap();
+        let pair = |a: &str, b: &str| part.pair_cursor(slot(a), slot(b), &reads).unwrap();
+        let sources = part.sources(&reads).unwrap();
+        let body = part.field(BODY) as usize;
+        // Outside lists, also for a top word followed by another pair word.
+        for (a, b) in [("w00", "w01"), ("h30", "w00")] {
+            let mut cur = pair(a, b).unwrap();
+            assert_eq!(cur.count, 69);
+            assert_eq!(cur.seek(0).unwrap(), Some(sources.windows[body + 1]));
+        }
+        // An inline pair whose first word ends a window.
+        let mut cur = pair("w05", "w07").unwrap();
+        assert_eq!(cur.count, 1);
+        assert_eq!(cur.seek(0).unwrap(), Some(sources.windows[body]));
+        // Pairs that never occur, and two top words, which are in Bigrams instead.
+        for (a, b) in [("w01", "w00"), ("w00", "w02"), ("h30", "h00")] {
+            assert!(pair(a, b).is_none(), "{a} {b}");
+        }
+        // Codes agree with the dictionary.
+        for w in hot.iter().chain(&warm) {
+            let found = part.find_word(w.as_bytes(), &reads).unwrap().unwrap();
+            let code = part.code(w.as_bytes(), &found, &reads).unwrap();
+            assert_eq!(part.pair_code(slot(w), &reads).unwrap(), code, "{w}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }

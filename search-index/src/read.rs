@@ -804,6 +804,10 @@ impl PairWords {
         None
     }
 
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
     fn row(&self, slot: usize) -> Option<(u64, u64)> {
         let start = if slot == 0 {
             0
