@@ -234,7 +234,8 @@ The 15M rehearsal most likely ran with the power-saver profile, which
 was the saved profile for mains power that day. Whether other workloads
 competed with it was not recorded, so its 2,285 seconds should
 not be used as a scaling estimate. At the measured rate, 15M projects to
-about 800 seconds; that projection has not been measured. Record the power
+about 800 seconds; the first build of the two-build 15M run below took
+790 seconds. Record the power
 profile and host-wide CPU use with any future timing run.
 
 ### Two-build determinism at 5M (#677)
@@ -298,5 +299,65 @@ each listing. The two builds took the same wall time to within 0.1
 seconds, within 2% of the 270.599-second cold 5M build in #675.
 The run directory was deleted after the results were recorded.
 
-Build determinism is now verified at 1M and 5M. It is not verified at
-15M, where only one build fitted on local disk.
+### Two-build determinism at 15M (#680)
+
+The same comparison at 15M, after the 5M run freed its disk space:
+
+```sh
+cargo build --manifest-path search-index/Cargo.toml --locked --release --bins --examples
+PYTHONDONTWRITEBYTECODE=1 python3 search-index/tests/scale_rehearsal.py "$HOME/pstd-scale-15m" \
+  --shards 1500 --docs-per-shard 10000 --threads 6 --memory-mb 2048 \
+  --stop-seconds 2400 --stop-rss-gib 8 --min-free-gib 30
+```
+
+Measured on 2026-12-19 and 2026-12-20 on the same host, using the same
+builder and generator executables as the 5M run. Rehearsal checkout:
+`24519e1651c781493071ea45dd514571752bc24b`. Before the run the host had a
+load average of 0.08, the `performance` power profile and 314.6 GB free.
+The run needed about 221 GB for the input, two indexes and two listings,
+plus the 30 GiB reserve. Sampled every 15 seconds, free space fell to a
+minimum of 83.6 GB at the end of the run, so build scratch space never
+used more than the final files. Over the 2,808-second run, the host's CPUs
+were busy for 10,783 of the 33,696 CPU-seconds available. Generation and
+the two builds used 8,997 of them.
+
+Generation took 622.380 seconds with peak RSS of 1,007,364 KiB. The input
+export manifest, size and row counts were identical to the #674 run.
+
+| Build metric | First | Repeat |
+|---|---:|---:|
+| Wall time (s) | 789.753 | 881.698 |
+| CPU time (s) | 2,846.115 | 2,831.240 |
+| Peak RSS (KiB) | 1,738,136 | 1,787,300 |
+| Logical bytes read | 208,094,286,519 | 208,094,188,975 |
+| Logical bytes written | 74,066,535,020 | 74,066,437,476 |
+| Storage bytes read | 201,044,869,120 | 205,781,647,360 |
+| Storage bytes written | 74,490,667,008 | 74,498,818,048 |
+| Published index bytes | 61,453,161,835 | 61,453,161,835 |
+
+Both builds produced the same manifest, the same 3,048 verified packs, the
+same message listing and the same ordered hits for all 300 seeded queries.
+All 15,000,000 expected keys, revisions and source sequences matched. The
+manifest, listing and query-hit digests are also identical to the #674
+single build, which used the earlier builder executable. Three 15M builds
+from two builder executables therefore published the same index.
+
+| SHA-256 | Digest |
+|---|---|
+| Builder executable | `f576092498f7b4c73ec3c0110cb4c5e7f254b7ee9b5adde3f1380aa12c763590` |
+| Generator executable | `e0c4406eab5cee97f84972caa9a4a378cea49920e32da67d946f91bf84d504dc` |
+| Input export manifest | `9c267cc981ba6f880c9dff1fc7ffd4948fa5cd4b69dce46be286c2c6b6604304` |
+| Index manifest | `56792bcdbc9d18173be3c0b955e4ade8e7d23a18340a931399b2e0c02e0237c9` |
+| Message listing | `f30fa5c5e90fe2b789fc83987301fdb71d091f7b990491514bd6835ef6b86c29` |
+| Ordered query hits | `13cf935ab90ab6ad7a20b298c5110ce18f82eab58bb8e099f8f00da2e4d4ad57` |
+
+The first build's 790 seconds is 52.7 seconds per million messages, in
+line with the 1M and 5M rates, and confirms the roughly 800-second
+projection in #675. The 2,285 seconds of the #674 run came from host
+conditions, not input size. The repeat took 11.6% longer with the same
+CPU time and read 4.7 GB more from storage. Its mean 1-minute load
+average was 6.1 against 5.7 for the first build. The journal shows no
+competing job, so the cause of the difference is not known. The run
+directory was deleted after the results were recorded.
+
+Build determinism is now verified at 1M, 5M and 15M.
