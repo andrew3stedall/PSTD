@@ -210,11 +210,17 @@ def summarize(results, names):
     if logical:
         out.update(logical_bytes_total=sum(logical), logical_bytes_median=statistics.median(logical))
     classes = {}
-    for i, t, status, _ in rows:
-        classes.setdefault(names[i], []).append(t)
-    out["by_class"] = {name: {"n": len(v), "p50_ms": round(percentile(sorted(v), 50), 3),
-                              "p99_ms": round(percentile(sorted(v), 99), 3)}
-                       for name, v in classes.items()}
+    for i, t, status, b in rows:
+        classes.setdefault(names[i], []).append((t, status, b))
+    out["by_class"] = {}
+    for name, v in classes.items():
+        ms = sorted(t for t, _, _ in v)
+        known = [b for _, _, b in v if b is not None]
+        out["by_class"][name] = {
+            "n": len(v), "ok": sum(s == "ok" for _, s, _ in v),
+            **{f"p{p}_ms": round(percentile(ms, p), 3) for p in (50, 95, 99)},
+            "max_ms": round(ms[-1], 3),
+            "max_logical_bytes": max(known) if known else None}
     out["bad"] = [{"query": i, "class": names[i], "status": s, "ms": round(t, 3)}
                   for i, t, s, _ in rows if s != "ok"][:50]
     return out
