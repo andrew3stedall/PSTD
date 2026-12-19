@@ -104,6 +104,7 @@ def main():
     parser.add_argument("--stop-seconds", type=int, default=1200, help="per measured process")
     parser.add_argument("--stop-rss-gib", type=int, default=8)
     parser.add_argument("--min-free-gib", type=int, default=30)
+    parser.add_argument("--single-build", action="store_true", help="skip the repeat build")
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir()
@@ -134,7 +135,8 @@ def main():
     print(json.dumps(result), flush=True)
     query_file = work / "queries.jsonl"
     query_file.write_text("".join(json.dumps(q) + "\n" for group in queries().values() for q in group))
-    for name in ("first", "repeat"):
+    builds = ("first",) if args.single_build else ("first", "repeat")
+    for name in builds:
         root = work / name
         root.mkdir()
         log = work / f"{name}.json"
@@ -148,7 +150,7 @@ def main():
         validation = validate(root, outcome["manifest"], count, query_file)
         result[name] = {"build": usage, "validation": validation}
         print(name, json.dumps(validation), flush=True)
-    if result["first"]["validation"] != result["repeat"]["validation"]:
+    if not args.single_build and result["first"]["validation"] != result["repeat"]["validation"]:
         raise ValueError("repeat differs from first build")
     (work / "results.json").write_text(json.dumps(result, indent=2) + "\n")
 
