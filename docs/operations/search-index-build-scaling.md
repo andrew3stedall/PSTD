@@ -112,30 +112,20 @@ This verifies reproducible publication at 1M and supports using the
 generated packs for local service integration. Query comparison here
 checks determinism; the run does not measure concurrent service latency.
 
-### Local 20M rehearsal
+### Local 15M rehearsal
 
-Run one build and verify the pack digests, all message identities and the
-300 seeded queries. Use a new directory on a local filesystem. The 1M measurements project
-about 129 GB for input and 82 GB for published packs. On an uncompressed
-filesystem, budget at least 244 GB for those files and the 30 GiB reserve,
-plus space for scratch files and the verification listing. On a compressed
-filesystem, use measured allocation to judge whether the run fits.
+Run one build and verify all referenced pack digests, all message identities,
+and 300 seeded queries. The 100,000-message pilot projects about 159 GB for
+input, published packs and the verification listing. Budget at least 192 GB
+free for those files and the 30 GiB reserve, plus build scratch space.
 
 ```sh
 cargo build --manifest-path search-index/Cargo.toml --locked --release --bins --examples
-PYTHONDONTWRITEBYTECODE=1 python3 search-index/tests/scale_rehearsal.py "$HOME/pstd-scale-20m" \
-  --shards 2000 --docs-per-shard 10000 --threads 6 --memory-mb 2048 \
+PYTHONDONTWRITEBYTECODE=1 python3 search-index/tests/scale_rehearsal.py "$HOME/pstd-scale-15m" \
+  --shards 1500 --docs-per-shard 10000 --threads 6 --memory-mb 2048 \
   --single-build --stop-seconds 2400 --stop-rss-gib 8 --min-free-gib 30
 ```
 
-The 1M rates project about 33 minutes for generation and build, plus
+The 1M rates project about 24 minutes for generation and build, plus
 verification time. The time limit applies separately to generation and
 build.
-
-A 100,000-message pilot on the local Btrfs volume verified all message
-identities, 22 packs and 300 query outputs. Allocated space was 646,881,280
-bytes for the input, 411,283,456 bytes for the index and 5,001,216 bytes for
-the listing. At that density, 20M projects to 212.6 GB for these files.
-With the 30 GiB reserve, the preflight requirement is about 245 GB before
-build scratch space. The local run was deferred because available space
-was below that requirement.
