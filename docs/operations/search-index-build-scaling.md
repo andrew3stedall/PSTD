@@ -236,3 +236,67 @@ competed with it was not recorded, so its 2,285 seconds should
 not be used as a scaling estimate. At the measured rate, 15M projects to
 about 800 seconds; that projection has not been measured. Record the power
 profile and host-wide CPU use with any future timing run.
+
+### Two-build determinism at 5M (#677)
+
+The 1M rehearsal compared two builds; the 15M rehearsal ran one. This run
+compares two builds of one 5M input:
+
+```sh
+cargo build --manifest-path search-index/Cargo.toml --locked --release --bins --examples
+PYTHONDONTWRITEBYTECODE=1 python3 search-index/tests/scale_rehearsal.py "$HOME/pstd-scale-5m" \
+  --shards 500 --docs-per-shard 10000 --threads 6 --memory-mb 2048 \
+  --stop-seconds 1200 --stop-rss-gib 8 --min-free-gib 30
+```
+
+Measured on 2026-12-19 on the host described above, using Rust 1.94.0 and
+rehearsal checkout `bf08f156ef1717199312c7f818cf0e345d0b8a73`. Before the
+run the host had a load average of 0.05, the `performance` power profile
+and 293 GB free on the run filesystem. The pilot density projected about
+32 GB of input, two indexes of about 20 GB each and the 30 GiB reserve.
+Over the 914-second run, the host's CPUs were busy for 3,684 of the 10,971
+CPU-seconds available. Generation and the two builds used 3,066 of them;
+verification and storage encryption account for most of the rest.
+
+The 32,220,388,562-byte input contained 5,000,000 message heads,
+24,999,284 participant rows, 2,997,398 attachment rows and 14,362,851 body
+or attachment chunks. Generation took 211.463 seconds with peak RSS of
+759,664 KiB.
+
+| Build metric | First | Repeat |
+|---|---:|---:|
+| Wall time (s) | 265.237 | 265.334 |
+| CPU time (s) | 973.481 | 975.978 |
+| Peak RSS (KiB) | 1,537,920 | 1,617,660 |
+| Logical bytes read | 69,187,751,364 | 69,187,737,900 |
+| Logical bytes written | 24,542,026,330 | 24,542,012,866 |
+| Storage bytes read | 66,360,893,440 | 66,309,419,008 |
+| Storage bytes written | 24,677,949,440 | 24,672,604,160 |
+| Published index bytes | 20,472,687,713 | 20,472,687,713 |
+
+Both builds produced the same manifest, the same 1,017 verified packs, the
+same message listing and the same ordered hits for all 300 seeded queries.
+The manifest recorded 500 segments, 5,000,000 live messages, no suppressed
+messages or tombstones, 2,622,875 indexed attachments, 374,523 encrypted
+attachments and no failed, pending or unsupported attachments. All
+5,000,000 expected keys, revisions and source sequences matched. The
+manifest is also the one the two cold 5M builds in #675 produced.
+
+| SHA-256 | Digest |
+|---|---|
+| Builder executable | `f576092498f7b4c73ec3c0110cb4c5e7f254b7ee9b5adde3f1380aa12c763590` |
+| Generator executable | `e0c4406eab5cee97f84972caa9a4a378cea49920e32da67d946f91bf84d504dc` |
+| Input export manifest | `51360fc9493738c53e379612e527ff7b3110c0b4d76ef60b84a4b88e0fad1aac` |
+| Index manifest | `c0660f32cbf0272cbf3982e54a65cdf85dbde0942583a9b99416fe732c7ac865` |
+| Message listing | `42e699996b96d81927a8d3fe3cbfbc32b4df846b96a52e1b219a289de0694072` |
+| Ordered query hits | `b002dfa09f56589d260af3d19179c7367128c516eb82d3a152541d7da19a884d` |
+
+The builder executable differs from the 1M and 15M runs because #675
+added the optional role timings; the generator is unchanged. Allocated
+space was 32.2 GB for the input, 20.5 GB for each index and 0.25 GB for
+each listing. The two builds took the same wall time to within 0.1
+seconds, within 2% of the 270.599-second cold 5M build in #675.
+The run directory was deleted after the results were recorded.
+
+Build determinism is now verified at 1M and 5M. It is not verified at
+15M, where only one build fitted on local disk.
