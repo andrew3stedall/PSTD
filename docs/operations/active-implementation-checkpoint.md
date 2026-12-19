@@ -17,10 +17,21 @@
 - Warm wave: new service, one unmeasured pass, then every client runs the full mix from
   rotated offsets. VmHWM reset via `/proc/PID/clear_refs` before the measured wave.
 
+- 8 of 300 seeded queries (5 `phrase`, 3 `no_phrase`) return `budget_exhausted` at 1M in
+  every wave: the service's fixed 128 MiB per-request read budget, not load. CLI answers
+  them. Report as a finding; they are the slowest responses, so `ok_p*` percentiles exist.
+- Service `metrics.errors` delta matched client-observed errors in every 1M wave.
+
 ## Runs
 
-- 1M index: `$HOME/pstd-service-1m` via `scale_rehearsal.py --single-build`.
+- 1M index `$HOME/pstd-service-1m/first` (manifest `d2315777…`, input deleted).
+  First full load run at harness `4e0e975`: `$HOME/pstd-load-1m.json`; no timeouts,
+  disconnects or mismatches. Warm 16/64 saturated host CPU (~95% busy).
+- 15M: `scale_rehearsal.py --single-build` into `$HOME/pstd-service-15m`, log
+  `$HOME/pstd-service-15m.log`.
 
 ## Next exact change
 
-Run `service_load.py` over the 1M index, then decide on 15M (~158 GB, 293 GB free).
+After the 15M build: run `service_load.py` over `$HOME/pstd-service-15m/first`, then rerun
+1M with the final harness into new paths, then write `docs/operations/search-service-load.md`
+and link it from `search-index/SERVICE.md`.
