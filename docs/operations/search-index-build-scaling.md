@@ -112,18 +112,22 @@ This verifies reproducible publication at 1M and supports using the
 generated packs for local service integration. Query comparison here
 checks determinism; the run does not measure concurrent service latency.
 
-### Optional 45M rehearsal
+### Local 20M rehearsal
 
-For a single 45M local build, allow at most 30 minutes total for generation
-and build, keep the 8 GiB RSS ceiling and reserve at least 30 GiB of free
-disk throughout. Admit the run only when measured-scale projections for
-the input, index and temporary build files fit that envelope.
+Run one build and verify the pack digests, all message identities and the
+300 seeded queries. Use a new directory on a local filesystem. The 1M measurements project
+about 129 GB for input and 82 GB for published packs. On an uncompressed
+filesystem, budget at least 244 GB for those files and the 30 GiB reserve,
+plus space for scratch files and the verification listing. On a compressed
+filesystem, use measured allocation to judge whether the run fits.
 
-Deferred on this host. At the measured density, the 6,429,004,003-byte
-input projects to about 289 GB for 45M messages. The filesystem had about
-264 GB free before the 1M run, so the projected input alone exceeds the
-available disk, before accounting for packs, scratch space or the reserve.
+```sh
+cargo build --manifest-path search-index/Cargo.toml --locked --release --bins --examples
+PYTHONDONTWRITEBYTECODE=1 python3 search-index/tests/scale_rehearsal.py "$HOME/pstd-scale-20m" \
+  --shards 2000 --docs-per-shard 10000 --threads 6 --memory-mb 2048 \
+  --single-build --stop-seconds 2400 --stop-rss-gib 8 --min-free-gib 30
+```
 
-At the first-run rates, a linear projection is roughly 473 GB for input plus
-index and 73 minutes for generation plus build. These are planning
-estimates, not measurements of a 45M run.
+The 1M rates project about 33 minutes for generation and build, plus
+verification time. The time limit applies separately to generation and
+build.
