@@ -275,6 +275,8 @@ fn decode_batches(
 struct DecodeStats {
     issues: Vec<StatusRecord>,
     evidence: Vec<EvidenceRecord>,
+    /// Appointment fields by message key, from archive-path named properties.
+    appointments: Vec<(String, crate::pst::appointment::AppointmentFields)>,
     table_probe_collector: TcRunProbeCollector,
     compatibility_triage: Vec<CompatibilityTriageRecord>,
     subnode_decode_attempts: usize,
@@ -648,6 +650,23 @@ fn extract_metadata_with_limits(
                         &properties.context,
                     );
                     headers.project(&message.message_key, &properties.context);
+                    // Appointment fields live in named properties, which only
+                    // the archive path keeps and can translate.
+                    if archive
+                        && message
+                            .message_class
+                            .as_deref()
+                            .is_some_and(crate::output::calendar::is_appointment_class)
+                    {
+                        stats.appointments.push((
+                            message.message_key.clone(),
+                            crate::pst::appointment::appointment_fields(
+                                &properties.context,
+                                &named_properties,
+                                selected_charset,
+                            ),
+                        ));
+                    }
                     if archive {
                         evidence.extend(crate::pst::evidence::property_records(
                             &message.message_key,
@@ -1173,7 +1192,11 @@ fn extract_metadata_with_limits(
     );
     let special_items = build_special_items(&messages, &bodies, &body_payloads);
     let contacts = build_contact_records(&messages);
-    let calendars = build_calendar_records(&messages);
+    let appointments: HashMap<String, crate::pst::appointment::AppointmentFields> =
+        std::mem::take(&mut stats.appointments)
+            .into_iter()
+            .collect();
+    let calendars = build_calendar_records(&messages, &appointments);
     let non_mail = build_non_mail_records(&messages, &bodies);
 
     // The item inventory also covers entries that are never decoded, so it needs its

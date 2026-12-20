@@ -1,42 +1,76 @@
+use std::collections::HashMap;
+
 use crate::output::ids;
 use crate::output::metadata::{CalendarRecord, MessageRecord};
+use crate::pst::appointment::AppointmentFields;
 
-pub fn build_calendar_records(messages: &[MessageRecord]) -> Vec<CalendarRecord> {
+/// Calendar records for appointment-class messages. `appointments` holds the
+/// fields read from each message's named properties, by message key; a
+/// message without them keeps only its message-level fields.
+pub fn build_calendar_records(
+    messages: &[MessageRecord],
+    appointments: &HashMap<String, AppointmentFields>,
+) -> Vec<CalendarRecord> {
     let mut records = messages
         .iter()
         .filter(|message| is_appointment(message.message_class.as_deref()))
         .map(|message| {
+            let fields = appointments.get(&message.message_key);
             let source_backed_count = message.subject.is_some()
                 || message.sender_name.is_some()
                 || message.sender_email.is_some();
-            let status = if source_backed_count {
+            let status = if fields.is_some_and(|fields| fields.dtstart.is_some()) {
+                "calendar_source_fields_decoded"
+            } else if source_backed_count {
                 "calendar_partial_source_fields"
             } else {
                 "calendar_fields_unavailable"
             };
+            let mut field_sources = fields
+                .map(|fields| fields.field_sources.clone())
+                .unwrap_or_default();
+            // The series identity, when the store has one, is the UID.
+            let uid = match fields.and_then(|fields| fields.clean_global_object_id.clone()) {
+                Some(goid) => {
+                    field_sources.insert(
+                        "uid".to_string(),
+                        "source:PidLidCleanGlobalObjectId".to_string(),
+                    );
+                    goid
+                }
+                None => ids::stable_id("calendar-uid", &[&message.message_key]),
+            };
+            let not_decoded = |status: &str| status.to_string();
             CalendarRecord {
                 calendar_key: ids::stable_id("calendar", &[&message.message_key]),
                 message_key: message.message_key.clone(),
                 folder_path: message.folder_path.clone(),
                 source_node_id: message.message_node_id.clone(),
                 message_class: message.message_class.clone(),
-                uid: ids::stable_id("calendar-uid", &[&message.message_key]),
+                uid,
                 summary: message.subject.clone(),
                 description: None,
-                location: None,
+                location: fields.and_then(|fields| fields.location.clone()),
                 organizer_name: message.sender_name.clone(),
                 organizer_email: message.sender_email.clone(),
-                dtstart: None,
-                dtend: None,
-                timezone: None,
-                all_day: None,
-                recurrence_rule: None,
-                recurrence_raw: None,
-                recurrence_status: "recurrence_unavailable_source_properties_not_decoded"
-                    .to_string(),
-                exception_status: "exceptions_unavailable_source_properties_not_decoded"
-                    .to_string(),
-                alarm_status: "alarm_unavailable_source_properties_not_decoded".to_string(),
+                dtstart: fields.and_then(|fields| fields.dtstart.clone()),
+                dtend: fields.and_then(|fields| fields.dtend.clone()),
+                timezone: fields.and_then(|fields| fields.timezone.clone()),
+                all_day: fields.and_then(|fields| fields.all_day),
+                recurrence_rule: fields.and_then(|fields| fields.recurrence_rule.clone()),
+                recurrence_raw: fields.and_then(|fields| fields.recurrence_raw.clone()),
+                recurrence_status: fields.map_or_else(
+                    || not_decoded("recurrence_unavailable_source_properties_not_decoded"),
+                    |fields| fields.recurrence_status.clone(),
+                ),
+                exception_status: fields.map_or_else(
+                    || not_decoded("exceptions_unavailable_source_properties_not_decoded"),
+                    |fields| fields.exception_status.clone(),
+                ),
+                alarm_status: fields.map_or_else(
+                    || not_decoded("alarm_unavailable_source_properties_not_decoded"),
+                    |fields| fields.alarm_status.clone(),
+                ),
                 categories: Vec::new(),
                 status: status.to_string(),
                 authoritative: false,
@@ -48,11 +82,42 @@ pub fn build_calendar_records(messages: &[MessageRecord]) -> Vec<CalendarRecord>
                         message.message_class.as_deref().unwrap_or("<missing>")
                     ),
                 ],
+                busy_status: fields.and_then(|fields| fields.busy_status.clone()),
+                global_object_id: fields.and_then(|fields| fields.global_object_id.clone()),
+                clean_global_object_id: fields
+                    .and_then(|fields| fields.clean_global_object_id.clone()),
+                exception_dates: fields
+                    .map(|fields| fields.exception_dates.clone())
+                    .unwrap_or_default(),
+                occurrences: fields
+                    .map(|fields| fields.occurrences.clone())
+                    .unwrap_or_default(),
+                alarm_minutes_before: fields.and_then(|fields| fields.alarm_minutes_before),
+                field_sources,
             }
         })
         .collect::<Vec<_>>();
     records.sort_by_key(|record| record.calendar_key.clone());
     records
+}
+
+/// iCalendar names for derived fields, so a reader can tell them from
+/// stored values.
+fn derived_properties(record: &CalendarRecord) -> Vec<&'static str> {
+    [
+        ("recurrence_rule", "RRULE"),
+        ("exception_dates", "EXDATE"),
+        ("occurrences", "RECURRENCE-ID"),
+    ]
+    .into_iter()
+    .filter(|(field, _)| {
+        record
+            .field_sources
+            .get(*field)
+            .is_some_and(|origin| origin.starts_with("derived:"))
+    })
+    .map(|(_, property)| property)
+    .collect()
 }
 
 pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
@@ -82,14 +147,35 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
         if let Some(end) = record.dtend.as_deref() {
             output.push_str(&format!("DTEND:{}\r\n", escape_ical(end)));
         }
+        if record.all_day == Some(true) {
+            output.push_str("X-MICROSOFT-CDO-ALLDAYEVENT:TRUE\r\n");
+        }
+        if let Some(location) = record.location.as_deref().filter(|value| !value.is_empty()) {
+            output.push_str(&format!("LOCATION:{}\r\n", escape_ical(location)));
+        }
         if let Some(timezone) = record.timezone.as_deref() {
             output.push_str(&format!("X-WR-TIMEZONE:{}\r\n", escape_ical(timezone)));
         }
+        if let Some(busy) = record.busy_status.as_deref() {
+            output.push_str(&format!(
+                "X-MICROSOFT-CDO-BUSYSTATUS:{}\r\n",
+                escape_ical(&busy.to_ascii_uppercase())
+            ));
+        }
+        // A RECUR value is not TEXT: its `;` and `,` must not be escaped.
+        // PSTD derives it from fixed tokens and numbers only.
         if let Some(rule) = record.recurrence_rule.as_deref() {
-            output.push_str(&format!("RRULE:{}\r\n", escape_ical(rule)));
+            output.push_str(&format!("RRULE:{}\r\n", rule.replace(['\r', '\n'], "")));
+        }
+        for date in &record.exception_dates {
+            output.push_str(&format!("EXDATE:{}\r\n", escape_ical(date)));
         }
         for category in &record.categories {
             output.push_str(&format!("CATEGORIES:{}\r\n", escape_ical(category)));
+        }
+        let derived = derived_properties(record);
+        if !derived.is_empty() {
+            output.push_str(&format!("X-PSTD-DERIVED:{}\r\n", derived.join("\\,")));
         }
         output.push_str(&format!(
             "X-PSTD-MESSAGE-CLASS:{}\r\nX-PSTD-STATUS:{}\r\nX-PSTD-AUTHORITATIVE:{}\r\nX-PSTD-SYNTHETIC:{}\r\nX-PSTD-RECURRENCE-STATUS:{}\r\nX-PSTD-EXCEPTION-STATUS:{}\r\nX-PSTD-ALARM-STATUS:{}\r\n",
@@ -101,17 +187,52 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
             escape_ical(&record.exception_status),
             escape_ical(&record.alarm_status),
         ));
+        if let Some(minutes) = record.alarm_minutes_before {
+            output.push_str(&format!(
+                "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nTRIGGER:-PT{minutes}M\r\nEND:VALARM\r\n"
+            ));
+        }
         output.push_str("END:VEVENT\r\n");
+        // A moved or changed occurrence overrides one instance of the series.
+        for occurrence in &record.occurrences {
+            output.push_str("BEGIN:VEVENT\r\n");
+            output.push_str(&format!("UID:{}\r\n", escape_ical(&record.uid)));
+            output.push_str("DTSTAMP:19700101T000000Z\r\n");
+            output.push_str(&format!(
+                "RECURRENCE-ID:{}\r\n",
+                escape_ical(&occurrence.original_start)
+            ));
+            if let Some(summary) = occurrence.summary.as_deref().or(record.summary.as_deref()) {
+                output.push_str(&format!("SUMMARY:{}\r\n", escape_ical(summary)));
+            }
+            output.push_str(&format!("DTSTART:{}\r\n", escape_ical(&occurrence.start)));
+            output.push_str(&format!("DTEND:{}\r\n", escape_ical(&occurrence.end)));
+            if let Some(location) = occurrence
+                .location
+                .as_deref()
+                .or(record.location.as_deref())
+                .filter(|value| !value.is_empty())
+            {
+                output.push_str(&format!("LOCATION:{}\r\n", escape_ical(location)));
+            }
+            output.push_str("X-PSTD-DERIVED:RECURRENCE-ID\\,DTSTART\\,DTEND\r\n");
+            output.push_str("END:VEVENT\r\n");
+        }
     }
     output.push_str("END:VCALENDAR\r\n");
     output
 }
 
 fn is_appointment(message_class: Option<&str>) -> bool {
+    message_class.is_some_and(is_appointment_class)
+}
+
+/// `IPM.Appointment` and its subclasses, case-insensitively.
+pub fn is_appointment_class(message_class: &str) -> bool {
     message_class
-        .map(str::trim)
-        .map(|value| value.to_ascii_lowercase())
-        .is_some_and(|value| value.starts_with("ipm.appointment"))
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("ipm.appointment")
 }
 
 fn escape_ical(value: &str) -> String {
@@ -121,6 +242,8 @@ fn escape_ical(value: &str) -> String {
         .replace(',', "\\,")
         .replace('\r', "")
         .replace('\n', "\\n")
+        // RFC 5545 TEXT allows no other control characters.
+        .replace(|c: char| c.is_control() && c != '\t', "")
 }
 
 fn escape_ical_parameter(value: &str) -> String {
@@ -129,6 +252,8 @@ fn escape_ical_parameter(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::{build_calendar_records, serialize_icalendar};
     use crate::output::metadata::MessageRecord;
 
@@ -185,7 +310,7 @@ mod tests {
 
     #[test]
     fn emits_deterministic_partial_icalendar_without_guessing_dates() {
-        let records = build_calendar_records(&[appointment()]);
+        let records = build_calendar_records(&[appointment()], &HashMap::new());
         assert_eq!(records.len(), 1);
         let ics = serialize_icalendar(&records);
         assert_eq!(ics.matches("BEGIN:VEVENT").count(), 1);
@@ -200,6 +325,6 @@ mod tests {
     fn rejects_non_appointment_classes() {
         let mut message = appointment();
         message.message_class = Some("IPM.Note".to_string());
-        assert!(build_calendar_records(&[message]).is_empty());
+        assert!(build_calendar_records(&[message], &HashMap::new()).is_empty());
     }
 }

@@ -1,3 +1,4 @@
+pub mod appointment;
 pub mod attachment_property_context;
 pub mod attachment_table;
 pub mod attachments;

@@ -1,0 +1,544 @@
+//! Appointment named properties ([MS-OXOCAL]) read through a PST's own
+//! Name-to-ID map, and the calendar fields derived from them.
+//!
+//! Every field is either a source value, read from one named property, or a
+//! derived value computed from named source properties. `field_sources` says
+//! which, so a consumer never mistakes a derivation for a stored value.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, NaiveDateTime};
+
+use crate::pst::mapi_types::{decode_typed, TypedValue};
+use crate::pst::named_properties::{
+    NameToIdMap, NamedPropertyKey, PSETID_APPOINTMENT, PSETID_COMMON, PSETID_MEETING,
+};
+use crate::pst::property_context::{PropertyContext, UNRESOLVED_REFERENCE_STATUS};
+use crate::pst::recurrence::{
+    cancelled_instance_dates, local_from_minutes, parse_appointment_recurrence,
+    parse_time_zone_struct, rrule, AppointmentRecurrence, TimeZoneRule,
+};
+
+const PTYP_INTEGER32: u16 = 0x0003;
+const PTYP_BOOLEAN: u16 = 0x000b;
+const PTYP_STRING: u16 = 0x001f;
+const PTYP_STRING8: u16 = 0x001e;
+const PTYP_TIME: u16 = 0x0040;
+const PTYP_BINARY: u16 = 0x0102;
+
+/// One named property PSTD reads for appointments.
+#[derive(Clone, Copy)]
+struct Named {
+    set: &'static str,
+    lid: u32,
+    name: &'static str,
+}
+
+const START_WHOLE: Named = named(PSETID_APPOINTMENT, 0x820d, "PidLidAppointmentStartWhole");
+const END_WHOLE: Named = named(PSETID_APPOINTMENT, 0x820e, "PidLidAppointmentEndWhole");
+const SUB_TYPE: Named = named(PSETID_APPOINTMENT, 0x8215, "PidLidAppointmentSubType");
+const LOCATION: Named = named(PSETID_APPOINTMENT, 0x8208, "PidLidLocation");
+const BUSY_STATUS: Named = named(PSETID_APPOINTMENT, 0x8205, "PidLidBusyStatus");
+const RECURRING: Named = named(PSETID_APPOINTMENT, 0x8223, "PidLidRecurring");
+const RECUR: Named = named(PSETID_APPOINTMENT, 0x8216, "PidLidAppointmentRecur");
+const ZONE: Named = named(PSETID_APPOINTMENT, 0x8233, "PidLidTimeZoneStruct");
+const ZONE_NAME: Named = named(PSETID_APPOINTMENT, 0x8234, "PidLidTimeZoneDescription");
+const REMINDER_SET: Named = named(PSETID_COMMON, 0x8503, "PidLidReminderSet");
+const REMINDER_DELTA: Named = named(PSETID_COMMON, 0x8501, "PidLidReminderDelta");
+const GLOBAL_OBJECT_ID: Named = named(PSETID_MEETING, 0x0003, "PidLidGlobalObjectId");
+const CLEAN_GLOBAL_OBJECT_ID: Named = named(PSETID_MEETING, 0x0023, "PidLidCleanGlobalObjectId");
+
+const fn named(set: &'static str, lid: u32, name: &'static str) -> Named {
+    Named { set, lid, name }
+}
+
+/// A moved or changed occurrence of a series.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CalendarOccurrence {
+    /// The occurrence's original start, in UTC: the iCalendar RECURRENCE-ID.
+    pub original_start: String,
+    pub start: String,
+    pub end: String,
+    pub summary: Option<String>,
+    pub location: Option<String>,
+}
+
+/// Calendar fields read or derived from one appointment's properties.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppointmentFields {
+    pub dtstart: Option<String>,
+    pub dtend: Option<String>,
+    pub all_day: Option<bool>,
+    pub location: Option<String>,
+    pub timezone: Option<String>,
+    pub busy_status: Option<String>,
+    pub global_object_id: Option<String>,
+    pub clean_global_object_id: Option<String>,
+    pub recurrence_rule: Option<String>,
+    pub recurrence_raw: Option<String>,
+    pub recurrence_status: String,
+    pub exception_dates: Vec<String>,
+    pub occurrences: Vec<CalendarOccurrence>,
+    pub exception_status: String,
+    pub alarm_minutes_before: Option<u32>,
+    pub alarm_status: String,
+    /// Field name to `source:<property>` or `derived:<properties>`.
+    pub field_sources: BTreeMap<String, String>,
+}
+
+/// Raw bytes of one named property, if the map knows it and the context
+/// holds a resolved value with that type.
+fn raw<'a>(
+    context: &'a PropertyContext,
+    names: &NameToIdMap,
+    property: Named,
+    type_code: u16,
+) -> Option<&'a [u8]> {
+    let key = NamedPropertyKey::lid(property.set, property.lid);
+    let tag = names.local_tag(&key, type_code)?;
+    let value = context.value(tag)?;
+    (value.status != UNRESOLVED_REFERENCE_STATUS).then_some(value.raw.as_slice())
+}
+
+fn typed(
+    context: &PropertyContext,
+    names: &NameToIdMap,
+    property: Named,
+    type_code: u16,
+    charset: Option<&str>,
+) -> Option<TypedValue> {
+    let raw = raw(context, names, property, type_code)?;
+    decode_typed(u32::from(type_code), raw, charset).0
+}
+
+fn boolean(context: &PropertyContext, names: &NameToIdMap, property: Named) -> Option<bool> {
+    match typed(context, names, property, PTYP_BOOLEAN, None)? {
+        TypedValue::Boolean(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn integer(context: &PropertyContext, names: &NameToIdMap, property: Named) -> Option<i32> {
+    match typed(context, names, property, PTYP_INTEGER32, None)? {
+        TypedValue::Integer32(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn text(
+    context: &PropertyContext,
+    names: &NameToIdMap,
+    property: Named,
+    charset: Option<&str>,
+) -> Option<String> {
+    [PTYP_STRING, PTYP_STRING8]
+        .into_iter()
+        .find_map(
+            |type_code| match typed(context, names, property, type_code, charset)? {
+                TypedValue::String(value) => Some(value),
+                _ => None,
+            },
+        )
+}
+
+/// A PtypTime value as UTC.
+fn time(context: &PropertyContext, names: &NameToIdMap, property: Named) -> Option<NaiveDateTime> {
+    match typed(context, names, property, PTYP_TIME, None)? {
+        TypedValue::Time(value) => DateTime::parse_from_rfc3339(value.utc.as_deref()?)
+            .ok()
+            .map(|time| time.naive_utc()),
+        _ => None,
+    }
+}
+
+fn ical_utc(time: NaiveDateTime) -> String {
+    time.format("%Y%m%dT%H%M%SZ").to_string()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
+fn busy_status_name(value: i32) -> Option<&'static str> {
+    Some(match value {
+        0 => "free",
+        1 => "tentative",
+        2 => "busy",
+        3 => "out_of_office",
+        4 => "working_elsewhere",
+        _ => return None,
+    })
+}
+
+/// Read and derive an appointment's calendar fields. Nothing is guessed: a
+/// derived value needs every source it depends on.
+pub fn appointment_fields(
+    context: &PropertyContext,
+    names: &NameToIdMap,
+    charset: Option<&str>,
+) -> AppointmentFields {
+    let mut fields = AppointmentFields::default();
+    let mut sources = BTreeMap::new();
+    let mut source = |field: &str, origin: String| {
+        sources.insert(field.to_string(), origin);
+    };
+    let from = |property: Named| format!("source:{}", property.name);
+
+    let start = time(context, names, START_WHOLE);
+    let end = time(context, names, END_WHOLE);
+    if start.is_some() {
+        source("dtstart", from(START_WHOLE));
+    }
+    if end.is_some() {
+        source("dtend", from(END_WHOLE));
+    }
+    let all_day = boolean(context, names, SUB_TYPE);
+    if all_day.is_some() {
+        source("all_day", from(SUB_TYPE));
+    }
+    let location = text(context, names, LOCATION, charset);
+    if location.is_some() {
+        source("location", from(LOCATION));
+    }
+    let timezone = text(context, names, ZONE_NAME, charset);
+    if timezone.is_some() {
+        source("timezone", from(ZONE_NAME));
+    }
+    let busy_status = integer(context, names, BUSY_STATUS).and_then(busy_status_name);
+    if busy_status.is_some() {
+        source("busy_status", from(BUSY_STATUS));
+    }
+    let goid = raw(context, names, GLOBAL_OBJECT_ID, PTYP_BINARY).map(hex);
+    if goid.is_some() {
+        source("global_object_id", from(GLOBAL_OBJECT_ID));
+    }
+    let clean_goid = raw(context, names, CLEAN_GLOBAL_OBJECT_ID, PTYP_BINARY).map(hex);
+    if clean_goid.is_some() {
+        source("clean_global_object_id", from(CLEAN_GLOBAL_OBJECT_ID));
+    }
+
+    let (alarm_minutes_before, alarm_status) = match boolean(context, names, REMINDER_SET) {
+        None => (None, "alarm_unavailable".to_string()),
+        Some(false) => (None, "alarm_not_set".to_string()),
+        Some(true) => match integer(context, names, REMINDER_DELTA) {
+            Some(delta) if delta >= 0 => {
+                source(
+                    "alarm_minutes_before",
+                    format!("source:{}", REMINDER_DELTA.name),
+                );
+                (Some(delta as u32), "alarm_decoded".to_string())
+            }
+            _ => (None, "alarm_set_delta_unavailable".to_string()),
+        },
+    };
+
+    let zone_bytes = raw(context, names, ZONE, PTYP_BINARY);
+    let zone: Option<TimeZoneRule> =
+        zone_bytes.and_then(|bytes| parse_time_zone_struct(bytes).ok());
+    let recur_bytes = raw(context, names, RECUR, PTYP_BINARY);
+    let recurring = boolean(context, names, RECURRING);
+    fields.recurrence_raw = recur_bytes.map(hex);
+    if fields.recurrence_raw.is_some() {
+        source("recurrence_raw", from(RECUR));
+    }
+    let (recurrence_status, exception_status) = match (recur_bytes, recurring) {
+        (None, Some(true)) => (
+            "recurrence_unavailable; reason=recurring_without_pattern".to_string(),
+            "exceptions_unavailable".to_string(),
+        ),
+        (None, _) => ("not_recurring".to_string(), "not_applicable".to_string()),
+        (Some(bytes), _) => match parse_appointment_recurrence(bytes) {
+            Err(reason) => (
+                format!("recurrence_malformed; reason={reason}"),
+                "exceptions_unavailable".to_string(),
+            ),
+            Ok(recurrence) => {
+                let zone_note = if zone_bytes.is_some() && zone.is_none() {
+                    "; time_zone=malformed"
+                } else if zone.is_none() {
+                    "; time_zone=unavailable"
+                } else {
+                    ""
+                };
+                let rule_status = match rrule(&recurrence, zone.as_ref()) {
+                    Ok(rule) => {
+                        fields.recurrence_rule = Some(rule);
+                        let mut origin = format!("derived:{}", RECUR.name);
+                        if zone.is_some() {
+                            origin.push('+');
+                            origin.push_str(ZONE.name);
+                        }
+                        source("recurrence_rule", origin);
+                        format!("recurrence_decoded{zone_note}")
+                    }
+                    Err(reason) => {
+                        format!("recurrence_rule_not_derived; reason={reason}{zone_note}")
+                    }
+                };
+                let exception_status =
+                    instances(&recurrence, zone.as_ref(), &mut fields, &mut source);
+                (rule_status, exception_status)
+            }
+        },
+    };
+
+    fields.dtstart = start.map(ical_utc);
+    fields.dtend = end.map(ical_utc);
+    fields.all_day = all_day;
+    fields.location = location;
+    fields.timezone = timezone;
+    fields.busy_status = busy_status.map(str::to_string);
+    fields.global_object_id = goid;
+    fields.clean_global_object_id = clean_goid;
+    fields.recurrence_status = recurrence_status;
+    fields.exception_status = exception_status;
+    fields.alarm_minutes_before = alarm_minutes_before;
+    fields.alarm_status = alarm_status;
+    fields.field_sources = sources;
+    fields
+}
+
+/// Cancelled dates and moved occurrences in UTC. Recurrence dates are local
+/// times, so without a time-zone rule they stay in the raw blob only.
+fn instances(
+    recurrence: &AppointmentRecurrence,
+    zone: Option<&TimeZoneRule>,
+    fields: &mut AppointmentFields,
+    source: &mut dyn FnMut(&str, String),
+) -> String {
+    let deleted = recurrence.pattern.deleted_instance_dates.len();
+    let modified = recurrence.exceptions.len();
+    if deleted == 0 && modified == 0 {
+        return "no_exceptions".to_string();
+    }
+    let Some(zone) = zone else {
+        return format!(
+            "exceptions_not_converted; reason=time_zone_unavailable; deleted={deleted}; modified={modified}"
+        );
+    };
+    let utc = |minutes: u32| -> Option<String> {
+        Some(ical_utc(zone.to_utc(local_from_minutes(minutes)?)?))
+    };
+    let mut exception_dates = Vec::new();
+    for date in cancelled_instance_dates(recurrence) {
+        let Some(start) = date.checked_add(recurrence.start_time_offset).and_then(utc) else {
+            return "exceptions_malformed; reason=instance_date".to_string();
+        };
+        exception_dates.push(start);
+    }
+    let mut occurrences = Vec::new();
+    for exception in &recurrence.exceptions {
+        // The original start is the series' start time on the original date.
+        let original = (exception.original_start / 1440 * 1440)
+            .checked_add(recurrence.start_time_offset)
+            .and_then(utc);
+        let (Some(original_start), Some(start), Some(end)) =
+            (original, utc(exception.start), utc(exception.end))
+        else {
+            return "exceptions_malformed; reason=exception_time".to_string();
+        };
+        occurrences.push(CalendarOccurrence {
+            original_start,
+            start,
+            end,
+            summary: exception.subject.clone(),
+            location: exception.location.clone(),
+        });
+    }
+    let origin = format!("derived:{}+{}", RECUR.name, ZONE.name);
+    if !exception_dates.is_empty() {
+        source("exception_dates", origin.clone());
+    }
+    if !occurrences.is_empty() {
+        source("occurrences", origin);
+    }
+    let cancelled = exception_dates.len();
+    fields.exception_dates = exception_dates;
+    fields.occurrences = occurrences;
+    format!("exceptions_decoded; cancelled={cancelled}; modified={modified}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pst::named_properties::tests::{entry, guid_bytes};
+    use crate::pst::property_context::PropertyValue;
+    use crate::pst::recurrence::tests::{hex, FIXTURE_RECUR, FIXTURE_ZONE};
+
+    /// A map with the appointment, common and meeting sets as stream GUIDs
+    /// 3, 4 and 5, assigning each LID local ID 0x8000 + its position.
+    fn map() -> (NameToIdMap, Vec<(Named, u16)>) {
+        let named = [
+            START_WHOLE,
+            END_WHOLE,
+            SUB_TYPE,
+            LOCATION,
+            BUSY_STATUS,
+            RECURRING,
+            RECUR,
+            ZONE,
+            ZONE_NAME,
+            REMINDER_SET,
+            REMINDER_DELTA,
+            GLOBAL_OBJECT_ID,
+            CLEAN_GLOBAL_OBJECT_ID,
+        ];
+        let sets = [PSETID_APPOINTMENT, PSETID_COMMON, PSETID_MEETING];
+        let guids: Vec<u8> = sets.iter().flat_map(|set| guid_bytes(set)).collect();
+        let mut entries = Vec::new();
+        let mut ids = Vec::new();
+        for (index, property) in named.iter().enumerate() {
+            let set = sets.iter().position(|set| *set == property.set).unwrap() as u16;
+            entries.extend(entry(property.lid, false, set + 3, index as u16));
+            ids.push((*property, 0x8000 + index as u16));
+        }
+        (NameToIdMap::from_streams(&guids, &entries, &[]), ids)
+    }
+
+    fn context(values: &[(Named, u16, Vec<u8>)]) -> (PropertyContext, NameToIdMap) {
+        let (names, ids) = map();
+        let mut context = PropertyContext::default();
+        for (property, type_code, raw) in values {
+            let id = ids.iter().find(|(p, _)| p.name == property.name).unwrap().1;
+            let tag = (u32::from(id) << 16) | u32::from(*type_code);
+            context.values.insert(
+                tag,
+                PropertyValue {
+                    tag,
+                    name: String::new(),
+                    raw: raw.clone(),
+                    decoded: None,
+                    status: "selected".to_string(),
+                },
+            );
+        }
+        (context, names)
+    }
+
+    /// FILETIME for 2016-08-02T15:00:00Z.
+    fn filetime(unix: i64) -> Vec<u8> {
+        ((unix + 11_644_473_600) as u64 * 10_000_000)
+            .to_le_bytes()
+            .to_vec()
+    }
+
+    fn series(recur: Vec<u8>, zone: Option<Vec<u8>>) -> AppointmentFields {
+        let mut values = vec![
+            (START_WHOLE, PTYP_TIME, filetime(1_470_150_000)),
+            (END_WHOLE, PTYP_TIME, filetime(1_470_151_800)),
+            (SUB_TYPE, PTYP_BOOLEAN, vec![0, 0, 0, 0]),
+            (BUSY_STATUS, PTYP_INTEGER32, 2i32.to_le_bytes().to_vec()),
+            (RECURRING, PTYP_BOOLEAN, vec![1, 0, 0, 0]),
+            (RECUR, PTYP_BINARY, recur),
+            (REMINDER_SET, PTYP_BOOLEAN, vec![1, 0, 0, 0]),
+            (REMINDER_DELTA, PTYP_INTEGER32, 15i32.to_le_bytes().to_vec()),
+            (CLEAN_GLOBAL_OBJECT_ID, PTYP_BINARY, vec![0x04, 0x00, 0xab]),
+        ];
+        if let Some(zone) = zone {
+            values.push((ZONE, PTYP_BINARY, zone));
+        }
+        let (context, names) = context(&values);
+        appointment_fields(&context, &names, None)
+    }
+
+    #[test]
+    fn a_recurring_series_is_read_from_source_and_derived_in_utc() {
+        let fields = series(hex(FIXTURE_RECUR), Some(hex(FIXTURE_ZONE)));
+        assert_eq!(fields.dtstart.as_deref(), Some("20160802T150000Z"));
+        assert_eq!(fields.dtend.as_deref(), Some("20160802T153000Z"));
+        assert_eq!(fields.all_day, Some(false));
+        assert_eq!(fields.busy_status.as_deref(), Some("busy"));
+        assert_eq!(fields.clean_global_object_id.as_deref(), Some("0400AB"));
+        assert_eq!(
+            fields.recurrence_rule.as_deref(),
+            Some("FREQ=WEEKLY;INTERVAL=1;BYDAY=TU;WKST=SU")
+        );
+        assert_eq!(fields.recurrence_status, "recurrence_decoded");
+        // Three dates were deleted; two of them were moved, not cancelled.
+        assert_eq!(fields.exception_dates, ["20160809T150000Z"]);
+        assert_eq!(
+            fields
+                .occurrences
+                .iter()
+                .map(|o| (o.original_start.as_str(), o.start.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("20160823T150000Z", "20160823T160000Z"),
+                ("20160830T150000Z", "20160830T170000Z")
+            ]
+        );
+        assert_eq!(
+            fields.exception_status,
+            "exceptions_decoded; cancelled=1; modified=2"
+        );
+        assert_eq!(
+            (fields.alarm_minutes_before, fields.alarm_status.as_str()),
+            (Some(15), "alarm_decoded")
+        );
+        assert_eq!(
+            fields.field_sources["dtstart"],
+            "source:PidLidAppointmentStartWhole"
+        );
+        assert_eq!(
+            fields.field_sources["recurrence_rule"],
+            "derived:PidLidAppointmentRecur+PidLidTimeZoneStruct"
+        );
+    }
+
+    #[test]
+    fn local_recurrence_dates_need_a_time_zone_to_become_instants() {
+        let fields = series(hex(FIXTURE_RECUR), None);
+        // A rule that never ends needs no zone; its exceptions do.
+        assert_eq!(
+            fields.recurrence_rule.as_deref(),
+            Some("FREQ=WEEKLY;INTERVAL=1;BYDAY=TU;WKST=SU")
+        );
+        assert_eq!(
+            fields.field_sources["recurrence_rule"],
+            "derived:PidLidAppointmentRecur"
+        );
+        assert_eq!(
+            fields.recurrence_status,
+            "recurrence_decoded; time_zone=unavailable"
+        );
+        assert!(fields.exception_dates.is_empty() && fields.occurrences.is_empty());
+        assert_eq!(
+            fields.exception_status,
+            "exceptions_not_converted; reason=time_zone_unavailable; deleted=3; modified=2"
+        );
+        let malformed_zone = series(hex(FIXTURE_RECUR), Some(vec![0; 47]));
+        assert_eq!(
+            malformed_zone.recurrence_status,
+            "recurrence_decoded; time_zone=malformed"
+        );
+    }
+
+    #[test]
+    fn a_malformed_pattern_is_kept_raw_and_the_item_keeps_its_times() {
+        let mut blob = hex(FIXTURE_RECUR);
+        blob.push(0);
+        let fields = series(blob.clone(), Some(hex(FIXTURE_ZONE)));
+        assert_eq!(
+            fields.recurrence_status,
+            "recurrence_malformed; reason=trailing_bytes"
+        );
+        assert_eq!(fields.recurrence_rule, None);
+        assert_eq!(fields.recurrence_raw, Some(hex_upper(&blob)));
+        assert_eq!(fields.exception_status, "exceptions_unavailable");
+        assert_eq!(fields.dtstart.as_deref(), Some("20160802T150000Z"));
+    }
+
+    #[test]
+    fn nothing_is_read_without_the_psts_own_map() {
+        let (context, _) = context(&[(START_WHOLE, PTYP_TIME, filetime(1_470_150_000))]);
+        let fields = appointment_fields(&context, &NameToIdMap::absent(), None);
+        assert_eq!(fields.dtstart, None);
+        assert_eq!(fields.recurrence_status, "not_recurring");
+        assert_eq!(fields.alarm_status, "alarm_unavailable");
+        assert!(fields.field_sources.is_empty());
+    }
+
+    fn hex_upper(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02X}")).collect()
+    }
+}
