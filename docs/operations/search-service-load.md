@@ -346,7 +346,7 @@ vocabulary. So a bucket held much the same words in every part, and an absent
 word whose bits those words covered passed in nearly every part of every group.
 The cost of a body-word miss therefore depended on its hash, from 3.9 to
 177.6 MiB in #676. Sender and attachment-name misses use the facet filters,
-which hold fewer, more varied items, and stayed between 1.4 and 10.6 MiB.
+which hold far fewer items, and stayed between 1.4 and 10.6 MiB.
 
 ### What changed
 
