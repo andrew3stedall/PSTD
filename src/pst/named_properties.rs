@@ -462,7 +462,7 @@ fn is_property_context_heap(block: &[u8]) -> bool {
             return false;
         }
         if level > 0 {
-            for entry in node.chunks_exact(6) {
+            for entry in node.as_chunks::<6>().0 {
                 let child = u32::from_le_bytes([entry[2], entry[3], entry[4], entry[5]]);
                 nodes.push((child, level - 1));
             }
