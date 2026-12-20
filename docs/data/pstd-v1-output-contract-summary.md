@@ -221,17 +221,27 @@ table (subnode `0x671`), `data/evidence.jsonl` has one `evidence_kind=table_cont
 row. Its `status` is either `table_parsed; rows=…; columns=…; cells=…;
 unresolved_cells=…; width_mismatch_cells=…` or `table_structure_unreadable;
 reason=…`. A table that cannot be read structurally gives only this row, never a
-partial set of cells.
+partial set of cells. That includes a message subnode tree that cannot be read, or
+that names the table more than once (`reason=subnode lookup failed: …`), a table
+that repeats a column tag, and a row-matrix row that does not start with the
+`dwRowID` its row-index entry gives. A message with no table subnode has no row.
 
 A parsed table then has one `evidence_kind=table_cell` row per cell that the row's
 cell-existence bitmap marks as set, in row then column order. A cell that is not set
 has no row, so a missing value is never shown as zero or empty. The `source_ref` ends
-`:row_<index>:row_id_0x<id>:column_0x<tag>`. Cell rows carry the same identity, typed
-value and `named_property` fields as property rows. Their `status` is one of these:
+`:row_<index>:row_id_0x<id>:column_0x<tag>`, where `<index>` is the row's position in
+row-index order. Cell rows carry the same identity, typed value and `named_property`
+fields as property rows. Fixed-width types are read from the row. Strings, binary,
+GUIDs and multi-valued types are 4-byte HNIDs resolved through the heap or the
+table's subnodes; a set cell whose HNID is 0 is an empty value. A `PtypObject` cell
+that is a heap ID resolves to its 8-byte object descriptor; a subnode NID is kept as
+stored. Cells of unclassified types (`PtypUnspecified`, `PtypNull` or unknown codes)
+are kept as stored and never dereferenced. Their `status` is one of these:
 
 - `cell_present`;
 - `cell_reference_unresolved`, with `decode_status=hnid_unresolved` and the stored
-  4-byte reference as raw bytes;
+  4-byte reference as raw bytes, when the heap allocation or subnode cannot be found
+  or loaded within limits;
 - `cell_column_width_mismatch`, with `decode_status=malformed_length`.
 
 ### Attachments

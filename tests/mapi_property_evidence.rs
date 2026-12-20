@@ -20,6 +20,11 @@ fn property_evidence(input: &Path) -> Vec<Value> {
 }
 
 fn evidence(input: &Path) -> Vec<Value> {
+    data_rows(input).remove("evidence").unwrap_or_default()
+}
+
+/// Every `data/<name>.jsonl` file of one extraction, by name.
+fn data_rows(input: &Path) -> std::collections::HashMap<String, Vec<Value>> {
     let output = tempfile::tempdir().expect("output directory");
     let config = pstd::config::ExtractConfig {
         input: input.to_path_buf(),
@@ -35,7 +40,7 @@ fn evidence(input: &Path) -> Vec<Value> {
         readpst: Default::default(),
     };
     pstd::engine::runner::run_extract(config).expect("extraction succeeds");
-    let mut rows = Vec::new();
+    let mut rows = std::collections::HashMap::new();
     let mut shards: Vec<_> = std::fs::read_dir(output.path().join("archives"))
         .expect("archives directory")
         .map(|entry| entry.expect("entry").path())
@@ -45,12 +50,17 @@ fn evidence(input: &Path) -> Vec<Value> {
         let mut archive = tar::Archive::new(std::fs::File::open(shard).expect("shard opens"));
         for entry in archive.entries().expect("tar entries") {
             let mut entry = entry.expect("tar entry");
-            if entry.path().expect("path").to_string_lossy() != "data/evidence.jsonl" {
+            let path = entry.path().expect("path").to_string_lossy().into_owned();
+            let Some(name) = path
+                .strip_prefix("data/")
+                .and_then(|name| name.strip_suffix(".jsonl"))
+                .map(str::to_string)
+            else {
                 continue;
-            }
+            };
             let mut text = String::new();
             entry.read_to_string(&mut text).expect("utf-8 jsonl");
-            rows.extend(
+            rows.entry(name).or_insert_with(Vec::new).extend(
                 text.lines()
                     .map(|line| serde_json::from_str::<Value>(line).expect("json row")),
             );
@@ -241,8 +251,7 @@ fn named_properties_resolve_through_each_psts_own_map() {
 /// Table Context evidence: one status row per table, one decoded row per set cell.
 #[test]
 fn table_cells_decode_by_column_type_and_match_recipient_rows() {
-    let input = Path::new("tests/fixtures/pst/sample.pst");
-    let rows = evidence(input);
+    let rows = evidence(Path::new("tests/fixtures/pst/sample.pst"));
     let tables: Vec<&Value> = rows
         .iter()
         .filter(|row| row["evidence_kind"] == "table_context")
@@ -256,36 +265,94 @@ fn table_cells_decode_by_column_type_and_match_recipient_rows() {
         tables[0]["status"],
         "table_parsed; rows=4; columns=14; cells=32; unresolved_cells=0; width_mismatch_cells=0"
     );
-    let cells: Vec<&Value> = rows
+    // The existence bitmap leaves 24 of the 56 cells unset; they get no row.
+    let cells = rows
         .iter()
         .filter(|row| row["evidence_kind"] == "table_cell")
-        .collect();
-    // The existence bitmap leaves 24 of the 56 cells unset; they get no row.
-    assert_eq!(cells.len(), 32);
-    for cell in &cells {
-        assert_eq!(cell["status"], "cell_present", "{cell}");
-        assert_eq!(cell["decode_status"], "decoded", "{cell}");
-        assert!(cell["property_type"].is_string());
+        .count();
+    assert_eq!(cells, 32);
+}
+
+/// On every upstream fixture each table parses, every set cell decodes, and
+/// each top-level message's recipient table rows are its recipient records,
+/// in order, by display name.
+#[test]
+fn table_cells_agree_with_recipient_records_on_every_fixture() {
+    for (fixture, expected_cells) in [
+        ("tests/fixtures/pst/sample.pst", 32),
+        ("tests/fixtures/upstream/tika-testPST.pst", 150),
+        ("tests/fixtures/upstream/tika-various-body-types.pst", 128),
+        ("tests/fixtures/upstream/java-libpst-dist-list.pst", 28),
+    ] {
+        let data = data_rows(Path::new(fixture));
+        let evidence = &data["evidence"];
+        let tables: Vec<&Value> = evidence
+            .iter()
+            .filter(|row| row["evidence_kind"] == "table_context")
+            .collect();
+        assert!(!tables.is_empty(), "{fixture}");
+        for table in &tables {
+            assert!(
+                table["status"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("table_parsed;"),
+                "{fixture}: {table}"
+            );
+        }
+        let cells: Vec<&Value> = evidence
+            .iter()
+            .filter(|row| row["evidence_kind"] == "table_cell")
+            .collect();
+        assert_eq!(cells.len(), expected_cells, "{fixture}");
+        for cell in &cells {
+            assert_eq!(cell["status"], "cell_present", "{fixture}: {cell}");
+            assert_eq!(cell["decode_status"], "decoded", "{fixture}: {cell}");
+            assert!(cell["property_type"].is_string(), "{fixture}: {cell}");
+        }
+        let top_level: std::collections::HashSet<&str> = data["messages"]
+            .iter()
+            .filter(|message| {
+                message["message_node_id"]
+                    .as_str()
+                    .is_some_and(|node| node.starts_with("node_"))
+            })
+            .map(|message| message["message_key"].as_str().unwrap())
+            .collect();
+        let mut from_records: std::collections::BTreeMap<&str, Vec<(u64, &str)>> =
+            Default::default();
+        for recipient in data.get("recipients").into_iter().flatten() {
+            let message = recipient["message_key"].as_str().unwrap();
+            if top_level.contains(message) {
+                from_records.entry(message).or_default().push((
+                    recipient["ordinal"].as_u64().unwrap(),
+                    recipient["display_name"].as_str().unwrap_or(""),
+                ));
+            }
+        }
+        let from_records: std::collections::BTreeMap<&str, Vec<&str>> = from_records
+            .into_iter()
+            .map(|(message, mut names)| {
+                names.sort();
+                (message, names.into_iter().map(|(_, name)| name).collect())
+            })
+            .collect();
+        let mut from_cells: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+        for cell in &cells {
+            if cell["source_ref"]
+                .as_str()
+                .unwrap()
+                .contains(":recipient_table:")
+                && cell["property_id"] == "0x3001"
+            {
+                from_cells
+                    .entry(cell["owner_key"].as_str().unwrap())
+                    .or_default()
+                    .push(cell["decoded_value"]["value"].as_str().unwrap());
+            }
+        }
+        assert_eq!(from_cells, from_records, "{fixture}");
     }
-    // Every row of the table has a recipient type cell; each table row is a recipient.
-    let recipient_types: Vec<&Value> = cells
-        .iter()
-        .copied()
-        .filter(|cell| cell["property_id"] == "0x0c15")
-        .collect();
-    assert_eq!(recipient_types.len(), 4);
-    assert!(recipient_types
-        .iter()
-        .all(|cell| cell["decoded_value"]["kind"] == "integer32"));
-    let display_names: Vec<&str> = cells
-        .iter()
-        .filter(|cell| cell["property_id"] == "0x3001")
-        .map(|cell| cell["decoded_value"]["value"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        display_names,
-        ["Recipient 1", "Recipient 2", "Recipient 3", "Recipient 4"]
-    );
 }
 
 #[test]
@@ -301,12 +368,21 @@ fn attachment_table_cells_are_evidenced() {
         .as_str()
         .unwrap()
         .ends_with(":subnode_0x671:attachment_table"));
-    assert!(table["status"]
-        .as_str()
-        .unwrap()
-        .starts_with("table_parsed; rows=2;"));
-    assert!(rows
+    assert_eq!(
+        table["status"],
+        "table_parsed; rows=2; columns=28; cells=28; unresolved_cells=0; width_mismatch_cells=0"
+    );
+    // Both attachments are embedded messages (PidTagAttachMethod 5).
+    let methods: Vec<&Value> = rows
         .iter()
-        .filter(|row| row["evidence_kind"] == "table_cell")
-        .all(|row| row["decode_status"] == "decoded"));
+        .filter(|row| row["evidence_kind"] == "table_cell" && row["property_id"] == "0x3705")
+        .map(|row| &row["decoded_value"])
+        .collect();
+    assert_eq!(
+        methods,
+        vec![
+            &json!({"kind": "integer32", "value": 5}),
+            &json!({"kind": "integer32", "value": 5})
+        ]
+    );
 }

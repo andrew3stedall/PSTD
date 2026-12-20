@@ -63,15 +63,32 @@ pub enum TcCellStatus {
     ColumnWidthMismatch,
 }
 
-/// The in-row width of a fixed-size column type; `None` for HNID-backed types.
-fn inline_width(tag: u32) -> Option<usize> {
-    match tag & 0xffff {
-        0x000b => Some(1),
-        0x0002 => Some(2),
-        // An object cell holds its subnode NID in the row.
-        0x0003 | 0x0004 | 0x000a | 0x000d => Some(4),
-        0x0005 | 0x0006 | 0x0007 | 0x0014 | 0x0040 => Some(8),
-        _ => None,
+/// How a column's cell is stored ([MS-PST] 2.3.4.4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellStorage {
+    /// A fixed-size value of this width in the row.
+    Inline(usize),
+    /// A 4-byte HNID naming a heap allocation or a subnode.
+    Hnid,
+    /// A 4-byte value that is either an HID of an object descriptor or a
+    /// subnode NID, which is kept as stored.
+    Object,
+    /// A type PSTD cannot classify; the stored bytes are never dereferenced.
+    RawOnly,
+}
+
+fn cell_storage(tag: u32) -> CellStorage {
+    use crate::pst::mapi_types::PropertyType::*;
+    match crate::pst::mapi_types::PropertyType::from_tag(tag) {
+        Boolean => CellStorage::Inline(1),
+        Integer16 => CellStorage::Inline(2),
+        Integer32 | Floating32 | ErrorCode => CellStorage::Inline(4),
+        Floating64 | Currency | FloatingTime | Integer64 | Time => CellStorage::Inline(8),
+        Object => CellStorage::Object,
+        Guid | String8 | String | Binary | ServerId | Restriction | RuleAction | Multiple(_) => {
+            CellStorage::Hnid
+        }
+        Unspecified | Null | Unsupported(_) => CellStorage::RawOnly,
     }
 }
 
@@ -107,7 +124,16 @@ pub fn read_table(
     if row_size == 0 || bitmap_offset + bitmap_bytes > row_size {
         return Err(parse_error("table row layout cannot hold its bitmap"));
     }
+    let mut tags = HashSet::new();
     for column in &tcinfo.columns {
+        // Cells are addressed by tag, so a repeated tag would read one
+        // column's cell for both.
+        if !tags.insert(column.property_tag) {
+            return Err(parse_error(format!(
+                "table repeats column 0x{:08x}",
+                column.property_tag
+            )));
+        }
         if column.data_offset as usize + column.data_size as usize > bitmap_offset {
             return Err(parse_error(format!(
                 "table column 0x{:08x} extends past the row data area",
@@ -145,6 +171,13 @@ pub fn read_table(
                 slots.len()
             ))
         })?;
+        // Every row starts with its dwRowID, which must match the row index.
+        // A short block or a gap would shift rows into the wrong slots.
+        if bytes.get(0..4) != Some(&row_id.to_le_bytes()[..]) {
+            return Err(parse_error(format!(
+                "table row {row_index} does not carry row id 0x{row_id:x}"
+            )));
+        }
         rows.push(TcRow {
             row_id,
             bytes: bytes.to_vec(),
@@ -214,11 +247,32 @@ impl TcTable {
                 continue;
             };
             let tag = column.property_tag;
-            let status = match inline_width(tag) {
-                Some(width) if width == cell.len() => TcCellStatus::Present,
-                Some(_) => TcCellStatus::ColumnWidthMismatch,
-                None if cell.len() != 4 => TcCellStatus::ColumnWidthMismatch,
-                None => match self.cell_bytes(source, row, tag) {
+            let status = match cell_storage(tag) {
+                CellStorage::Inline(width) if width == cell.len() => TcCellStatus::Present,
+                CellStorage::RawOnly => TcCellStatus::Present,
+                CellStorage::Inline(_) => TcCellStatus::ColumnWidthMismatch,
+                CellStorage::Hnid | CellStorage::Object if cell.len() != 4 => {
+                    TcCellStatus::ColumnWidthMismatch
+                }
+                CellStorage::Object => {
+                    let hnid = u32::from_le_bytes(cell.try_into().expect("4 bytes"));
+                    if hnid == 0 || hnid & 0x1f != 0 {
+                        TcCellStatus::Present // a subnode NID, kept as stored
+                    } else {
+                        match heap_allocation(&self.heap, hnid) {
+                            Ok(descriptor) => {
+                                cells.push(TcCell {
+                                    tag,
+                                    raw: descriptor.to_vec(),
+                                    status: TcCellStatus::Present,
+                                });
+                                continue;
+                            }
+                            Err(_) => TcCellStatus::ReferenceUnresolved,
+                        }
+                    }
+                }
+                CellStorage::Hnid => match self.cell_bytes(source, row, tag) {
                     Ok(Some(bytes)) => {
                         cells.push(TcCell {
                             tag,
@@ -534,7 +588,7 @@ mod tests {
 
     const TAG_TYPE: u32 = 0x0c15_0003;
     const TAG_NAME: u32 = 0x3001_001f;
-    const ROW_BYTES: usize = 9;
+    const ROW_BYTES: usize = 13;
 
     struct Fixture {
         file: tempfile::NamedTempFile,
@@ -614,13 +668,13 @@ mod tests {
 
     fn tcinfo(rows_hnid: u32) -> Vec<u8> {
         let mut bytes = vec![0x7c, 2];
-        for boundary in [8u16, 8, 8, ROW_BYTES as u16] {
+        for boundary in [12u16, 12, 12, ROW_BYTES as u16] {
             bytes.extend(boundary.to_le_bytes());
         }
         bytes.extend(0x40u32.to_le_bytes());
         bytes.extend(rows_hnid.to_le_bytes());
         bytes.extend(0u32.to_le_bytes());
-        for (tag, offset, bit) in [(TAG_TYPE, 0u16, 0u8), (TAG_NAME, 4, 1)] {
+        for (tag, offset, bit) in [(TAG_TYPE, 4u16, 0u8), (TAG_NAME, 8, 1)] {
             bytes.extend(tag.to_le_bytes());
             bytes.extend(offset.to_le_bytes());
             bytes.extend([4, bit]);
@@ -641,8 +695,10 @@ mod tests {
             .collect()
     }
 
-    fn row(kind: u32, name_hnid: u32, bitmap: u8) -> Vec<u8> {
-        let mut bytes = kind.to_le_bytes().to_vec();
+    /// A row: dwRowID, then the type and name cells, then the bitmap.
+    fn row(row_id: u32, kind: u32, name_hnid: u32, bitmap: u8) -> Vec<u8> {
+        let mut bytes = row_id.to_le_bytes().to_vec();
+        bytes.extend(kind.to_le_bytes());
         bytes.extend(name_hnid.to_le_bytes());
         bytes.push(bitmap);
         bytes
@@ -687,10 +743,10 @@ mod tests {
                 bth_header(0, 0x60),
                 pairs(&[(7, 0), (8, 1), (9, 2)]),
                 [
-                    row(1, 0xa0, 0xc0),
-                    row(0, 0xa0, 0x80),
+                    row(7, 1, 0xa0, 0xc0),
+                    row(8, 0, 0xa0, 0x80),
                     // A subnode reference in a table with no subnodes.
-                    row(3, 0x41, 0xc0),
+                    row(9, 3, 0x41, 0xc0),
                 ]
                 .concat(),
                 utf16("Ada"),
@@ -760,7 +816,7 @@ mod tests {
                 tcinfo(0x80),
                 bth_header(0, 0x60),
                 pairs(&[(7, 1), (9, 0)]),
-                [row(1, 0xa0, 0xc0), row(2, 0xa0, 0x80)].concat(),
+                [row(9, 1, 0xa0, 0xc0), row(7, 2, 0xa0, 0x80)].concat(),
                 utf16("Ada"),
             ],
         );
@@ -812,14 +868,16 @@ mod tests {
         );
         // Two rows fit the first row block with a byte to spare; the third row
         // starts the next block.
-        let mut rows0 = [row(1, 0, 0x80), row(2, 0, 0x80)].concat();
+        // Row 2's name lives in its own subnode.
+        let mut rows0 = [row(1, 1, 0, 0x80), row(2, 2, 0x41, 0xc0)].concat();
         rows0.push(0xff);
-        let rows1 = row(3, 0x0001_0060, 0xc0);
+        let rows1 = row(3, 3, 0x0001_0060, 0xc0);
         let fixture = Fixture::new(&[
             (0x12, xblock(&[0x10, 0x14])),
             (0x10, block0),
             (0x14, block1),
-            (0x22, sl_leaf(&[(0x7f, 0x32)])),
+            (0x22, sl_leaf(&[(0x41, 0x40), (0x7f, 0x32)])),
+            (0x40, utf16("Cy")),
             (0x32, xblock(&[0x30, 0x34])),
             (0x30, rows0),
             (0x34, rows1),
@@ -836,6 +894,14 @@ mod tests {
             name(&table, fixture.source(), &table.rows[2]).as_deref(),
             Some("Bo")
         );
+        assert_eq!(
+            table.row_cells(fixture.source(), &table.rows[1])[1],
+            TcCell {
+                tag: TAG_NAME,
+                raw: utf16("Cy"),
+                status: TcCellStatus::Present
+            }
+        );
     }
 
     #[test]
@@ -846,12 +912,179 @@ mod tests {
                 tcinfo(0x80),
                 bth_header(0, 0x60),
                 pairs(&[(7, 0), (9, 5)]),
-                row(1, 0, 0x80),
+                row(7, 1, 0, 0x80),
             ],
         );
         let fixture = Fixture::new(&[(0x10, heap)]);
         let error = read_table(fixture.source(), BlockId(0x10), None).unwrap_err();
         assert!(error.to_string().contains("outside the 1-row matrix"));
+    }
+
+    #[test]
+    fn rejects_rows_that_do_not_carry_their_row_id_and_repeated_columns() {
+        // Row index 0 is labelled 7, but the row in slot 0 carries 8.
+        let heap = heap_block(
+            &first_header(),
+            &[
+                tcinfo(0x80),
+                bth_header(0, 0x60),
+                pairs(&[(7, 0)]),
+                row(8, 1, 0, 0x80),
+            ],
+        );
+        let fixture = Fixture::new(&[(0x10, heap)]);
+        let error = read_table(fixture.source(), BlockId(0x10), None).unwrap_err();
+        assert!(error.to_string().contains("does not carry row id 0x7"));
+
+        let mut repeated = tcinfo(0x80);
+        let name_tag = TAG_NAME.to_le_bytes();
+        let at = repeated.windows(4).position(|w| w == name_tag).unwrap();
+        repeated[at..at + 4].copy_from_slice(&TAG_TYPE.to_le_bytes());
+        let heap = heap_block(
+            &first_header(),
+            &[
+                repeated,
+                bth_header(0, 0x60),
+                pairs(&[(7, 0)]),
+                row(7, 1, 0, 0x80),
+            ],
+        );
+        let fixture = Fixture::new(&[(0x10, heap)]);
+        let error = read_table(fixture.source(), BlockId(0x10), None).unwrap_err();
+        assert!(error.to_string().contains("repeats column"));
+    }
+
+    #[test]
+    fn cells_are_read_by_their_storage_class() {
+        // Allocation 1 (HID 0x20) is an object descriptor: NID and size.
+        let descriptor = [0x41u32.to_le_bytes(), 9u32.to_le_bytes()].concat();
+        let heap = vec![heap_block(
+            &first_header(),
+            std::slice::from_ref(&descriptor),
+        )];
+        let column = |tag: u32, offset: u16, bit: u8| TcColumnDescriptor {
+            property_tag: tag,
+            data_offset: offset,
+            data_size: 4,
+            bitmap_bit: bit,
+        };
+        // Bit 9 lives in the second bitmap byte.
+        let mut columns = vec![
+            column(0x3701_000d, 0, 0),
+            column(0x3702_000d, 4, 1),
+            column(0x6600_0000, 8, 2),
+            column(0x6601_7777, 12, 3),
+        ];
+        columns.extend((4..9).map(|bit| column(0x6700_0003 + (bit << 16), 16, bit as u8)));
+        columns.push(column(0x6610_0003, 16, 9));
+        let mut bytes = [0x20u32, 0x41, 0x20, 0x20, 5]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        bytes.extend([0xf0, 0x40]);
+        let table = TcTable {
+            columns,
+            rows: vec![TcRow { row_id: 1, bytes }],
+            heap,
+            subnode_root: None,
+            bitmap_offset: 20,
+        };
+        let fixture = Fixture::new(&[]);
+        let cells = table.row_cells(fixture.source(), &table.rows[0]);
+        let raw: Vec<(u32, Vec<u8>)> = cells
+            .iter()
+            .map(|cell| {
+                assert_eq!(cell.status, TcCellStatus::Present);
+                (cell.tag, cell.raw.clone())
+            })
+            .collect();
+        assert_eq!(
+            raw,
+            vec![
+                // An object HID resolves to its descriptor.
+                (0x3701_000d, descriptor),
+                // An object subnode NID is kept as stored.
+                (0x3702_000d, 0x41u32.to_le_bytes().to_vec()),
+                // Unclassified types are never dereferenced.
+                (0x6600_0000, 0x20u32.to_le_bytes().to_vec()),
+                (0x6601_7777, 0x20u32.to_le_bytes().to_vec()),
+                (0x6610_0003, 5u32.to_le_bytes().to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn table_evidence_keeps_structure_and_cell_failures_apart() {
+        use crate::pst::evidence::table_records;
+        use crate::pst::named_properties::NameToIdMap;
+        let names = NameToIdMap::absent();
+        let fixture = Fixture::new(&[]);
+        let records = |table: Result<&TcTable, String>| {
+            table_records(
+                "msg",
+                crate::pst::primitives::NodeId(0x200024),
+                0x692,
+                "recipient_table",
+                table,
+                fixture.source(),
+                None,
+                &names,
+            )
+        };
+        // A structural failure is one bounded status row and no cells.
+        let failed = records(Err("bad;\nrow ".repeat(100)));
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].evidence_kind, "table_context");
+        let reason = failed[0]
+            .status
+            .strip_prefix("table_structure_unreadable; reason=")
+            .unwrap();
+        assert_eq!(reason.chars().count(), 200);
+        assert!(!reason.contains(';') && !reason.contains('\n'));
+
+        // A width mismatch and an unresolved reference stay cell failures.
+        let column = |tag: u32, offset: u16, bit: u8| TcColumnDescriptor {
+            property_tag: tag,
+            data_offset: offset,
+            data_size: 4,
+            bitmap_bit: bit,
+        };
+        let mut bytes = [3u32, 0, 0x41]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        bytes.push(0xe0);
+        let table = TcTable {
+            columns: vec![
+                column(TAG_TYPE, 0, 0),
+                column(0x0e06_0040, 4, 1),
+                column(0x0ff9_0102, 8, 2),
+            ],
+            rows: vec![TcRow { row_id: 1, bytes }],
+            heap: Vec::new(),
+            subnode_root: None,
+            bitmap_offset: 12,
+        };
+        let parsed = records(Ok(&table));
+        assert_eq!(
+            parsed[0].status,
+            "table_parsed; rows=1; columns=3; cells=3; unresolved_cells=1; width_mismatch_cells=1"
+        );
+        let statuses: Vec<_> = parsed[1..]
+            .iter()
+            .map(|cell| (cell.status.as_str(), cell.decode_status.as_deref()))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                ("cell_present", Some("decoded")),
+                ("cell_column_width_mismatch", Some("malformed_length")),
+                ("cell_reference_unresolved", Some("hnid_unresolved")),
+            ]
+        );
+        assert!(parsed[1..]
+            .iter()
+            .all(|cell| cell.evidence_kind == "table_cell"));
     }
 
     #[test]

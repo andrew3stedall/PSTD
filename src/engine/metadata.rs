@@ -2107,17 +2107,21 @@ fn message_table_evidence(
 ) -> Vec<EvidenceRecord> {
     let mut records = Vec::new();
     for (table_nid, table_name) in [(0x692, "recipient_table"), (0x671, "attachment_table")] {
-        let Some((data_bid, table_subnodes)) = crate::pst::property_source::find_subnode_entry(
+        // An unreadable subnode tree does not prove the table is absent.
+        let table = match crate::pst::property_source::lookup_subnode_entry(
             reference.subnode_block_id,
             table_nid,
             source.reader,
             source.bbt,
             source.limits,
-        ) else {
-            continue;
+        ) {
+            Ok(None) => continue,
+            Ok(Some((data_bid, table_subnodes))) => {
+                crate::pst::tc_reader::read_table(source, data_bid, table_subnodes)
+                    .map_err(|error| error.to_string())
+            }
+            Err(reason) => Err(format!("subnode lookup failed: {reason}")),
         };
-        let table = crate::pst::tc_reader::read_table(source, data_bid, table_subnodes)
-            .map_err(|error| error.to_string());
         records.extend(crate::pst::evidence::table_records(
             message_key,
             reference.node_id,
