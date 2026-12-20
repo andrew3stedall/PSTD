@@ -90,8 +90,68 @@ every pack and compares the listing, counts and query hits with the reference.
 Transfer times depend on this host's link to the region. The test warehouse used about 0.3
 credits over both export attempts as metered at the time of writing.
 
+## Delta export
+
+A second run exported a delta from the same tables and built it on top of the Snowflake
+bootstrap index. `gen_corpus delta` made 60,000 changes against the 1M base: 36,000 edits and
+12,000 deletes of existing mail as revision 2, and 12,000 new older messages, of which the last
+6,000 have no sent time (the new optional `UNDATED` argument). `02_load_delta.sql` appended the
+rows next to revision 1 and queued them as a second run, so `export.sql` had to select one
+revision of each key, write DELETE rows without children and place undated mail last. It wrote
+two shards (50,000 and 10,000); the generator wrote one.
+
+The same delta was built locally on the local reference index. Both results agree:
+
+| | Local | Snowflake |
+|---|---|---|
+| Parent manifest | `f1980d25…ed12` | `a1e7be62…980f` |
+| Delta manifest | `8f19d1c8…385c1d` | `e64f4a9e…0cf29` |
+| Live / suppressed / tombstones | 1,000,000 / 48,000 / 12,000 | same |
+| Segments / packs | 101 / 215 | 22 / 195 |
+| Listing SHA-256 | `f1dbe625…6be7` | same |
+| Hits SHA-256, 380 queries | `6c292d37…ec9c` | same |
+
+The 380 seeded queries rarely reach the changed messages directly, so
+`search-index/tests/delta_targets.py` adds 200 subject-phrase queries for sampled changes:
+40 undated messages must be found at revision 2 without a sent time and must not match an
+open-ended `date_range`; 40 edited messages must be found by their new subject at revision 2
+and not by their old one; 40 deleted messages must not be found by their old subject. All 200
+checks pass on both builds, and the two builds return identical hits. Against the parent index
+160 of the checks fail, as they should; the other 40 are the date-range checks, which hold
+trivially when the message does not yet exist.
+
+| Step | Time |
+|---|---:|
+| PUT 298 MB | 70 s |
+| Load the delta rows (XS) | under 1 min |
+| `export.sql`, 2 shards (XS) | 16 s |
+| GET 309 MB | 15 s |
+| `mail-index build` delta | 2.5 s |
+
+```sh
+search-index/target/release/examples/gen_corpus delta /var/tmp/pstd-sf-delta 1000000 60000 \
+  f1980d251fc342f4b070db5df0847e5485c1fa419c24d64abc9448202300ed12 6000
+search-index/target/release/mail-index build --input /var/tmp/pstd-sf-delta --root /var/tmp/pstd-sf-1m/first
+# PUT /var/tmp/pstd-sf-delta/s0/*.parquet to @MAIL_SEARCH.IDX.SOURCE_IN/delta1/s0/
+snow sql -c CONNECTION -f search-index/tests/snowflake/02_load_delta.sql
+cd search-index/tests
+PYTHONDONTWRITEBYTECODE=1 python3 snowflake_roundtrip.py /var/tmp/pstd-sf-rt-delta /var/tmp/pstd-sf-1m \
+  --connection CONNECTION --run sf-delta-1 --watermark 2 \
+  --parent a1e7be629b40a89d4a527b84d11d8c66c6feb2775b0bb581958a72652ee3980f --root /var/tmp/pstd-sf-rt/index \
+  --local-export /var/tmp/pstd-sf-delta --local-root /var/tmp/pstd-sf-1m/first \
+  --local-manifest 8f19d1c8b19d980427eb95bf7faa72d3df93a957ec06cc020ee2b97420385c1d
+uv run --no-project --with pyarrow python -I delta_targets.py ../target/release/mail-index \
+  /var/tmp/pstd-sf-1m/input /var/tmp/pstd-sf-delta \
+  /var/tmp/pstd-sf-1m/first=8f19d1c8b19d980427eb95bf7faa72d3df93a957ec06cc020ee2b97420385c1d \
+  /var/tmp/pstd-sf-rt/index=e64f4a9e80097cf72be7ef98afdd0be965af02e8420befe6160405a17410cf29 \
+  --out /var/tmp/pstd-sf-targets
+```
+
+The delta ran at source revision `48a14ef` with the same `mail-index` binary as the bootstrap.
+
 ## Not covered
 
-One synthetic corpus at one size, bootstrap only. Delta exports, DELETE rows, null `sent_us`,
-Azure external stages, the roles in `prototypes/storage-search/deploy` and serving from a stage
-were not exercised. `export.json` was written by the test script, not by an operator step.
+One synthetic corpus at one size, one delta. A late older revision, an equal-sequence conflict,
+policy changes, Azure external stages, the roles in `prototypes/storage-search/deploy` and serving
+from a stage were not exercised. `export.json` was written by the test script, not by an operator
+step.
