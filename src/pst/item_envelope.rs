@@ -272,6 +272,12 @@ pub fn build_item_envelopes_with_policy(
 /// reaches a folder the store proves is the wastebasket. A cycle in the
 /// parent chain stops the walk rather than marking anything.
 fn deleted_folder_keys(folders: &[FolderRecord]) -> HashSet<&str> {
+    // A folder recorded twice (a duplicated NBT node) has no single parent,
+    // so neither it nor anything below it is marked deleted.
+    let mut records: HashMap<&str, usize> = HashMap::new();
+    for folder in folders {
+        *records.entry(folder.folder_key.as_str()).or_default() += 1;
+    }
     let parent: HashMap<&str, &str> = folders
         .iter()
         .filter_map(|folder| {
@@ -293,6 +299,7 @@ fn deleted_folder_keys(folders: &[FolderRecord]) -> HashSet<&str> {
             let mut current = Some(*key);
             for _ in 0..=folders.len() {
                 match current {
+                    Some(key) if records.get(key).copied().unwrap_or(0) != 1 => return false,
                     Some(key) if wastebaskets.contains(key) => return true,
                     Some(key) => current = parent.get(key).copied(),
                     None => return false,
@@ -338,7 +345,13 @@ fn count_status(folder: Option<&FolderRecord>, normal: usize, associated: usize)
         return "not_applicable_root".to_string();
     }
     // A search folder's contents are results owned by other folders.
-    if folder.status.contains("node_type=search_folder") {
+    let node_type = folder
+        .folder_node_id
+        .as_deref()
+        .and_then(|identity| identity.strip_prefix("node_"))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .and_then(|nid| crate::pst::folder_tree::folder_node_type(NodeId(nid)));
+    if node_type == Some(crate::pst::folder_tree::FolderNodeType::SearchFolder) {
         return "not_applicable_search_folder".to_string();
     }
     let (content_ok, content) = compare_count(folder.item_count_total, normal);
@@ -346,6 +359,7 @@ fn count_status(folder: Option<&FolderRecord>, normal: usize, associated: usize)
     let verdict = match (content_ok, associated_ok) {
         (Some(false), _) | (_, Some(false)) => "counts_differ",
         (Some(true), Some(true)) => "counts_reconciled",
+        (None, None) => "counts_unavailable",
         _ => "counts_partially_reconciled",
     };
     format!("{verdict}; content={content}; associated={associated}")
@@ -386,22 +400,26 @@ pub fn build_item_routing_counts(
         };
         normal_nodes.resize_with(counts.len(), HashSet::new);
         associated_nodes.resize_with(counts.len(), HashSet::new);
-        let node = item.source.node_id.clone().unwrap_or_default();
+        // Items without a source node cannot be told apart, so they are
+        // counted as envelopes but never as distinct decoded nodes.
+        let node = item.source.node_id.clone();
         let count = &mut counts[index];
         count.item_count += 1;
         match item.visibility {
-            ItemVisibility::Associated => {
-                count.associated_item_count += 1;
-                associated_nodes[index].insert(node);
+            ItemVisibility::Associated => count.associated_item_count += 1,
+            ItemVisibility::Deleted => count.deleted_item_count += 1,
+            _ => {}
+        }
+        if let Some(node) = node {
+            match item.visibility {
+                ItemVisibility::Associated => {
+                    associated_nodes[index].insert(node);
+                }
+                ItemVisibility::Deleted | ItemVisibility::Visible => {
+                    normal_nodes[index].insert(node);
+                }
+                ItemVisibility::Hidden | ItemVisibility::Unknown => {}
             }
-            ItemVisibility::Deleted => {
-                count.deleted_item_count += 1;
-                normal_nodes[index].insert(node);
-            }
-            ItemVisibility::Visible => {
-                normal_nodes[index].insert(node);
-            }
-            ItemVisibility::Hidden | ItemVisibility::Unknown => {}
         }
         if item.routing_status.starts_with("routed_") {
             count.emitted_count += 1;
@@ -453,6 +471,18 @@ pub fn routed_message_keys(items: &[ItemEnvelope]) -> BTreeSet<String> {
         .filter(|item| {
             item.record_kind == EnvelopeRecordKind::Item
                 && item.routing_status.starts_with("routed_")
+        })
+        .map(|item| item.envelope_key.clone())
+        .collect()
+}
+
+/// Items the routing policy filtered because they are in Deleted Items.
+pub fn filtered_deleted_keys(items: &[ItemEnvelope]) -> BTreeSet<String> {
+    items
+        .iter()
+        .filter(|item| {
+            item.record_kind == EnvelopeRecordKind::Item
+                && item.routing_status == "filtered_deleted"
         })
         .map(|item| item.envelope_key.clone())
         .collect()
@@ -851,10 +881,83 @@ mod tests {
     #[test]
     fn search_folders_are_not_reconciled_against_owned_items() {
         let mut search = folder("All Mail", "search", Some("node_8063"));
-        search.status = "folder_candidate_from_nbt; node_type=search_folder".to_string();
         search.item_count_total = Some(3);
-        let counts = build_item_routing_counts(&[search], &[]);
-        assert_eq!(counts[0].count_status, "not_applicable_search_folder");
+        let unknown = folder("Lost", "lost", Some("node_8102"));
+        let counts = build_item_routing_counts(&[search, unknown], &[]);
+        let status = |key: &str| {
+            counts
+                .iter()
+                .find(|count| count.folder_key.as_deref() == Some(key))
+                .unwrap()
+                .count_status
+                .clone()
+        };
+        assert_eq!(status("search"), "not_applicable_search_folder");
+        assert_eq!(
+            status("lost"),
+            "counts_unavailable; content=source_unavailable; associated=source_unavailable"
+        );
+    }
+
+    #[test]
+    fn a_duplicated_folder_is_never_marked_deleted() {
+        let mut wastebasket = folder("Deleted Items", "trash", Some("node_8062"));
+        wastebasket.folder_role = Some(super::FOLDER_ROLE_DELETED_ITEMS.to_string());
+        let mut twice = folder("moved", "twice", Some("node_8102"));
+        twice.parent_folder_key = Some("trash".to_string());
+        let mut child = folder("child", "child", Some("node_8122"));
+        child.parent_folder_key = Some("twice".to_string());
+        let folders = vec![wastebasket, twice.clone(), twice, child];
+        let deleted = super::deleted_folder_keys(&folders);
+        assert!(deleted.contains("trash"));
+        assert!(!deleted.contains("twice"));
+        assert!(!deleted.contains("child"));
+    }
+
+    #[test]
+    fn included_deleted_mail_routes_like_any_other_mail() {
+        let mut wastebasket = folder("Deleted Items", "trash", Some("node_8062"));
+        wastebasket.folder_role = Some(super::FOLDER_ROLE_DELETED_ITEMS.to_string());
+        let candidates = vec![entry(0x200004)];
+        let mut ownership = HashMap::new();
+        ownership.insert(NodeId(0x200004), owned("trash"));
+        let message: crate::output::metadata::MessageRecord =
+            serde_json::from_value(serde_json::json!({
+                "run_id": "run", "pst_id": "pst-test", "folder_key": "trash",
+                "message_key": crate::output::ids::message_key("pst-test", "node_200004"),
+                "folder_path": "/trash", "message_node_id": "node_200004",
+                "message_class": "IPM.Note", "item_type": "IPM.Note",
+                "has_text_body": false, "has_html_body": false,
+                "has_attachments": false, "attachment_count": 0,
+                "metadata_status": "ok", "threading_status": "ok",
+                "body_status": "ok", "attachment_status": "ok",
+                "extraction_status": "decoded"
+            }))
+            .expect("minimal message record");
+        let mut items = build_item_envelopes(
+            "pst-test",
+            &[wastebasket],
+            &[],
+            &candidates,
+            &ownership,
+            &[message],
+        );
+        let email = ItemRoutingPolicy {
+            item_type_filter: ItemTypeFilter::Email,
+            ..ItemRoutingPolicy::default()
+        };
+        apply_item_routing_policy(&mut items, email);
+        assert_eq!(super::filtered_deleted_keys(&items).len(), 1);
+        assert!(routed_message_keys(&items).is_empty());
+        apply_item_routing_policy(
+            &mut items,
+            ItemRoutingPolicy {
+                include_deleted: true,
+                ..email
+            },
+        );
+        assert!(super::filtered_deleted_keys(&items).is_empty());
+        assert_eq!(routed_message_keys(&items).len(), 1);
     }
 
     #[test]

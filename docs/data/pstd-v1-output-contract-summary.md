@@ -157,21 +157,31 @@ accepted only when the EntryID's provider UID equals the store's `PidTagRecordKe
 its NID is a normal folder. That folder has `folder_role: "deleted_items"`; a folder
 name is never used, so a localized name such as `Éléments supprimés` is found too.
 Folder envelopes in that subtree, and normal messages in it, have
-`visibility: "deleted"` in `items.jsonl`; associated items stay `associated`. Under a
-`-t` item-type filter a deleted item routes as `filtered_deleted` unless
-`--include-deleted` is set. Canonical records are never dropped. This is logical
-Deleted Items membership, not recovery of physically deleted PST records. When the
-store's EntryID cannot be trusted, nothing is marked deleted and an info diagnostic
+`visibility: "deleted"` in `items.jsonl`; associated items stay `associated`. Unless
+`--include-deleted` is set, a deleted item's `routing_status` is `filtered_deleted`
+whatever the `-t` filter, and named output profiles (EML, mbox, vCard, iCalendar and
+the rest) do not write it. Canonical `data/*.jsonl` records are never dropped. This is
+logical Deleted Items membership, not recovery of physically deleted PST records. A
+folder recorded twice, or below one, is never marked deleted. When the store's
+EntryID cannot be trusted, nothing is marked deleted and an info diagnostic
 (`wastebasket_unverified` or `wastebasket_folder_not_decoded`) says why.
 
-Each `item_routing_counts.jsonl` row adds `associated_item_count`,
-`deleted_item_count` and `count_status`, which compares distinct decoded source nodes
-with the folder's own counts:
+This differs from readpst on purpose. readpst 0.6.76 skips, without `-D`, any folder
+whose display name case-insensitively equals `Deleted Items`, with its subtree (read
+from its source, not run). So readpst writes a localized wastebasket such as
+`Éléments supprimés`, which PSTD skips, and skips a user folder named `Deleted Items`
+that is not the store's wastebasket, which PSTD writes.
+
+Each `item_routing_counts.jsonl` row adds `associated_item_count` and
+`deleted_item_count`, which count envelopes like `item_count`, and `count_status`,
+which compares distinct decoded source nodes with the folder's own counts. The
+synthetic root's `child_folder_count` counts every discovered folder:
 
 ```text
 counts_reconciled; content=matched; associated=matched
 counts_partially_reconciled; content=matched; associated=source_unavailable
 counts_differ; content=matched; associated=source_228_decoded_0
+counts_unavailable; content=source_unavailable; associated=source_unavailable
 not_applicable_root | not_applicable_search_folder | not_applicable_no_folder_record
 ```
 

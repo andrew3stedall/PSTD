@@ -79,7 +79,8 @@ fn the_store_wastebasket_is_deleted_items_in_any_language() {
             .find(|item| item["envelope_key"] == deleted[0]["folder_key"])
             .expect("folder envelope");
         assert_eq!(envelope["visibility"], "deleted", "{fixture}");
-        // No fixture holds items in Deleted Items, so nothing else is deleted.
+        // No upstream fixture holds items in Deleted Items, so nothing else
+        // is deleted; tests/synthetic_pst.rs covers a populated one.
         assert_eq!(
             items
                 .iter()
@@ -114,7 +115,9 @@ fn folder_counts_reconcile_with_decoded_items() {
                 .find(|count| &count["folder_key"] == key)
                 .expect("count row per folder");
             let status = count["count_status"].as_str().unwrap();
-            if folder["folder_path"] == "/Top of Outlook data file/Inbox" {
+            if fixture.ends_with("tika-various-body-types.pst")
+                && folder["folder_path"] == "/Top of Outlook data file/Inbox"
+            {
                 continue; // see a_source_count_that_decoding_cannot_explain_is_reported
             }
             assert!(

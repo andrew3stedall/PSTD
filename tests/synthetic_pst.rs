@@ -595,3 +595,46 @@ fn direct_export_reuses_attachment_files_across_messages() {
         paths.len()
     );
 }
+
+#[test]
+fn deleted_items_come_from_the_store_wastebasket_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, manifest) = generate(dir.path(), "mailbox.pst");
+    let extraction = extract(&input, &dir.path().join("out"));
+    let items: HashMap<String, Value> = extraction
+        .rows("items")
+        .into_iter()
+        .filter(|row| row["record_kind"] == "item")
+        .map(|row| (text(&row["source"], "node_id"), row))
+        .collect();
+    for expected in &manifest.messages {
+        let node = format!("node_{:x}", expected.node_id);
+        let item = items
+            .get(&node)
+            .unwrap_or_else(|| panic!("{node}: no item envelope"));
+        assert_eq!(
+            item["visibility"] == "deleted",
+            expected.deleted,
+            "{node}: {item}"
+        );
+        if expected.deleted {
+            assert_eq!(item["routing_status"], "filtered_deleted", "{node}");
+        }
+    }
+    let deleted = manifest.messages.iter().filter(|m| m.deleted).count() as u64;
+    assert!(deleted > 0);
+    let counts = extraction.rows("item_routing_counts");
+    let deleted_rows: Vec<&Value> = counts
+        .iter()
+        .filter(|row| row["deleted_item_count"].as_u64() != Some(0))
+        .collect();
+    assert_eq!(deleted_rows.len(), 1, "one Deleted Items folder");
+    assert_eq!(deleted_rows[0]["deleted_item_count"], deleted);
+    let folders = extraction.rows("folders");
+    let wastebasket: Vec<&Value> = folders
+        .iter()
+        .filter(|row| row["folder_role"] == "deleted_items")
+        .collect();
+    assert_eq!(wastebasket.len(), 1);
+    assert_eq!(deleted_rows[0]["folder_key"], wastebasket[0]["folder_key"]);
+}

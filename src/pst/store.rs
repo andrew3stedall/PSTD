@@ -14,6 +14,7 @@ use crate::pst::property_context::{PropertyContext, UNRESOLVED_REFERENCE_STATUS}
 use crate::pst::reader::PstByteReader;
 
 pub const NID_MESSAGE_STORE: u64 = 0x21;
+const NID_ROOT_FOLDER: u64 = 0x122;
 const PID_TAG_RECORD_KEY: u32 = 0x0ff9_0102;
 const PID_TAG_IPM_WASTEBASKET_ENTRY_ID: u32 = 0x35e3_0102;
 /// rgbFlags (4), the provider UID (16) and the NID (4) ([MS-PST] 2.4.3.2).
@@ -99,8 +100,13 @@ pub fn wastebasket_from_store(store: &PropertyContext) -> Wastebasket {
     let node = NodeId(u64::from(u32::from_le_bytes(
         entry_id[20..24].try_into().expect("4 bytes"),
     )));
-    if folder_node_type(node) != Some(FolderNodeType::NormalFolder) {
+    if folder_node_type(node) != Some(FolderNodeType::NormalFolder) || node.0 >> 5 == 0 {
         return Wastebasket::Rejected("entry_id_not_a_normal_folder");
+    }
+    // Every folder descends from the root folder, so naming it would mark the
+    // whole store deleted.
+    if node.0 == NID_ROOT_FOLDER {
+        return Wastebasket::Rejected("entry_id_root_folder");
     }
     Wastebasket::Folder(node)
 }
@@ -173,13 +179,18 @@ mod tests {
             with(entry_id([0; 4], [8; 16], 0x8062)),
             Wastebasket::Rejected("provider_uid_mismatch")
         );
-        // A message NID, and a search folder, are not a wastebasket.
-        for nid in [0x200024, 0x8063] {
+        // A message NID, a search folder and a zero-index NID are not a
+        // wastebasket.
+        for nid in [0x200024, 0x8063, 0x02] {
             assert_eq!(
                 with(entry_id([0; 4], UID, nid)),
                 Wastebasket::Rejected("entry_id_not_a_normal_folder")
             );
         }
+        assert_eq!(
+            with(entry_id([0; 4], UID, 0x122)),
+            Wastebasket::Rejected("entry_id_root_folder")
+        );
         assert_eq!(
             wastebasket_from_store(&store(&[(
                 PID_TAG_IPM_WASTEBASKET_ENTRY_ID,
