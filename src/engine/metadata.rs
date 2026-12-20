@@ -550,7 +550,7 @@ fn extract_metadata_with_limits(
                     run_id,
                     "wastebasket_folder_ambiguous",
                     format!(
-                        "The store names {identity} as Deleted Items, but more than one decoded folder has that node, so no item is marked deleted."
+                        "The store names {identity} as Deleted Items, but that folder node is recorded more than once, so no item is marked deleted."
                     ),
                 )),
                 (None, _) => issues.push(StatusRecord::info(
@@ -1286,12 +1286,22 @@ fn extract_metadata_with_limits(
     );
     mark_embedded_deleted(
         &mut items,
-        embedded_graph.iter().filter_map(|edge| {
-            Some((
-                edge.parent_message_key.as_str(),
-                edge.child_message_key.as_deref()?,
-            ))
-        }),
+        // Only edges whose child has one owner: an ambiguous child is never
+        // marked deleted on another parent's behalf.
+        embedded_graph
+            .iter()
+            .filter(|edge| {
+                matches!(
+                    edge.resolution_status.as_str(),
+                    "child_message_resolved" | "child_non_email_item"
+                )
+            })
+            .filter_map(|edge| {
+                Some((
+                    edge.parent_message_key.as_str(),
+                    edge.child_message_key.as_deref()?,
+                ))
+            }),
     );
     let item_routing_counts = build_item_routing_counts(&folders, &items);
     // First payload per key wins, matching the previous linear searches.
