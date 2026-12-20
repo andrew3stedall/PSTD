@@ -8,7 +8,10 @@ use crate::pst::mapi::{
     PR_INTERNET_CPID, PR_MESSAGE_CODEPAGE,
 };
 
-const PQ10_TRAVERSAL_STATUS_TAG: u32 = 0xffff_fffe;
+/// A synthetic row recording how the PC was traversed, not a source property.
+pub(crate) const PQ10_TRAVERSAL_STATUS_TAG: u32 = 0xffff_fffe;
+/// Status of a value whose HNID could not be resolved to bytes.
+pub(crate) const UNRESOLVED_REFERENCE_STATUS: &str = "property_value_reference_unresolved";
 const PQ10_TRAVERSAL_STATUS_PREFIX: &str = "pq10_traversal=";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -213,7 +216,7 @@ fn project_value(
         status: String::new(),
     };
     if entry.unresolved_hnid.is_some() {
-        value.status = "property_value_reference_unresolved".into();
+        value.status = UNRESOLVED_REFERENCE_STATUS.into();
         value.raw = entry.value.into_owned();
     } else if def.value_type == MapiValueType::Binary && tag != PR_ATTACH_DATA_OBJ {
         value.decoded = Some(MapiValue::Binary(entry.value.into_owned()));
@@ -352,7 +355,7 @@ impl PropertyContext {
                             .unwrap_or_else(|| format!("unknown_0x{:08x}", interpreted.tag)),
                         raw,
                         decoded: None,
-                        status: "property_value_reference_unresolved".to_string(),
+                        status: UNRESOLVED_REFERENCE_STATUS.to_string(),
                     },
                 );
                 continue;

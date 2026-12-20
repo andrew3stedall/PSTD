@@ -1,0 +1,155 @@
+//! Canonical property evidence decodes every property by its tag's datatype,
+//! independent of PSTD's selected property registry (#601).
+
+use std::io::Read;
+use std::path::Path;
+
+use serde_json::{json, Value};
+
+fn property_evidence(input: &Path) -> Vec<Value> {
+    let output = tempfile::tempdir().expect("output directory");
+    let config = pstd::config::ExtractConfig {
+        input: input.to_path_buf(),
+        output: output.path().to_path_buf(),
+        overwrite: true,
+        manifest_only: false,
+        archive_format: "tar".to_string(),
+        data_format: "jsonl".to_string(),
+        tar_shard_size_mb: 1024,
+        progress: "none".to_string(),
+        log_level: "info".to_string(),
+        profile: "balanced".to_string(),
+        readpst: Default::default(),
+    };
+    pstd::engine::runner::run_extract(config).expect("extraction succeeds");
+    let mut rows = Vec::new();
+    let mut shards: Vec<_> = std::fs::read_dir(output.path().join("archives"))
+        .expect("archives directory")
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    shards.sort();
+    for shard in shards {
+        let mut archive = tar::Archive::new(std::fs::File::open(shard).expect("shard opens"));
+        for entry in archive.entries().expect("tar entries") {
+            let mut entry = entry.expect("tar entry");
+            if entry.path().expect("path").to_string_lossy() != "data/evidence.jsonl" {
+                continue;
+            }
+            let mut text = String::new();
+            entry.read_to_string(&mut text).expect("utf-8 jsonl");
+            rows.extend(
+                text.lines()
+                    .map(|line| serde_json::from_str::<Value>(line).expect("json row")),
+            );
+        }
+    }
+    rows.retain(|row| row["evidence_kind"] == "property");
+    // Only the synthetic traversal status row lacks a property identity.
+    let (source, synthetic): (Vec<Value>, Vec<Value>) = rows
+        .into_iter()
+        .partition(|row| row.get("property_id").is_some());
+    assert!(synthetic
+        .iter()
+        .all(|row| row["property_tag"] == 0xffff_fffeu32));
+    source
+}
+
+#[test]
+fn unregistered_properties_receive_typed_values_from_their_tag() {
+    let rows = property_evidence(Path::new("tests/fixtures/pst/sample.pst"));
+    assert!(!rows.is_empty());
+    for row in &rows {
+        assert!(row["property_type"].as_str().is_some(), "{row}");
+        assert_eq!(row["decode_status"], "decoded", "{row}");
+        assert!(row["decoded_value"]["kind"].is_string(), "{row}");
+    }
+    let unregistered: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row.get("property_name").is_none())
+        .collect();
+    assert_eq!(unregistered.len(), 16);
+
+    let value = |id: &str| {
+        rows.iter()
+            .find(|row| row["property_id"] == id)
+            .unwrap_or_else(|| panic!("property {id} present"))
+    };
+    // An unregistered ID keeps its integer type.
+    assert!(value("0x340d").get("property_name").is_none());
+    assert_eq!(value("0x340d")["property_type"], "PtypInteger32");
+    assert_eq!(
+        value("0x340d")["decoded_value"],
+        json!({"kind": "integer32", "value": 3705})
+    );
+    assert_eq!(
+        value("0x0e04")["decoded_value"],
+        json!({"kind": "string", "value": "Recipient 1;Recipient 2"})
+    );
+    // A named-property range ID is still decoded by type.
+    assert_eq!(value("0x8023")["property_type"], "PtypBoolean");
+    assert_eq!(
+        value("0x8023")["decoded_value"],
+        json!({"kind": "boolean", "value": false})
+    );
+    // Binary payloads are referenced by size; raw hex stays authoritative.
+    assert_eq!(
+        value("0x0c19")["decoded_value"],
+        json!({"kind": "binary", "value": {"size_bytes": 98}})
+    );
+    assert_eq!(value("0x0c19")["raw_size_bytes"], 98);
+
+    let ids: Vec<&str> = rows
+        .iter()
+        .filter(|row| row["owner_key"] == rows[0]["owner_key"])
+        .map(|row| row["property_id"].as_str().unwrap())
+        .collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    assert_eq!(ids, sorted, "property evidence is ordered by tag");
+}
+
+#[test]
+fn unresolved_references_are_distinguished_from_decode_failures() {
+    let rows = property_evidence(Path::new("tests/fixtures/upstream/tika-testPST.pst"));
+    let unresolved: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["decode_status"] == "hnid_unresolved")
+        .collect();
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(
+        unresolved[0]["status"],
+        "property_value_reference_unresolved"
+    );
+    assert!(unresolved[0].get("decoded_value").is_none());
+    assert!(rows
+        .iter()
+        .filter(|row| row["decode_status"] != "hnid_unresolved")
+        .all(|row| row["decode_status"] == "decoded"));
+}
+
+#[test]
+fn every_upstream_fixture_property_has_a_type_and_an_explicit_status() {
+    for fixture in [
+        "tests/fixtures/pst/sample.pst",
+        "tests/fixtures/upstream/tika-testPST.pst",
+        "tests/fixtures/upstream/tika-various-body-types.pst",
+        "tests/fixtures/upstream/java-libpst-dist-list.pst",
+    ] {
+        let rows = property_evidence(Path::new(fixture));
+        assert!(!rows.is_empty(), "{fixture}");
+        for row in &rows {
+            assert!(row["property_type"].as_str().is_some(), "{fixture}: {row}");
+            let status = row["decode_status"].as_str().expect("decode_status");
+            assert_eq!(
+                row.get("decoded_value").is_some(),
+                status == "decoded" || status == "decoded_lossy",
+                "{fixture}: {row}"
+            );
+            // A known datatype is never reported as a suspicious key.
+            assert!(
+                !row["status"].as_str().unwrap().contains("suspicious"),
+                "{fixture}: {row}"
+            );
+        }
+    }
+}

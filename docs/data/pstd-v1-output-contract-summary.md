@@ -75,6 +75,7 @@ data/
   attachment_text.jsonl (when `--attachment-text office-pdf` is enabled)
   cid_references.jsonl
   selected_mapi_properties.jsonl
+  evidence.jsonl
 
 bodies/
   <message-key>.txt
@@ -143,6 +144,55 @@ attachment references so a consumer can retrieve or materialize them independent
 
 The public `pstd::output::reconstruction::reconstruct_email` helper accepts one row
 and separately retrieved attachment payloads and returns deterministic EML bytes.
+
+### Property evidence
+
+`data/evidence.jsonl` keeps one `evidence_kind=property` row per source property of
+each top-level message, ordered by tag, with `raw_size_bytes`, `raw_sha256` and up to
+64 KiB of `raw_bytes_hex`. Embedded child messages do not yet have property rows.
+Each property row also carries:
+
+```text
+property_id      0x8005
+property_type    PtypString | PtypMultipleTime | ... (from the tag's low 16 bits)
+property_name    PSTD's semantic name; absent when PSTD has none
+decoded_value    {"kind": "<kind>", "value": ...}; absent unless decode_status is
+                 decoded or decoded_lossy
+decode_status    see below
+```
+
+Decoding depends only on the datatype, never on whether PSTD knows the property.
+Value shapes by `kind`:
+
+| kind | value |
+|---|---|
+| `integer16`, `integer32`, `integer64`, `error_code` | integer |
+| `floating32`, `floating64`, `floating_time` | finite number (`floating_time` is days since 1899-12-30) |
+| `currency` | exact decimal string with four places, e.g. `"-12.5000"` |
+| `boolean` | `true` or `false` |
+| `string` | text; covers both String8 (decoded with the message's code page) and Unicode |
+| `time` | `{"filetime": <ticks>, "utc": "<RFC 3339>" or null after year 9999}` |
+| `guid` | registry form, e.g. `"00062008-0000-0000-c000-000000000046"` |
+| `binary` | `{"size_bytes": n}`; the bytes are in `raw_bytes_hex`, which holds only the first 64 KiB of a larger value |
+| `object` | `{"nid": n}` plus `size_bytes` when an 8-byte descriptor was read |
+| `multiple_<kind>` | array in source order; `multiple_binary` elements are hex |
+
+`decode_status` values:
+
+| status | meaning |
+|---|---|
+| `decoded` | `decoded_value` is exact |
+| `decoded_lossy` | text had malformed bytes or content after a NUL; raw bytes are exact |
+| `hnid_unresolved` | the value's reference could not be resolved to bytes |
+| `malformed_length` | wrong byte length for the type |
+| `malformed_multi_value` | inconsistent multi-value count, offsets or trailing bytes |
+| `multi_value_limit_exceeded` | well-formed, but more than 65,536 elements (evidence rows report `exceeds_evidence_limit` first) |
+| `invalid_value` | a Boolean byte other than 0 or 1 |
+| `non_finite_float` | NaN or infinity |
+| `object_descriptor_unresolved` | an object slot holds an unread heap ID |
+| `exceeds_evidence_limit` | a string or multi-valued value over 64 KiB; only the raw prefix is kept |
+| `opaque_type_raw_only` | ServerId, Restriction, RuleAction, Unspecified or Null |
+| `unsupported_type_raw_only` | not a MAPI datatype |
 
 ### Attachments
 

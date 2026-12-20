@@ -106,26 +106,6 @@ pub const PR_ATTACH_CONTENT_ID_A: u32 = 0x3712_001e;
 pub const PR_ATTACH_SIZE: u32 = 0x0e20_0003;
 pub const PR_ATTACHMENT_HIDDEN: u32 = 0x7ffe_000b;
 
-const KNOWN_VALUE_TYPE_CODES: &[u16] = &[
-    0x0002, // PtypInteger16
-    0x0003, // PtypInteger32
-    0x0005, // PtypFloating64
-    0x000b, // PtypBoolean
-    0x000d, // PtypObject
-    0x0014, // PtypInteger64
-    0x001e, // PtypString8
-    0x001f, // PtypString
-    0x0040, // PtypTime
-    0x0048, // PtypGuid
-    0x0102, // PtypBinary
-    0x1002, // PtypMultipleInteger16
-    0x1003, // PtypMultipleInteger32
-    0x101e, // PtypMultipleString8
-    0x101f, // PtypMultipleString
-    0x1040, // PtypMultipleTime
-    0x1102, // PtypMultipleBinary
-];
-
 pub const SELECTED_PROPERTIES: &[MapiPropertyDef] = &[
     MapiPropertyDef {
         tag: PR_SUBJECT,
@@ -475,8 +455,14 @@ pub fn property_value_type_code(tag: u32) -> u16 {
     (tag & 0xffff) as u16
 }
 
+/// Every [MS-OXCDATA] datatype a stored property can carry counts as known,
+/// whether or not PSTD has a name for the property.
 pub fn has_known_value_type(tag: u32) -> bool {
-    KNOWN_VALUE_TYPE_CODES.contains(&property_value_type_code(tag))
+    use crate::pst::mapi_types::PropertyType;
+    !matches!(
+        PropertyType::from_tag(tag),
+        PropertyType::Unsupported(_) | PropertyType::Unspecified | PropertyType::Null
+    )
 }
 
 pub fn byte_swapped_tag(tag: u32) -> u32 {
@@ -771,20 +757,38 @@ pub fn decode_value_with_fallback(
 /// Decode a NUL-terminated legacy String8 value and report whether the selected
 /// codec had to replace malformed input. Raw bytes remain available in the
 /// owning property record when `had_errors` is true.
+///
+/// Selected properties keep this long-standing behaviour, including the codec's
+/// byte-order-mark handling, because routing and output depend on it.
 pub fn decode_string8_with_status(raw: &[u8], fallback_charset: Option<&str>) -> (String, bool) {
+    decode_string8(raw, fallback_charset, false)
+}
+
+/// Decode a String8 value strictly in the resolved code page for typed
+/// evidence: only that encoding's own byte-order mark is removed, another
+/// encoding's mark is data, and non-NUL bytes after the terminator make it lossy.
+pub fn decode_string8_exact(raw: &[u8], fallback_charset: Option<&str>) -> (String, bool) {
+    let nul_index = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+    let trailing = raw[nul_index..].iter().any(|byte| *byte != 0);
+    let (text, had_errors) = decode_string8(raw, fallback_charset, true);
+    (text, had_errors || trailing)
+}
+
+fn decode_string8(raw: &[u8], fallback_charset: Option<&str>, exact: bool) -> (String, bool) {
     let nul_index = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
     let raw = &raw[..nul_index];
+    let decode = |encoding| decode_with_encoding(encoding, raw, exact);
 
     match fallback_charset.and_then(canonical_fallback_charset) {
-        Some("utf-8") => decode_with_encoding(UTF_8, raw),
+        Some("utf-8") => decode(UTF_8),
         Some("windows-1252") => (
             raw.iter().map(|byte| windows_1252_char(*byte)).collect(),
             false,
         ),
-        Some("shift-jis") => decode_with_encoding(SHIFT_JIS, raw),
-        Some("gbk") => decode_with_encoding(GBK, raw),
-        Some("euc-kr") => decode_with_encoding(EUC_KR, raw),
-        Some("big5") => decode_with_encoding(BIG5, raw),
+        Some("shift-jis") => decode(SHIFT_JIS),
+        Some("gbk") => decode(GBK),
+        Some("euc-kr") => decode(EUC_KR),
+        Some("big5") => decode(BIG5),
         _ => {
             // String8 is a byte-oriented MAPI value. The parser's documented
             // default charset is ISO-8859-1, whose code points map one-to-one
@@ -794,9 +798,19 @@ pub fn decode_string8_with_status(raw: &[u8], fallback_charset: Option<&str>) ->
     }
 }
 
-fn decode_with_encoding(encoding: &'static encoding_rs::Encoding, raw: &[u8]) -> (String, bool) {
-    let (decoded, _, had_errors) = encoding.decode(raw);
-    (decoded.into_owned(), had_errors)
+fn decode_with_encoding(
+    encoding: &'static encoding_rs::Encoding,
+    raw: &[u8],
+    exact: bool,
+) -> (String, bool) {
+    if exact {
+        // Strip only this encoding's own byte-order mark; never sniff another.
+        let (decoded, had_errors) = encoding.decode_with_bom_removal(raw);
+        (decoded.into_owned(), had_errors)
+    } else {
+        let (decoded, _, had_errors) = encoding.decode(raw);
+        (decoded.into_owned(), had_errors)
+    }
 }
 
 fn windows_1252_char(byte: u8) -> char {

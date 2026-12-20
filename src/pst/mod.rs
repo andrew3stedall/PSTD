@@ -25,6 +25,7 @@ pub mod limits;
 pub mod logical;
 pub mod lookup_index;
 pub mod mapi;
+pub mod mapi_types;
 pub mod message_metadata;
 pub mod message_ownership;
 pub mod message_table;
