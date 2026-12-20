@@ -9,8 +9,8 @@ Updated: 2026-12-20
 - Branch: `t3/absent-words-684`
 - PR: not opened
 - Base: `11ba746`
-- Latest durable implementation commit: none yet
-- Validation state: unverified
+- Latest durable implementation commit: `19ecbd7` (mailrt02), then bench queries
+- Validation state: focused-green (cargo test, clippy, acceptance.py)
 
 ## Scope
 
@@ -47,7 +47,15 @@ filters (`mailrt02`) and lazily read routing checksum tables. Seed more absent-w
 
 ## Focused validation
 
-- NOT RUN yet.
+- PASS: `cargo test --release`, clippy, `python3 tests/acceptance.py` (24 tests).
+- Reference hits of all 380 bench queries with `main` on the #683 indexes are in the scratchpad
+  (`ref-1m.out`, `ref-15m.out`); first 300 digests `f77e0524`/`13cf935a`, all 380
+  `5fc0da52` (1M) / `7736b82e` (15M).
+- 1M rebuilt twice from `~/pstd-683-1m/input`: manifest `f1980d25…` both times, at
+  `~/pstd-684-1m-a`. All 380 queries return the same hits. The largest `miss` went from 10.2 to
+  0.4 MiB and the largest `miss_word` from 10.4 to 0.9 MiB. Index 4,608,070,023 bytes (+1.4%);
+  routing 149.9 MB against 86.1 MB.
+- Before (main, #683 15M): `miss` body 2.6/8.7/91.4 MiB, `miss_word` 1.9/5.0/94.2 MiB.
 
 ## Blockers / unresolved evidence
 
@@ -55,6 +63,6 @@ filters (`mailrt02`) and lazily read routing checksum tables. Seed more absent-w
 
 ## Next exact change
 
-Implement `mailrt02` in `routing.rs`: seeded bucket, per-slot mask, words at 6 per bucket with
-k=5, seed stored in the footer, checksum table pages read lazily and counted through
-`Reads::table_page`.
+Rebuild 15M with `scale_rehearsal.py` (input about 90 GB plus an index of about 70 GB; it needs
+disk space freed first), then run `service_load.py` at 1M (`~/pstd-684-1m-a`, `f1980d25…`)
+and at 15M. Then update FORMAT.md (mailrt02) and search-service-load.md.
