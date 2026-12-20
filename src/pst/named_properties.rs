@@ -220,7 +220,8 @@ impl NameToIdMap {
                         if is_property_context_heap(&loaded.payload.bytes) => {}
                     _ => return Self::malformed("property_context_traversal_unstructured"),
                 }
-                Self::from_property_context(&loaded.properties)
+                // The parsed context, without the synthetic traversal row.
+                Self::from_property_context(&loaded.property_report.context)
             }
             Err(_) => Self::malformed("property_context_unreadable"),
         }

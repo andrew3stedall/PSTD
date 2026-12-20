@@ -122,7 +122,7 @@ pub fn property_failure_record(
     )
 }
 
-/// One run-level row saying whether and how this PST's Name-to-ID map was read.
+/// One row per PST saying whether and how this PST's Name-to-ID map was read.
 pub fn name_to_id_map_record(pst_id: &str, names: &NameToIdMap) -> EvidenceRecord {
     evidence_record(
         pst_id,
