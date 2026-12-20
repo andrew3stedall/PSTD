@@ -193,7 +193,7 @@ The stable identity is the property set with the LID or name, never the local ID
 full identity without one. A string name stored without a GUID, which [MS-PST]
 permits, has no `property_set`. A local ID that two entries claim differently, or
 that an unreadable entry also claims, is `ambiguous_local_id`. One
-`evidence_kind=name_to_id_map` row per run records whether the map was absent,
+`evidence_kind=name_to_id_map` row per PST records whether the map was absent,
 malformed (for example duplicate map nodes, repeated keys, or a declared stream that
 cannot be read), or loaded, with entry and skip counts.
 

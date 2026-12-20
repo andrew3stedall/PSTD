@@ -13,7 +13,7 @@
 //! Decoding does not depend on [`known_named_property`]: a custom property set
 //! or name keeps its full identity even when PSTD has no name for it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::pst::bbt::BbtIndex;
 use crate::pst::limits::ParserLimits;
@@ -27,6 +27,7 @@ pub const NID_NAME_TO_ID_MAP: u64 = 0x61;
 const PID_TAG_NAMEID_STREAM_GUID: u32 = 0x0002_0102;
 const PID_TAG_NAMEID_STREAM_ENTRY: u32 = 0x0003_0102;
 const PID_TAG_NAMEID_STREAM_STRING: u32 = 0x0004_0102;
+const PTYP_BINARY: u32 = 0x0102;
 const FIRST_NAMED_PROPERTY_ID: u32 = 0x8000;
 /// Local IDs run from 0x8000 to 0xfffe, so no map holds more entries.
 const MAX_ENTRIES: usize = 0x7fff;
@@ -50,8 +51,9 @@ pub const PS_INTERNET_HEADERS: &str = "00020386-0000-0000-c000-000000000046";
 #[serde(rename_all = "snake_case")]
 pub enum NamedKind {
     Lid(u32),
-    /// Compared exactly. MS-OXPROPS treats `PS_INTERNET_HEADERS` names as
-    /// case-insensitive, so a lookup of such a name must normalise first.
+    /// Compared exactly, in the spelling the PST stores. MS-OXPROPS treats
+    /// `PS_INTERNET_HEADERS` names as case-insensitive, so a reverse lookup
+    /// of such a name must match case-insensitively against stored names.
     Name(String),
 }
 
@@ -184,6 +186,11 @@ impl NameToIdMap {
             {
                 Self::malformed("property_context_keys_not_unique")
             }
+            // Only a structurally read heap is trusted; an unreadable data
+            // tree yields an empty context that must not look like an empty map.
+            Ok(loaded) if !loaded.report.status.contains("traversal=heap_bth") => {
+                Self::malformed("property_context_traversal_unstructured")
+            }
             Ok(loaded) => Self::from_property_context(&loaded.properties),
             Err(_) => Self::malformed("property_context_unreadable"),
         }
@@ -193,6 +200,20 @@ impl NameToIdMap {
     /// its bucket count is a valid empty map; a stream that is declared but
     /// cannot be read makes the map malformed rather than empty.
     pub fn from_property_context(context: &PropertyContext) -> Self {
+        // A PC key is the 16-bit property ID; the type lives in the record.
+        // Two records for one ID, or a stream ID with another type, cannot
+        // be trusted to say which declaration is the stream.
+        let ids: HashSet<u32> = context.values.keys().map(|tag| tag >> 16).collect();
+        if ids.len() != context.values.len() {
+            return Self::malformed("property_ids_not_unique");
+        }
+        if context
+            .values
+            .keys()
+            .any(|tag| matches!(tag >> 16, 0x0002..=0x0004) && tag & 0xffff != PTYP_BINARY)
+        {
+            return Self::malformed("stream_type");
+        }
         let tags = [
             PID_TAG_NAMEID_STREAM_GUID,
             PID_TAG_NAMEID_STREAM_ENTRY,
@@ -243,12 +264,18 @@ impl NameToIdMap {
             .take(MAX_STREAM_GUIDS)
             .map(|chunk| guid_string(*chunk))
             .collect();
-        let names = StringStream::new(strings);
+        let records = entries.as_chunks::<8>().0;
+        let requested = records
+            .iter()
+            .filter(|record| record[4] & 1 == 1)
+            .map(|record| u32::from_le_bytes(record[0..4].try_into().expect("4 bytes")) as usize)
+            .collect();
+        let names = StringStream::new(strings, requested);
         // `None` marks a claim by an entry that could not be read.
         let mut claims: HashMap<u16, Vec<Option<NamedPropertyKey>>> = HashMap::new();
         let mut skipped = 0usize;
         let mut count = 0usize;
-        for record in entries.as_chunks::<8>().0 {
+        for record in records {
             count += 1;
             let property_id = u32::from_le_bytes(record[0..4].try_into().expect("4 bytes"));
             let flags = u16::from_le_bytes([record[4], record[5]]);
@@ -373,15 +400,19 @@ const MAX_NAME_BYTES: usize = 1024;
 /// produce a plausible-looking name.
 struct StringStream<'a> {
     bytes: &'a [u8],
-    starts: std::collections::HashSet<usize>,
+    starts: HashSet<usize>,
 }
 
 impl<'a> StringStream<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        let mut starts = std::collections::HashSet::new();
+    /// Walk the records, keeping only the starts some entry asks for, so the
+    /// index is bounded by the entry count rather than the stream size.
+    fn new(bytes: &'a [u8], mut requested: HashSet<usize>) -> Self {
+        let last = requested.iter().copied().max();
+        let mut starts = HashSet::with_capacity(requested.len());
         let mut offset = 0usize;
-        while let Some(len) = bytes
-            .get(offset..offset.saturating_add(4))
+        while let Some(len) = last
+            .filter(|last| offset <= *last)
+            .and_then(|_| bytes.get(offset..offset.saturating_add(4)))
             .and_then(|b| b.try_into().ok())
             .map(|b| u32::from_le_bytes(b) as usize)
         {
@@ -391,7 +422,9 @@ impl<'a> StringStream<'a> {
             else {
                 break;
             };
-            starts.insert(offset);
+            if requested.remove(&offset) {
+                starts.insert(offset);
+            }
             offset = end.next_multiple_of(4);
         }
         Self { bytes, starts }
@@ -833,6 +866,16 @@ pub(crate) mod tests {
         let guids_without_entries = context(&[(PID_TAG_NAMEID_STREAM_GUID, &[0; 16], "ok")]);
         let map = NameToIdMap::from_property_context(&guids_without_entries);
         assert!(map.status.contains("entry_stream_missing"));
+        // One property ID declared twice, or a stream ID with another type.
+        let twice = context(&[
+            (PID_TAG_NAMEID_STREAM_ENTRY, &entries, "ok"),
+            (0x0003_0003, &[0; 4], "ok"),
+        ]);
+        let map = NameToIdMap::from_property_context(&twice);
+        assert!(map.status.contains("property_ids_not_unique"));
+        let mistyped = context(&[(0x0003_0003, &[0; 4], "ok")]);
+        let map = NameToIdMap::from_property_context(&mistyped);
+        assert!(map.status.contains("stream_type"));
         let loaded = NameToIdMap::from_property_context(&context(&[(
             PID_TAG_NAMEID_STREAM_ENTRY,
             &entries,

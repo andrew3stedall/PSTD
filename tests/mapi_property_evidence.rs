@@ -155,9 +155,12 @@ fn every_upstream_fixture_property_has_a_type_and_an_explicit_status() {
                 !row["status"].as_str().unwrap().contains("suspicious"),
                 "{fixture}: {row}"
             );
-            // Every named property resolves through the fixture's own map.
-            if let Some(named) = row.get("named_property") {
-                assert_eq!(named["status"], "resolved", "{fixture}: {row}");
+            // Every named-range property resolves through the fixture's own map.
+            if row["property_id"].as_str().unwrap() >= "0x8000" {
+                assert_eq!(
+                    row["named_property"]["status"], "resolved",
+                    "{fixture}: {row}"
+                );
             }
         }
     }
