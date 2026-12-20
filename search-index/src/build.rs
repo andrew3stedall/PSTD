@@ -1315,7 +1315,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
     })
 }
 
-/// Builds and publishes `mailrt01` routing packs in groups of up to `ROUTING_GROUP` parts.
+/// Builds and publishes `mailrt02` routing packs in groups of up to `ROUTING_GROUP` parts.
 /// Skips single-part groups so tiny deltas avoid an extra pack fsync.
 pub fn write_routing_packs(
     store: &Store,
@@ -1332,7 +1332,8 @@ pub fn write_routing_packs(
         .chunks(ROUTING_GROUP)
         .zip(saved.chunks(ROUTING_GROUP))
     {
-        let finished = hash_store.build_group(hash_chunk, threads)?;
+        // Groups probe different buckets, so their false positives are independent.
+        let finished = hash_store.build_group(hash_chunk, idx_chunk[0] as u64, threads)?;
         let (digest, tmp) = std::thread::scope(|s| -> Res<(String, Temporary)> {
             let bytes = &finished.bytes;
             let h = s.spawn(|| hex(&sha256(bytes)));

@@ -124,7 +124,7 @@ impl Reads {
     }
 
     /// Counts page `t` of the checksum table of a pack once for each pack in a row.
-    fn table_page(&self, pack: u64, t: usize, bytes: u64) {
+    pub(crate) fn table_page(&self, pack: u64, t: usize, bytes: u64) {
         if self.table_pack.get() != pack {
             self.table_pack.set(pack);
             self.tables.set(0);
@@ -179,6 +179,11 @@ pub struct Pack {
 
 static PACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// A number for an opened pack that no other pack opened by the process has.
+pub(crate) fn next_pack_id() -> u64 {
+    PACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Pack {
     pub fn open(
         path: &Path,
@@ -221,7 +226,7 @@ impl Pack {
             table: (0..footer.table_crcs.len())
                 .map(|_| OnceLock::new())
                 .collect(),
-            id: PACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: next_pack_id(),
             footer,
             cache,
         })
