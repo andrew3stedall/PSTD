@@ -214,6 +214,26 @@ cannot be read), or loaded, with entry and skip counts.
 | `opaque_type_raw_only` | ServerId, Restriction, RuleAction, Unspecified or Null |
 | `unsupported_type_raw_only` | not a MAPI datatype |
 
+### Table evidence
+
+For each top-level message with a recipient table (subnode `0x692`) or attachment
+table (subnode `0x671`), `data/evidence.jsonl` has one `evidence_kind=table_context`
+row. Its `status` is either `table_parsed; rows=…; columns=…; cells=…;
+unresolved_cells=…; width_mismatch_cells=…` or `table_structure_unreadable;
+reason=…`. A table that cannot be read structurally gives only this row, never a
+partial set of cells.
+
+A parsed table then has one `evidence_kind=table_cell` row per cell that the row's
+cell-existence bitmap marks as set, in row then column order. A cell that is not set
+has no row, so a missing value is never shown as zero or empty. The `source_ref` ends
+`:row_<index>:row_id_0x<id>:column_0x<tag>`. Cell rows carry the same identity, typed
+value and `named_property` fields as property rows. Their `status` is one of these:
+
+- `cell_present`;
+- `cell_reference_unresolved`, with `decode_status=hnid_unresolved` and the stored
+  4-byte reference as raw bytes;
+- `cell_column_width_mismatch`, with `decode_status=malformed_length`.
+
 ### Attachments
 
 Attachment records should preserve known metadata even when payload bytes are unavailable, empty, unsupported, or deferred. Every attachment has a deterministic `attachment_key` and owning `message_key`. Raw extracted bytes remain files in TAR by default, or can be written beneath the extraction root with `--attachment-storage disk|both`. The root `attachments.jsonl` sidecar produced by disk mode links the ID to its materialized path; `pstd::output::attachment_store::retrieve_attachment_by_id` validates the ID, path, size, and SHA-256 before returning bytes. A method-`5` record may carry `embedded_message_key` to link a separately emitted child; that optional field does not imply that an EML payload exists at `archive_path`.

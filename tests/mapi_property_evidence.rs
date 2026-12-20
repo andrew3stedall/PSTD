@@ -237,3 +237,76 @@ fn named_properties_resolve_through_each_psts_own_map() {
         .unwrap()
         .starts_with("name_to_id_map_loaded; entries="));
 }
+
+/// Table Context evidence: one status row per table, one decoded row per set cell.
+#[test]
+fn table_cells_decode_by_column_type_and_match_recipient_rows() {
+    let input = Path::new("tests/fixtures/pst/sample.pst");
+    let rows = evidence(input);
+    let tables: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["evidence_kind"] == "table_context")
+        .collect();
+    assert_eq!(tables.len(), 1);
+    assert!(tables[0]["source_ref"]
+        .as_str()
+        .unwrap()
+        .ends_with(":subnode_0x692:recipient_table"));
+    assert_eq!(
+        tables[0]["status"],
+        "table_parsed; rows=4; columns=14; cells=32; unresolved_cells=0; width_mismatch_cells=0"
+    );
+    let cells: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["evidence_kind"] == "table_cell")
+        .collect();
+    // The existence bitmap leaves 24 of the 56 cells unset; they get no row.
+    assert_eq!(cells.len(), 32);
+    for cell in &cells {
+        assert_eq!(cell["status"], "cell_present", "{cell}");
+        assert_eq!(cell["decode_status"], "decoded", "{cell}");
+        assert!(cell["property_type"].is_string());
+    }
+    // Every row of the table has a recipient type cell; each table row is a recipient.
+    let recipient_types: Vec<&Value> = cells
+        .iter()
+        .copied()
+        .filter(|cell| cell["property_id"] == "0x0c15")
+        .collect();
+    assert_eq!(recipient_types.len(), 4);
+    assert!(recipient_types
+        .iter()
+        .all(|cell| cell["decoded_value"]["kind"] == "integer32"));
+    let display_names: Vec<&str> = cells
+        .iter()
+        .filter(|cell| cell["property_id"] == "0x3001")
+        .map(|cell| cell["decoded_value"]["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        display_names,
+        ["Recipient 1", "Recipient 2", "Recipient 3", "Recipient 4"]
+    );
+}
+
+#[test]
+fn attachment_table_cells_are_evidenced() {
+    let rows = evidence(Path::new(
+        "tests/fixtures/upstream/java-libpst-dist-list.pst",
+    ));
+    let table = rows
+        .iter()
+        .find(|row| row["evidence_kind"] == "table_context")
+        .expect("attachment table status row");
+    assert!(table["source_ref"]
+        .as_str()
+        .unwrap()
+        .ends_with(":subnode_0x671:attachment_table"));
+    assert!(table["status"]
+        .as_str()
+        .unwrap()
+        .starts_with("table_parsed; rows=2;"));
+    assert!(rows
+        .iter()
+        .filter(|row| row["evidence_kind"] == "table_cell")
+        .all(|row| row["decode_status"] == "decoded"));
+}

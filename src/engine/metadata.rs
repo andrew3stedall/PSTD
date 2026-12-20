@@ -715,6 +715,15 @@ fn extract_metadata_with_limits(
                         bbt: &bbt,
                         limits,
                     });
+                    if let (true, Some(source), Some(reference)) = (archive, tc_source, reference) {
+                        evidence.extend(message_table_evidence(
+                            &message.message_key,
+                            source,
+                            reference,
+                            selected_charset,
+                            &named_properties,
+                        ));
+                    }
                     let mut already_probed = false;
                     let mut message_property_has_attachments = message.has_attachments;
                     if !message_property_has_attachments {
@@ -2085,6 +2094,42 @@ fn base_manifest(
             issue_count: 0,
         },
     ]
+}
+
+/// Archive evidence for a message's recipient and attachment tables. An
+/// absent table has no rows; a present one gets a status row and its cells.
+fn message_table_evidence(
+    message_key: &str,
+    source: TcSource<'_>,
+    reference: &SubnodeReference,
+    charset: Option<&str>,
+    names: &NameToIdMap,
+) -> Vec<EvidenceRecord> {
+    let mut records = Vec::new();
+    for (table_nid, table_name) in [(0x692, "recipient_table"), (0x671, "attachment_table")] {
+        let Some((data_bid, table_subnodes)) = crate::pst::property_source::find_subnode_entry(
+            reference.subnode_block_id,
+            table_nid,
+            source.reader,
+            source.bbt,
+            source.limits,
+        ) else {
+            continue;
+        };
+        let table = crate::pst::tc_reader::read_table(source, data_bid, table_subnodes)
+            .map_err(|error| error.to_string());
+        records.extend(crate::pst::evidence::table_records(
+            message_key,
+            reference.node_id,
+            table_nid,
+            table_name,
+            table.as_ref().map_err(Clone::clone),
+            source,
+            charset,
+            names,
+        ));
+    }
+    records
 }
 
 /// Recipients for one message: its recipient table read by column tag. A

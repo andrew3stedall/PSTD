@@ -46,6 +46,35 @@ pub struct TcRow {
     bytes: Vec<u8>,
 }
 
+/// One set cell of a row: its column tag and value bytes. For a reference
+/// that could not be resolved, or a column whose width disagrees with its
+/// type, `raw` holds the stored cell bytes instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcCell {
+    pub tag: u32,
+    pub raw: Vec<u8>,
+    pub status: TcCellStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcCellStatus {
+    Present,
+    ReferenceUnresolved,
+    ColumnWidthMismatch,
+}
+
+/// The in-row width of a fixed-size column type; `None` for HNID-backed types.
+fn inline_width(tag: u32) -> Option<usize> {
+    match tag & 0xffff {
+        0x000b => Some(1),
+        0x0002 => Some(2),
+        // An object cell holds its subnode NID in the row.
+        0x0003 | 0x0004 | 0x000a | 0x000d => Some(4),
+        0x0005 | 0x0006 | 0x0007 | 0x0014 | 0x0040 => Some(8),
+        _ => None,
+    }
+}
+
 /// A fully read table. Rows are in row-matrix order.
 #[derive(Debug, Clone)]
 pub struct TcTable {
@@ -168,6 +197,47 @@ impl TcTable {
         }
         let start = column.data_offset as usize;
         row.bytes.get(start..start + column.data_size as usize)
+    }
+
+    /// Every cell the row's existence bitmap marks as set, in column order,
+    /// with its value bytes. A cell that is not set is absent from the list,
+    /// so a missing value is never confused with zero or empty.
+    ///
+    /// Fixed-width types ([MS-PST] 2.3.4.4: 1, 2, 4 or 8 bytes) are stored in
+    /// the row; every other type is a 4-byte HNID resolved through the heap or
+    /// the table's subnodes. A column whose width disagrees with its type, or
+    /// a reference that cannot be resolved, gives an explicit cell status.
+    pub fn row_cells(&self, source: TcSource<'_>, row: &TcRow) -> Vec<TcCell> {
+        let mut cells = Vec::new();
+        for column in &self.columns {
+            let Some(cell) = self.cell(row, column.property_tag) else {
+                continue;
+            };
+            let tag = column.property_tag;
+            let status = match inline_width(tag) {
+                Some(width) if width == cell.len() => TcCellStatus::Present,
+                Some(_) => TcCellStatus::ColumnWidthMismatch,
+                None if cell.len() != 4 => TcCellStatus::ColumnWidthMismatch,
+                None => match self.cell_bytes(source, row, tag) {
+                    Ok(Some(bytes)) => {
+                        cells.push(TcCell {
+                            tag,
+                            raw: bytes.into_owned(),
+                            status: TcCellStatus::Present,
+                        });
+                        continue;
+                    }
+                    Ok(None) => continue,
+                    Err(_) => TcCellStatus::ReferenceUnresolved,
+                },
+            };
+            cells.push(TcCell {
+                tag,
+                raw: cell.to_vec(),
+                status,
+            });
+        }
+        cells
     }
 
     /// A 32-bit integer cell.
@@ -606,6 +676,80 @@ mod tests {
         table
             .string(source, row, 0x3001, |_| unreachable!())
             .unwrap()
+    }
+
+    #[test]
+    fn row_cells_list_only_set_cells_and_flag_unreadable_ones() {
+        let heap = heap_block(
+            &first_header(),
+            &[
+                tcinfo(0x80),
+                bth_header(0, 0x60),
+                pairs(&[(7, 0), (8, 1), (9, 2)]),
+                [
+                    row(1, 0xa0, 0xc0),
+                    row(0, 0xa0, 0x80),
+                    // A subnode reference in a table with no subnodes.
+                    row(3, 0x41, 0xc0),
+                ]
+                .concat(),
+                utf16("Ada"),
+            ],
+        );
+        let fixture = Fixture::new(&[(0x10, heap)]);
+        let table = read_table(fixture.source(), BlockId(0x10), None).unwrap();
+        let cells: Vec<_> = table
+            .rows
+            .iter()
+            .map(|row| table.row_cells(fixture.source(), row))
+            .collect();
+        assert_eq!(
+            cells[0],
+            vec![
+                TcCell {
+                    tag: TAG_TYPE,
+                    raw: 1u32.to_le_bytes().to_vec(),
+                    status: TcCellStatus::Present
+                },
+                TcCell {
+                    tag: TAG_NAME,
+                    raw: utf16("Ada"),
+                    status: TcCellStatus::Present
+                },
+            ]
+        );
+        // An unset cell is absent, never a zero value: the type here is 0.
+        assert_eq!(
+            cells[1],
+            vec![TcCell {
+                tag: TAG_TYPE,
+                raw: vec![0; 4],
+                status: TcCellStatus::Present
+            }]
+        );
+        assert_eq!(cells[2][1].status, TcCellStatus::ReferenceUnresolved);
+        assert_eq!(cells[2][1].raw, 0x41u32.to_le_bytes());
+
+        // A fixed-width column whose declared width disagrees with its type.
+        let mismatched = TcTable {
+            columns: vec![TcColumnDescriptor {
+                property_tag: 0x0e06_0040,
+                data_offset: 0,
+                data_size: 4,
+                bitmap_bit: 0,
+            }],
+            rows: vec![TcRow {
+                row_id: 1,
+                bytes: vec![1, 2, 3, 4, 0x80],
+            }],
+            heap: Vec::new(),
+            subnode_root: None,
+            bitmap_offset: 4,
+        };
+        assert_eq!(
+            mismatched.row_cells(fixture.source(), &mismatched.rows[0])[0].status,
+            TcCellStatus::ColumnWidthMismatch
+        );
     }
 
     #[test]

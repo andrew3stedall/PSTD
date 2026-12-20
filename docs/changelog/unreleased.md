@@ -2,6 +2,16 @@
 
 _Last reviewed: 15 December 2026._
 
+## Every recipient and attachment table cell is kept (#603)
+
+`pstd extract` now records each message's recipient and attachment tables in
+`data/evidence.jsonl`. A `table_context` row gives the table's row, column and cell
+counts, or says why the table could not be read. A `table_cell` row is written for
+every set cell, decoded by its column's type, including columns PSTD does not use for
+`recipients.jsonl` or `attachments.jsonl`. Cells the table marks as not set get no
+row, and cells whose reference cannot be resolved say so. Recipient and attachment
+records are unchanged.
+
 ## Named properties keep their identity across PSTs (#602)
 
 Named properties use IDs from `0x8000` up that each PST assigns differently. `pstd

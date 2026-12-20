@@ -10,6 +10,7 @@ use crate::pst::property_context::{
     PropertyContext, PropertyValue, PQ10_TRAVERSAL_STATUS_TAG, UNRESOLVED_REFERENCE_STATUS,
 };
 use crate::pst::subnodes::SubnodeReference;
+use crate::pst::tc_reader::{TcCellStatus, TcSource, TcTable};
 
 const MAX_RAW_EVIDENCE_BYTES: usize = 64 * 1024;
 
@@ -120,6 +121,125 @@ pub fn property_failure_record(
         None,
         status,
     )
+}
+
+/// Evidence for one Table Context of a message: a `table_context` row with the
+/// structural status, then one `table_cell` row per set cell, in row then
+/// column order, decoded by the column's datatype like a property row.
+///
+/// A table whose structure cannot be read gives only the status row, so a
+/// structural failure is never mistaken for a cell decode failure.
+#[allow(clippy::too_many_arguments)]
+pub fn table_records(
+    owner_key: &str,
+    node_id: NodeId,
+    table_nid: u32,
+    table_name: &str,
+    table: Result<&TcTable, String>,
+    source: TcSource<'_>,
+    string8_charset: Option<&str>,
+    names: &NameToIdMap,
+) -> Vec<EvidenceRecord> {
+    let table_ref = format!("node_{:x}:subnode_0x{table_nid:x}:{table_name}", node_id.0);
+    let table = match table {
+        Ok(table) => table,
+        Err(reason) => {
+            return vec![evidence_record(
+                owner_key,
+                "table_context",
+                table_ref,
+                None,
+                None,
+                &format!(
+                    "table_structure_unreadable; reason={}",
+                    bounded_reason(&reason)
+                ),
+            )]
+        }
+    };
+    let mut cells = Vec::new();
+    let (mut unresolved, mut mismatched) = (0usize, 0usize);
+    for (index, row) in table.rows.iter().enumerate() {
+        for cell in table.row_cells(source, row) {
+            let (status, value_status) = match cell.status {
+                TcCellStatus::Present => ("cell_present", String::new()),
+                TcCellStatus::ReferenceUnresolved => {
+                    unresolved += 1;
+                    (
+                        "cell_reference_unresolved",
+                        UNRESOLVED_REFERENCE_STATUS.to_string(),
+                    )
+                }
+                TcCellStatus::ColumnWidthMismatch => {
+                    mismatched += 1;
+                    ("cell_column_width_mismatch", String::new())
+                }
+            };
+            let value = PropertyValue {
+                tag: cell.tag,
+                name: String::new(),
+                raw: cell.raw,
+                decoded: None,
+                status: value_status,
+            };
+            let source_ref = format!(
+                "{table_ref}:row_{index}:row_id_0x{:x}:column_0x{:08x}",
+                row.row_id, cell.tag
+            );
+            let (raw_size_bytes, raw_sha256, raw_bytes_hex) = raw_fields(&value.raw);
+            let mut record = EvidenceRecord {
+                evidence_key: ids::stable_id(
+                    "evidence",
+                    &[
+                        owner_key,
+                        table_name,
+                        &index.to_string(),
+                        &format!("{:08x}", cell.tag),
+                    ],
+                ),
+                owner_key: owner_key.to_string(),
+                evidence_kind: "table_cell".to_string(),
+                source_ref,
+                property_tag: Some(cell.tag),
+                raw_size_bytes,
+                raw_sha256,
+                raw_bytes_hex,
+                status: status.to_string(),
+                ..typed_fields(&value, string8_charset, names)
+            };
+            if cell.status == TcCellStatus::ColumnWidthMismatch {
+                record.decoded_value = None;
+                record.decode_status = Some(DecodeStatus::MalformedLength.as_str().to_string());
+            }
+            cells.push(record);
+        }
+    }
+    let mut records = Vec::with_capacity(cells.len() + 1);
+    records.push(evidence_record(
+        owner_key,
+        "table_context",
+        table_ref,
+        None,
+        None,
+        &format!(
+            "table_parsed; rows={}; columns={}; cells={}; unresolved_cells={unresolved}; width_mismatch_cells={mismatched}",
+            table.rows.len(),
+            table.columns.len(),
+            cells.len()
+        ),
+    ));
+    records.extend(cells);
+    records
+}
+
+/// Parser messages are structural descriptions, never payload bytes; keep
+/// them to one bounded line.
+fn bounded_reason(reason: &str) -> String {
+    reason
+        .chars()
+        .map(|c| if c.is_control() || c == ';' { ' ' } else { c })
+        .take(200)
+        .collect()
 }
 
 /// One row per PST saying whether and how this PST's Name-to-ID map was read.
