@@ -186,7 +186,7 @@ Value shapes by `kind`:
 | `hnid_unresolved` | the value's reference could not be resolved to bytes |
 | `malformed_length` | wrong byte length for the type |
 | `malformed_multi_value` | inconsistent multi-value count, offsets or trailing bytes |
-| `multi_value_limit_exceeded` | well-formed, but more than 65,536 elements |
+| `multi_value_limit_exceeded` | well-formed, but more than 65,536 elements (evidence rows report `exceeds_evidence_limit` first) |
 | `invalid_value` | a Boolean byte other than 0 or 1 |
 | `non_finite_float` | NaN or infinity |
 | `object_descriptor_unresolved` | an object slot holds an unread heap ID |

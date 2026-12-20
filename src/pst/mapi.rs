@@ -757,20 +757,38 @@ pub fn decode_value_with_fallback(
 /// Decode a NUL-terminated legacy String8 value and report whether the selected
 /// codec had to replace malformed input. Raw bytes remain available in the
 /// owning property record when `had_errors` is true.
+///
+/// Selected properties keep this long-standing behaviour, including the codec's
+/// byte-order-mark handling, because routing and output depend on it.
 pub fn decode_string8_with_status(raw: &[u8], fallback_charset: Option<&str>) -> (String, bool) {
+    decode_string8(raw, fallback_charset, false)
+}
+
+/// Decode a String8 value strictly in the resolved code page for typed
+/// evidence: only that encoding's own byte-order mark is removed, another
+/// encoding's mark is data, and non-NUL bytes after the terminator make it lossy.
+pub fn decode_string8_exact(raw: &[u8], fallback_charset: Option<&str>) -> (String, bool) {
+    let nul_index = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+    let trailing = raw[nul_index..].iter().any(|byte| *byte != 0);
+    let (text, had_errors) = decode_string8(raw, fallback_charset, true);
+    (text, had_errors || trailing)
+}
+
+fn decode_string8(raw: &[u8], fallback_charset: Option<&str>, exact: bool) -> (String, bool) {
     let nul_index = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
     let raw = &raw[..nul_index];
+    let decode = |encoding| decode_with_encoding(encoding, raw, exact);
 
     match fallback_charset.and_then(canonical_fallback_charset) {
-        Some("utf-8") => decode_with_encoding(UTF_8, raw),
+        Some("utf-8") => decode(UTF_8),
         Some("windows-1252") => (
             raw.iter().map(|byte| windows_1252_char(*byte)).collect(),
             false,
         ),
-        Some("shift-jis") => decode_with_encoding(SHIFT_JIS, raw),
-        Some("gbk") => decode_with_encoding(GBK, raw),
-        Some("euc-kr") => decode_with_encoding(EUC_KR, raw),
-        Some("big5") => decode_with_encoding(BIG5, raw),
+        Some("shift-jis") => decode(SHIFT_JIS),
+        Some("gbk") => decode(GBK),
+        Some("euc-kr") => decode(EUC_KR),
+        Some("big5") => decode(BIG5),
         _ => {
             // String8 is a byte-oriented MAPI value. The parser's documented
             // default charset is ISO-8859-1, whose code points map one-to-one
@@ -780,11 +798,19 @@ pub fn decode_string8_with_status(raw: &[u8], fallback_charset: Option<&str>) ->
     }
 }
 
-/// The resolved code page is authoritative: a leading byte-order mark is
-/// data in that code page, never a switch to another encoding.
-fn decode_with_encoding(encoding: &'static encoding_rs::Encoding, raw: &[u8]) -> (String, bool) {
-    let (decoded, had_errors) = encoding.decode_without_bom_handling(raw);
-    (decoded.into_owned(), had_errors)
+fn decode_with_encoding(
+    encoding: &'static encoding_rs::Encoding,
+    raw: &[u8],
+    exact: bool,
+) -> (String, bool) {
+    if exact {
+        // Strip only this encoding's own byte-order mark; never sniff another.
+        let (decoded, had_errors) = encoding.decode_with_bom_removal(raw);
+        (decoded.into_owned(), had_errors)
+    } else {
+        let (decoded, _, had_errors) = encoding.decode(raw);
+        (decoded.into_owned(), had_errors)
+    }
 }
 
 fn windows_1252_char(byte: u8) -> char {

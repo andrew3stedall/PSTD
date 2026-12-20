@@ -7,7 +7,7 @@
 //! still receives a typed value. Malformed values never disappear; the caller
 //! keeps the raw bytes and receives an explicit [`DecodeStatus`].
 
-use crate::pst::mapi::{decode_string8_with_status, property_value_type_code};
+use crate::pst::mapi::{decode_string8_exact, property_value_type_code};
 
 /// Variable-width multi-valued properties are bounded by their raw bytes, but
 /// a hostile count could still expand many empty elements. Cap element count.
@@ -356,7 +356,7 @@ pub fn decode_typed(
             }
         }
         PropertyType::String8 => {
-            let (text, lossy) = decode_string8_with_status(raw, string8_charset);
+            let (text, lossy) = decode_string8_exact(raw, string8_charset);
             (
                 Some(TypedValue::String(text)),
                 if lossy { DecodedLossy } else { Decoded },
@@ -486,7 +486,7 @@ fn decode_multiple(
             items
                 .into_iter()
                 .map(|item| {
-                    let (text, item_lossy) = decode_string8_with_status(item, string8_charset);
+                    let (text, item_lossy) = decode_string8_exact(item, string8_charset);
                     lossy |= item_lossy;
                     text
                 })
@@ -553,8 +553,10 @@ fn variable_items(raw: &[u8]) -> Result<Vec<&[u8]>, DecodeStatus> {
         return Err(MultiValueLimitExceeded);
     }
     let offsets = raw[4..table_end]
-        .chunks_exact(4)
-        .map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")) as usize)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b) as usize)
         .collect::<Vec<_>>();
     if count == 0 {
         return if raw.len() == 4 {
@@ -584,8 +586,10 @@ fn utf16_text(raw: &[u8]) -> (Option<String>, bool) {
         return (None, false);
     }
     let all = raw
-        .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b));
     let end = all
         .clone()
         .position(|unit| unit == 0)
@@ -776,9 +780,30 @@ mod tests {
         let (value, status) = decode_typed(0x8001_001f, &embedded, None);
         assert_eq!(value, Some(TypedValue::String("ab".into())));
         assert_eq!(status, DecodeStatus::DecodedLossy);
-        // A byte-order mark never overrides the context code page.
+        // Another encoding's byte-order mark never overrides the code page...
         let (value, _) = decode_typed(0x8001_001e, &[0xef, 0xbb, 0xbf, 0x41, 0], Some("gbk"));
-        assert_ne!(value, Some(TypedValue::String("A".into())));
+        assert_eq!(value, Some(TypedValue::String("\u{9518}\u{7dfc}".into())));
+        // ...while the code page's own mark is removed.
+        let (value, status) =
+            decode_typed(0x8001_001e, &[0xef, 0xbb, 0xbf, 0x41, 0], Some("utf-8"));
+        assert_eq!(value, Some(TypedValue::String("A".into())));
+        assert_eq!(status, DecodeStatus::Decoded);
+        // String8 content after the terminator is dropped, so it is lossy.
+        let (value, status) = decode_typed(0x8001_001e, b"ab\0cd\0", None);
+        assert_eq!(value, Some(TypedValue::String("ab".into())));
+        assert_eq!(status, DecodeStatus::DecodedLossy);
+        let mut mv = 1u32.to_le_bytes().to_vec();
+        mv.extend(8u32.to_le_bytes());
+        mv.extend(b"ab\0cd");
+        assert_eq!(
+            decode_typed(0x8001_101e, &mv, None).1,
+            DecodeStatus::DecodedLossy
+        );
+        // Selected properties keep the long-standing decoding used for routing.
+        assert_eq!(
+            crate::pst::mapi::decode_string8_with_status(&[0xef, 0xbb, 0xbf, 0x41], Some("gbk")).0,
+            "A"
+        );
         let lone_surrogate = 0xd800u16.to_le_bytes();
         assert_eq!(
             status_of(0x001f, &lone_surrogate),

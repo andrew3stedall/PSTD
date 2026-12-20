@@ -9,8 +9,8 @@ _Last reviewed: 15 December 2026._
 `decoded_value` and a `decode_status`. The type comes from the property tag, not from
 PSTD's list of known properties, so properties PSTD has no name for (`property_name`
 is absent) are decoded too. All scalar and multi-valued MAPI types are covered.
-String8 values use the message's code page, and a leading byte-order mark no longer
-switches a String8 value to another encoding. Binary values are given by size; the
+String8 values use the message's code page strictly: only that code page's own
+byte-order mark is removed, and another encoding's mark stays data. Binary values are given by size; the
 existing `raw_bytes_hex` stays the exact source. A value that cannot be decoded keeps
 its raw bytes and says why; values over 64 KiB other than binary are not decoded into
 the row. Every [MS-OXCDATA] type now counts as plausible in the `tag_shape` property
