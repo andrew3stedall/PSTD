@@ -41,7 +41,9 @@ use crate::pst::folder_tree::{
 };
 use crate::pst::header::PstHeader;
 use crate::pst::header_projection;
-use crate::pst::item_envelope::{build_item_envelopes, build_item_routing_counts};
+use crate::pst::item_envelope::{
+    build_item_envelopes, build_item_routing_counts, FOLDER_ROLE_DELETED_ITEMS,
+};
 use crate::pst::limits::{InputLimits, ParserLimits};
 use crate::pst::message_metadata::{message_from_properties, status_row};
 use crate::pst::message_ownership::MessageOwnershipResolution;
@@ -56,6 +58,7 @@ use crate::pst::node_payload::load_node_property_context_with_fallback_charset;
 use crate::pst::payload_bytes::{PayloadBytes, PayloadPool};
 use crate::pst::reader::PstByteReader;
 use crate::pst::recipients::message_recipients;
+use crate::pst::store::{load_wastebasket, Wastebasket};
 use crate::pst::subnodes::{subnode_decode_plans, subnode_references_from_index, SubnodeReference};
 use crate::pst::tc_extraction_reporting::finalize_table_probe_collection;
 use crate::pst::tc_probe_collection::record_subnode_payload_probe;
@@ -508,9 +511,66 @@ fn extract_metadata_with_limits(
     let mut folders = Vec::with_capacity(1 + folder_discovery.folders.len());
     folders.push(root_folder.clone());
     folders.extend(folder_discovery.folders.clone());
+    // Child counts come from the decoded tree; the root already has its own.
+    let mut child_counts: HashMap<String, u64> = HashMap::new();
+    for folder in &folders {
+        if let Some(parent) = &folder.parent_folder_key {
+            *child_counts.entry(parent.clone()).or_default() += 1;
+        }
+    }
+    for folder in folders.iter_mut().skip(1) {
+        folder.child_folder_count = Some(
+            child_counts
+                .get(&folder.folder_key)
+                .copied()
+                .unwrap_or_default(),
+        );
+    }
+    let wastebasket = load_wastebasket(&reader, &bbt, &nbt, limits);
+    match wastebasket.folder() {
+        Some(node) => {
+            let identity = format!("node_{:x}", node.0);
+            match folders
+                .iter_mut()
+                .find(|folder| folder.folder_node_id.as_deref() == Some(identity.as_str()))
+            {
+                Some(folder) => {
+                    folder.folder_role = Some(FOLDER_ROLE_DELETED_ITEMS.to_string());
+                    folder.status = format!("{}; {}", folder.status, wastebasket.status());
+                }
+                None => issues.push(warning(
+                    run_id,
+                    "wastebasket_folder_not_decoded",
+                    format!(
+                        "The store names {identity} as Deleted Items, but no decoded folder has that node, so no item is marked deleted."
+                    ),
+                )),
+            }
+        }
+        None => {
+            if let Wastebasket::Rejected(_) = wastebasket {
+                issues.push(warning(
+                    run_id,
+                    "wastebasket_unverified",
+                    format!(
+                        "Deleted Items could not be identified from the store ({}), so no item is marked deleted.",
+                        wastebasket.status()
+                    ),
+                ));
+            }
+        }
+    }
     let mut folder_inventory = Vec::with_capacity(1 + folder_discovery.inventory.len());
     folder_inventory.push(root_inventory.clone());
     folder_inventory.extend(folder_discovery.inventory.clone());
+    for record in folder_inventory.iter_mut().skip(1) {
+        record.child_folder_count = Some(
+            child_counts
+                .get(&record.folder_key)
+                .copied()
+                .unwrap_or_default(),
+        );
+    }
 
     let message_table_discovery =
         discover_message_tables(&nbt, &folder_discovery.folder_key_by_node_identity);

@@ -53,6 +53,7 @@ pub fn build_item_envelopes_with_policy(
         })
         .collect();
 
+    let deleted_folders = deleted_folder_keys(folders);
     for (ordinal, folder) in folders.iter().enumerate() {
         let node_identity = folder.folder_node_id.clone();
         let envelope = ItemEnvelope {
@@ -68,7 +69,11 @@ pub fn build_item_envelopes_with_policy(
             parent_envelope_key: folder.parent_folder_key.clone(),
             child_envelope_keys: Vec::new(),
             folder_path: folder.folder_path.clone(),
-            visibility: ItemVisibility::Visible,
+            visibility: if deleted_folders.contains(folder.folder_key.as_str()) {
+                ItemVisibility::Deleted
+            } else {
+                ItemVisibility::Visible
+            },
             item_kind: None,
             message_class: None,
             classification_confidence: "folder_source_record".to_string(),
@@ -116,8 +121,17 @@ pub fn build_item_envelopes_with_policy(
                     "unavailable_unresolved_owner".to_string(),
                 ),
             };
+        // Associated items in Deleted Items are folder data, such as views
+        // and rules, so they stay associated rather than deleted.
         let visibility = match message_node_type(entry.node_id) {
             Some(MessageNodeType::AssociatedMessage) => ItemVisibility::Associated,
+            Some(MessageNodeType::NormalMessage)
+                if folder_key
+                    .as_deref()
+                    .is_some_and(|key| deleted_folders.contains(key)) =>
+            {
+                ItemVisibility::Deleted
+            }
             Some(MessageNodeType::NormalMessage) => ItemVisibility::Visible,
             None => ItemVisibility::Unknown,
         };
@@ -254,25 +268,106 @@ pub fn build_item_envelopes_with_policy(
     envelopes
 }
 
+/// Folders in the Deleted Items subtree: every folder whose parent chain
+/// reaches a folder the store proves is the wastebasket. A cycle in the
+/// parent chain stops the walk rather than marking anything.
+fn deleted_folder_keys(folders: &[FolderRecord]) -> HashSet<&str> {
+    let parent: HashMap<&str, &str> = folders
+        .iter()
+        .filter_map(|folder| {
+            Some((
+                folder.folder_key.as_str(),
+                folder.parent_folder_key.as_deref()?,
+            ))
+        })
+        .collect();
+    let wastebaskets: HashSet<&str> = folders
+        .iter()
+        .filter(|folder| folder.folder_role.as_deref() == Some(FOLDER_ROLE_DELETED_ITEMS))
+        .map(|folder| folder.folder_key.as_str())
+        .collect();
+    folders
+        .iter()
+        .map(|folder| folder.folder_key.as_str())
+        .filter(|key| {
+            let mut current = Some(*key);
+            for _ in 0..=folders.len() {
+                match current {
+                    Some(key) if wastebaskets.contains(key) => return true,
+                    Some(key) => current = parent.get(key).copied(),
+                    None => return false,
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+pub const FOLDER_ROLE_DELETED_ITEMS: &str = "deleted_items";
+
+fn empty_count(folder_key: Option<String>, folder_path: String) -> ItemRoutingCountRecord {
+    ItemRoutingCountRecord {
+        folder_key,
+        folder_path,
+        item_count: 0,
+        emitted_count: 0,
+        filtered_count: 0,
+        skipped_count: 0,
+        unavailable_count: 0,
+        failed_count: 0,
+        associated_item_count: 0,
+        deleted_item_count: 0,
+        count_status: String::new(),
+    }
+}
+
+/// Compare one decoded count with the count the folder records itself.
+fn compare_count(source: Option<u64>, decoded: usize) -> (Option<bool>, String) {
+    match source {
+        None => (None, "source_unavailable".to_string()),
+        Some(source) if source == decoded as u64 => (Some(true), "matched".to_string()),
+        Some(source) => (Some(false), format!("source_{source}_decoded_{decoded}")),
+    }
+}
+
+fn count_status(folder: Option<&FolderRecord>, normal: usize, associated: usize) -> String {
+    let Some(folder) = folder else {
+        return "not_applicable_no_folder_record".to_string();
+    };
+    if folder.folder_node_id.is_none() {
+        return "not_applicable_root".to_string();
+    }
+    // A search folder's contents are results owned by other folders.
+    if folder.status.contains("node_type=search_folder") {
+        return "not_applicable_search_folder".to_string();
+    }
+    let (content_ok, content) = compare_count(folder.item_count_total, normal);
+    let (associated_ok, associated) = compare_count(folder.item_count_associated, associated);
+    let verdict = match (content_ok, associated_ok) {
+        (Some(false), _) | (_, Some(false)) => "counts_differ",
+        (Some(true), Some(true)) => "counts_reconciled",
+        _ => "counts_partially_reconciled",
+    };
+    format!("{verdict}; content={content}; associated={associated}")
+}
+
 pub fn build_item_routing_counts(
     folders: &[FolderRecord],
     items: &[ItemEnvelope],
 ) -> Vec<ItemRoutingCountRecord> {
     let mut counts = Vec::new();
     let mut indexes = HashMap::new();
+    // Distinct source nodes per bucket, so a duplicate envelope for one node
+    // is not counted twice against the folder's own counts.
+    let mut normal_nodes: Vec<HashSet<String>> = Vec::new();
+    let mut associated_nodes: Vec<HashSet<String>> = Vec::new();
     for folder in folders {
         let index = counts.len();
         indexes.insert(Some(folder.folder_key.clone()), index);
-        counts.push(ItemRoutingCountRecord {
-            folder_key: Some(folder.folder_key.clone()),
-            folder_path: folder.folder_path.clone(),
-            item_count: 0,
-            emitted_count: 0,
-            filtered_count: 0,
-            skipped_count: 0,
-            unavailable_count: 0,
-            failed_count: 0,
-        });
+        counts.push(empty_count(
+            Some(folder.folder_key.clone()),
+            folder.folder_path.clone(),
+        ));
     }
 
     for item in items {
@@ -285,21 +380,29 @@ pub fn build_item_routing_counts(
             None => {
                 let index = counts.len();
                 indexes.insert(key.clone(), index);
-                counts.push(ItemRoutingCountRecord {
-                    folder_key: key,
-                    folder_path: item.folder_path.clone(),
-                    item_count: 0,
-                    emitted_count: 0,
-                    filtered_count: 0,
-                    skipped_count: 0,
-                    unavailable_count: 0,
-                    failed_count: 0,
-                });
+                counts.push(empty_count(key, item.folder_path.clone()));
                 index
             }
         };
+        normal_nodes.resize_with(counts.len(), HashSet::new);
+        associated_nodes.resize_with(counts.len(), HashSet::new);
+        let node = item.source.node_id.clone().unwrap_or_default();
         let count = &mut counts[index];
         count.item_count += 1;
+        match item.visibility {
+            ItemVisibility::Associated => {
+                count.associated_item_count += 1;
+                associated_nodes[index].insert(node);
+            }
+            ItemVisibility::Deleted => {
+                count.deleted_item_count += 1;
+                normal_nodes[index].insert(node);
+            }
+            ItemVisibility::Visible => {
+                normal_nodes[index].insert(node);
+            }
+            ItemVisibility::Hidden | ItemVisibility::Unknown => {}
+        }
         if item.routing_status.starts_with("routed_") {
             count.emitted_count += 1;
         } else if item.routing_status.starts_with("filtered_") {
@@ -311,6 +414,24 @@ pub fn build_item_routing_counts(
         } else if item.routing_status.starts_with("failed_") {
             count.failed_count += 1;
         }
+    }
+
+    normal_nodes.resize_with(counts.len(), HashSet::new);
+    associated_nodes.resize_with(counts.len(), HashSet::new);
+    let folder_by_key: HashMap<&str, &FolderRecord> = folders
+        .iter()
+        .map(|folder| (folder.folder_key.as_str(), folder))
+        .collect();
+    for (index, count) in counts.iter_mut().enumerate() {
+        let folder = count
+            .folder_key
+            .as_deref()
+            .and_then(|key| folder_by_key.get(key).copied());
+        count.count_status = count_status(
+            folder,
+            normal_nodes[index].len(),
+            associated_nodes[index].len(),
+        );
     }
 
     counts.sort_by(|left, right| {
@@ -466,6 +587,10 @@ mod tests {
             item_count_total: None,
             child_folder_count: None,
             status: "folder_test".to_string(),
+            item_count_unread: None,
+            item_count_associated: None,
+            has_subfolders: None,
+            folder_role: None,
         }
     }
 

@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use crate::output::ids;
 use crate::output::metadata::FolderRecord;
 use crate::pst::header::PstHeader;
-use crate::pst::mapi::{PR_CONTENT_COUNT, PR_DISPLAY_NAME, PR_DISPLAY_NAME_A};
+use crate::pst::mapi::{
+    PR_ASSOC_CONTENT_COUNT, PR_CONTENT_COUNT, PR_CONTENT_UNREAD, PR_DISPLAY_NAME,
+    PR_DISPLAY_NAME_A, PR_SUBFOLDERS,
+};
 use crate::pst::nbt::NbtEntry;
 use crate::pst::primitives::NodeId;
 use crate::pst::property_context::PropertyContext;
@@ -46,6 +49,34 @@ pub struct FolderInventoryRecord {
     pub inventory_status: String,
 }
 
+/// The counts a folder records about itself. A negative or unreadable count
+/// is absent rather than zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FolderCounts {
+    content: Option<u64>,
+    unread: Option<u64>,
+    associated: Option<u64>,
+    has_subfolders: Option<bool>,
+}
+
+impl From<&PropertyContext> for FolderCounts {
+    fn from(properties: &PropertyContext) -> Self {
+        let count = |tag| {
+            properties
+                .string_value(tag)
+                .and_then(|value| value.parse::<u64>().ok())
+        };
+        Self {
+            content: count(PR_CONTENT_COUNT),
+            unread: count(PR_CONTENT_UNREAD),
+            associated: count(PR_ASSOC_CONTENT_COUNT),
+            has_subfolders: properties
+                .string_value(PR_SUBFOLDERS)
+                .and_then(|value| value.parse::<bool>().ok()),
+        }
+    }
+}
+
 pub fn root_folder_from_header(
     pst_id: &str,
     header: &PstHeader,
@@ -62,6 +93,10 @@ pub fn root_folder_from_header(
         item_count_total: None,
         child_folder_count: None,
         status: status.clone(),
+        item_count_unread: None,
+        item_count_associated: None,
+        has_subfolders: None,
+        folder_role: None,
     };
     let inventory = FolderInventoryRecord {
         pst_id: pst_id.to_string(),
@@ -126,9 +161,8 @@ pub fn folder_from_nbt_candidate(
         })
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| candidate.node_identity.clone());
-    let item_count = properties
-        .and_then(|values| values.string_value(PR_CONTENT_COUNT))
-        .and_then(|value| value.parse::<u64>().ok());
+    let counts = properties.map(FolderCounts::from).unwrap_or_default();
+    let item_count = counts.content;
     let folder_path = format!("/{}", safe_folder_path_segment(&folder_name));
     let property_status = if properties.is_some() {
         "property_context_loaded"
@@ -146,6 +180,10 @@ pub fn folder_from_nbt_candidate(
         item_count_total: item_count,
         child_folder_count: None,
         status: status.clone(),
+        item_count_unread: counts.unread,
+        item_count_associated: counts.associated,
+        has_subfolders: counts.has_subfolders,
+        folder_role: None,
     };
     let inventory = FolderInventoryRecord {
         pst_id: pst_id.to_string(),
@@ -172,9 +210,8 @@ pub fn folder_from_properties(
         .or_else(|| properties.string_value(PR_DISPLAY_NAME_A))
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| folder_identity.to_string());
-    let item_count = properties
-        .string_value(PR_CONTENT_COUNT)
-        .and_then(|value| value.parse::<u64>().ok());
+    let counts = FolderCounts::from(properties);
+    let item_count = counts.content;
     let folder_path = format!("/{}", folder_name.trim_matches('/'));
     let folder = FolderRecord {
         pst_id: pst_id.to_string(),
@@ -186,6 +223,10 @@ pub fn folder_from_properties(
         item_count_total: item_count,
         child_folder_count: None,
         status: "metadata_from_properties".to_string(),
+        item_count_unread: counts.unread,
+        item_count_associated: counts.associated,
+        has_subfolders: counts.has_subfolders,
+        folder_role: None,
     };
     let inventory = FolderInventoryRecord {
         pst_id: pst_id.to_string(),
