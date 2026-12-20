@@ -32,18 +32,6 @@ const PID_TAG_NAMEID_BUCKET_COUNT: u32 = 0x0001_0003;
 const HEAP_CLIENT_PROPERTY_CONTEXT: u8 = 0xbc;
 const BTH_HEADER_TYPE: u8 = 0xb5;
 
-/// A single-block heap at the block start whose client is a property context
-/// and whose BTH has the PC layout: 2-byte keys, 6-byte values ([MS-PST]
-/// 2.3.3). A generic BTH must not be read as the map.
-fn is_property_context_heap(block: &[u8]) -> bool {
-    let Ok(heap) = crate::pst::heap::HeapOnNode::parse(block, 0) else {
-        return false;
-    };
-    heap.header.client_signature == HEAP_CLIENT_PROPERTY_CONTEXT
-        && heap
-            .allocation_by_hid(block, heap.header.user_root, 0)
-            .is_ok_and(|header| header.get(0..3) == Some(&[BTH_HEADER_TYPE, 2, 6][..]))
-}
 const FIRST_NAMED_PROPERTY_ID: u32 = 0x8000;
 /// Local IDs run from 0x8000 to 0xfffe, so no map holds more entries.
 const MAX_ENTRIES: usize = 0x7fff;
@@ -247,8 +235,16 @@ impl NameToIdMap {
         }
         // [MS-PST] 2.4.7: every map holds its bucket count, so a context
         // without one is not a map, even an empty one.
-        if context.value(PID_TAG_NAMEID_BUCKET_COUNT).is_none() {
-            return Self::malformed("bucket_count_missing");
+        // The bucket count indexes the map's hash buckets, so zero is invalid.
+        match context
+            .value(PID_TAG_NAMEID_BUCKET_COUNT)
+            .and_then(|value| <[u8; 4]>::try_from(value.raw.as_slice()).ok())
+        {
+            None => return Self::malformed("bucket_count_missing"),
+            Some(count) if u32::from_le_bytes(count) == 0 => {
+                return Self::malformed("bucket_count_zero")
+            }
+            Some(_) => {}
         }
         let tags = [
             PID_TAG_NAMEID_STREAM_GUID,
@@ -423,6 +419,51 @@ impl NameToIdMap {
     pub fn is_named_property_id(property_id: u16) -> bool {
         u32::from(property_id) >= FIRST_NAMED_PROPERTY_ID
     }
+}
+
+/// A single-block heap at the block start whose client is a property context
+/// and whose BTH has the PC layout: 2-byte keys, 6-byte values ([MS-PST]
+/// 2.3.3), with every BTH node a whole number of records. A generic BTH must
+/// not be read as the map, and the shared reader would drop a partial record.
+fn is_property_context_heap(block: &[u8]) -> bool {
+    let Ok(heap) = crate::pst::heap::HeapOnNode::parse(block, 0) else {
+        return false;
+    };
+    if heap.header.client_signature != HEAP_CLIENT_PROPERTY_CONTEXT {
+        return false;
+    }
+    let Ok(header) = heap.allocation_by_hid(block, heap.header.user_root, 0) else {
+        return false;
+    };
+    let Some(&[BTH_HEADER_TYPE, 2, 6, levels, a, b, c, d]) = header.get(0..8) else {
+        return false;
+    };
+    // Each allocation is visited at most once per level, which bounds the walk.
+    let mut budget = usize::from(heap.header.allocation_count) * (usize::from(levels) + 1);
+    let mut nodes = vec![(u32::from_le_bytes([a, b, c, d]), levels)];
+    while let Some((hid, level)) = nodes.pop() {
+        if hid == 0 && level == levels {
+            continue; // an empty BTH has no root
+        }
+        let Some(rest) = budget.checked_sub(1) else {
+            return false;
+        };
+        budget = rest;
+        let Ok(node) = heap.allocation_by_hid(block, hid, 0) else {
+            return false;
+        };
+        let record = if level == 0 { 8 } else { 6 };
+        if !node.len().is_multiple_of(record) {
+            return false;
+        }
+        if level > 0 {
+            for entry in node.chunks_exact(6) {
+                let child = u32::from_le_bytes([entry[2], entry[3], entry[4], entry[5]]);
+                nodes.push((child, level - 1));
+            }
+        }
+    }
+    true
 }
 
 /// The longest name, in UTF-16 bytes, that a NAMEID may carry. MS-OXPROPS
@@ -873,6 +914,13 @@ pub(crate) mod tests {
         assert_eq!(empty.resolve(0x8000).status(), "unresolved_local_id");
         let not_a_map = NameToIdMap::from_property_context(&PropertyContext::default());
         assert!(not_a_map.status.contains("bucket_count_missing"));
+        let mut zero = context(&[]);
+        zero.values
+            .get_mut(&PID_TAG_NAMEID_BUCKET_COUNT)
+            .unwrap()
+            .raw = vec![0; 4];
+        let zero = NameToIdMap::from_property_context(&zero);
+        assert!(zero.status.contains("bucket_count_zero"));
     }
 
     #[test]
@@ -893,6 +941,26 @@ pub(crate) mod tests {
             block
         };
         assert!(is_property_context_heap(&heap(0xbc, 2, 6)));
+        // A leaf that is not a whole number of 8-byte records.
+        let mut partial = heap(0xbc, 2, 6);
+        partial[16..20].copy_from_slice(&0x40u32.to_le_bytes()); // root hid 0x40
+        let map_offset = u16::from_le_bytes([partial[0], partial[1]]) as usize;
+        partial.truncate(map_offset);
+        partial.extend([0u8; 7]); // allocation 2: seven bytes
+        let map_offset = partial.len() as u16;
+        partial[0..2].copy_from_slice(&map_offset.to_le_bytes());
+        partial.extend(2u16.to_le_bytes());
+        partial.extend(0u16.to_le_bytes());
+        partial.extend(12u16.to_le_bytes());
+        partial.extend(20u16.to_le_bytes());
+        partial.extend(27u16.to_le_bytes());
+        assert!(!is_property_context_heap(&partial));
+        partial.splice(26..26, [0u8]); // eight bytes: one whole record
+        let map_offset = u16::from_le_bytes([partial[0], partial[1]]) + 1;
+        partial[0..2].copy_from_slice(&map_offset.to_le_bytes());
+        let last = partial.len() - 2;
+        partial[last..].copy_from_slice(&28u16.to_le_bytes());
+        assert!(is_property_context_heap(&partial));
         assert!(!is_property_context_heap(&heap(0xb5, 2, 6)));
         assert!(!is_property_context_heap(&heap(0xbc, 4, 6)));
         assert!(!is_property_context_heap(&[0; 8]));
