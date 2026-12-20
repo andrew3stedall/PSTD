@@ -256,7 +256,7 @@ impl TcTable {
                 }
                 CellStorage::Object => {
                     let hnid = u32::from_le_bytes(cell.try_into().expect("4 bytes"));
-                    if hnid == 0 || hnid & 0x1f != 0 {
+                    if hnid & 0x1f != 0 {
                         TcCellStatus::Present // a subnode NID, kept as stored
                     } else {
                         match heap_allocation(&self.heap, hnid) {
@@ -281,8 +281,8 @@ impl TcTable {
                         });
                         continue;
                     }
-                    Ok(None) => continue,
-                    Err(_) => TcCellStatus::ReferenceUnresolved,
+                    // `cell` is set, so this cannot happen; never drop it silently.
+                    Ok(None) | Err(_) => TcCellStatus::ReferenceUnresolved,
                 },
             };
             cells.push(TcCell {
@@ -977,26 +977,43 @@ mod tests {
         ];
         columns.extend((4..9).map(|bit| column(0x6700_0003 + (bit << 16), 16, bit as u8)));
         columns.push(column(0x6610_0003, 16, 9));
-        let mut bytes = [0x20u32, 0x41, 0x20, 0x20, 5]
+        // Object heap IDs that do not resolve: a missing allocation, and 0.
+        columns.push(column(0x6611_000d, 20, 10));
+        columns.push(column(0x6612_000d, 24, 11));
+        let mut bytes = [0x20u32, 0x41, 0x20, 0x20, 5, 0x40, 0]
             .iter()
             .flat_map(|value| value.to_le_bytes())
             .collect::<Vec<_>>();
-        bytes.extend([0xf0, 0x40]);
+        bytes.extend([0xf0, 0x70]);
         let table = TcTable {
             columns,
             rows: vec![TcRow { row_id: 1, bytes }],
             heap,
             subnode_root: None,
-            bitmap_offset: 20,
+            bitmap_offset: 28,
         };
         let fixture = Fixture::new(&[]);
         let cells = table.row_cells(fixture.source(), &table.rows[0]);
-        let raw: Vec<(u32, Vec<u8>)> = cells
+        let (present, unresolved): (Vec<_>, Vec<_>) = cells
             .iter()
-            .map(|cell| {
-                assert_eq!(cell.status, TcCellStatus::Present);
-                (cell.tag, cell.raw.clone())
-            })
+            .partition(|cell| cell.status == TcCellStatus::Present);
+        assert_eq!(
+            unresolved
+                .iter()
+                .map(|cell| (cell.tag, cell.status, cell.raw.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    0x6611_000d,
+                    TcCellStatus::ReferenceUnresolved,
+                    0x40u32.to_le_bytes().to_vec()
+                ),
+                (0x6612_000d, TcCellStatus::ReferenceUnresolved, vec![0; 4]),
+            ]
+        );
+        let raw: Vec<(u32, Vec<u8>)> = present
+            .iter()
+            .map(|cell| (cell.tag, cell.raw.clone()))
             .collect();
         assert_eq!(
             raw,

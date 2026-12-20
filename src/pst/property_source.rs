@@ -113,19 +113,24 @@ impl RootLeaf {
         })
     }
 
-    fn lookup(&self, nid: u32) -> Option<(BlockId, Option<BlockId>)> {
+    /// The same answers as the tree walk in `lookup_subnode_entry`: absent,
+    /// found once, or an error for a repeated NID or a zero data block.
+    fn lookup(&self, nid: u32) -> Result<Option<(BlockId, Option<BlockId>)>, &'static str> {
         let i = self.entries.partition_point(|entry| local_nid(entry) < nid);
-        let entry = self.entries.get(i)?;
-        if local_nid(entry) != nid
-            || entry.data_block_id.0 == 0
-            || self
-                .entries
-                .get(i + 1)
-                .is_some_and(|next| local_nid(next) == nid)
+        let Some(entry) = self.entries.get(i).filter(|entry| local_nid(entry) == nid) else {
+            return Ok(None);
+        };
+        if self
+            .entries
+            .get(i + 1)
+            .is_some_and(|next| local_nid(next) == nid)
         {
-            return None;
+            return Err("subnode_nid_repeated");
         }
-        Some((entry.data_block_id, entry.subnode_block_id))
+        if entry.data_block_id.0 == 0 {
+            return Err("subnode_entry_zero_data_block");
+        }
+        Ok(Some((entry.data_block_id, entry.subnode_block_id)))
     }
 }
 
@@ -164,7 +169,7 @@ pub(crate) fn lookup_subnode_entry(
             if leaf.reference.size > limits.max_block_bytes {
                 return Err("subnode_block_exceeds_limit");
             }
-            return Ok(leaf.lookup(nid));
+            return leaf.lookup(nid);
         }
     }
     let width = reader.bid_width().map_err(|_| "bid_width_unknown")?;
@@ -311,6 +316,23 @@ mod tests {
             assert_eq!(
                 find_subnode_entry(root, nid, &scoped, &bbt, limits),
                 find_subnode_entry(root, nid, &reader, &bbt, limits)
+            );
+        }
+        // The cached leaf and the tree walk give the same fallible answers:
+        // a repeated NID or a zero data block is an error, not an absence.
+        for (nid, expected) in [
+            (0x31f, Err("subnode_nid_repeated")),
+            (0x33f, Err("subnode_entry_zero_data_block")),
+            (0x35f, Err("subnode_nid_repeated")),
+            (0x37f, Ok(None)),
+        ] {
+            assert_eq!(
+                lookup_subnode_entry(root, nid, &scoped, &bbt, limits),
+                expected
+            );
+            assert_eq!(
+                lookup_subnode_entry(root, nid, &reader, &bbt, limits),
+                expected
             );
         }
         let strict = ParserLimits {
