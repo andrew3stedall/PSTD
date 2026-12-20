@@ -2,6 +2,17 @@
 
 _Last reviewed: 15 December 2026._
 
+## Appointments carry their times, recurrence and reminders (#605)
+
+`calendars.jsonl` now fills appointment start and end times (UTC), all-day,
+location, time zone, busy status, reminder minutes and GlobalObjectIds from each
+appointment's named properties. A recurring series gets an RRULE, cancelled
+occurrence dates and moved occurrences, converted to UTC with the appointment's
+time zone. `field_sources` says whether each field was read from a property or
+derived, and from which. The iCalendar profile writes them, with one `VEVENT` per
+moved occurrence and a `VALARM`. A malformed recurrence keeps its raw bytes and an
+explicit status.
+
 ## Named properties keep their identity across PSTs (#602)
 
 Named properties use IDs from `0x8000` up that each PST assigns differently. `pstd

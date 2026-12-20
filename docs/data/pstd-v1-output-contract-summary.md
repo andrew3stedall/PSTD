@@ -214,6 +214,51 @@ cannot be read), or loaded, with entry and skip counts.
 | `opaque_type_raw_only` | ServerId, Restriction, RuleAction, Unspecified or Null |
 | `unsupported_type_raw_only` | not a MAPI datatype |
 
+### Calendar items
+
+`calendars.jsonl` has one record per `IPM.Appointment` message. On the canonical
+path its fields come from the appointment's named properties, read through the
+PST's own Name-to-ID map (#602); a PST whose map cannot be read gets no such
+fields. `field_sources` maps each field to `source:<property>`, a value read from
+one property, or `derived:<properties>`, a value computed from them:
+
+| Field | Origin |
+|---|---|
+| `dtstart`, `dtend` | `PidLidAppointmentStartWhole`, `PidLidAppointmentEndWhole`, UTC |
+| `all_day` | `PidLidAppointmentSubType` |
+| `location` | `PidLidLocation` |
+| `timezone` | `PidLidTimeZoneDescription` |
+| `busy_status` | `PidLidBusyStatus`: free, tentative, busy, out_of_office or working_elsewhere |
+| `alarm_minutes_before` | `PidLidReminderDelta`, when `PidLidReminderSet` is true |
+| `global_object_id`, `clean_global_object_id` | `PidLidGlobalObjectId`, `PidLidCleanGlobalObjectId`, uppercase hex |
+| `uid` | `PidLidCleanGlobalObjectId` when present, else a stable PSTD ID |
+| `recurrence_raw` | `PidLidAppointmentRecur`, uppercase hex |
+| `recurrence_rule` | derived RFC 5545 RRULE from the recurrence blob, and the time zone when the series ends on a date |
+| `exception_dates` | derived UTC starts of cancelled occurrences |
+| `occurrences` | derived UTC original start, start and end of moved or changed occurrences |
+
+Recurrence dates are local times, so cancelled and moved occurrences are converted
+to UTC only with `PidLidTimeZoneStruct`. Status fields say what was decoded:
+
+- `recurrence_status`: `not_recurring`, `recurrence_decoded` (with
+  `; time_zone=unavailable|malformed` when the zone is missing),
+  `recurrence_rule_not_derived; reason=…` (for example Hijri patterns),
+  `recurrence_malformed; reason=…` or `recurrence_unavailable; reason=…`;
+- `exception_status`: `not_applicable`, `no_exceptions`,
+  `exceptions_decoded; cancelled=…; modified=…`,
+  `exceptions_not_converted; reason=time_zone_unavailable; …`,
+  `exceptions_malformed; reason=…` or `exceptions_unavailable`;
+- `alarm_status`: `alarm_decoded`, `alarm_not_set`, `alarm_set_delta_unavailable`
+  or `alarm_unavailable`.
+
+A malformed recurrence blob never drops the item: its times and raw bytes remain.
+The iCalendar profile writes these fields as `DTSTART`, `DTEND`, `LOCATION`,
+`RRULE`, `EXDATE`, `VALARM`, `X-MICROSOFT-CDO-BUSYSTATUS` and
+`X-MICROSOFT-CDO-ALLDAYEVENT`, one `VEVENT` with `RECURRENCE-ID` per moved
+occurrence, and `X-PSTD-DERIVED` naming the derived properties. Meeting requests,
+responses and cancellations, attendees, and linking schedule messages to their
+series are not yet decoded.
+
 ### Attachments
 
 Attachment records should preserve known metadata even when payload bytes are unavailable, empty, unsupported, or deferred. Every attachment has a deterministic `attachment_key` and owning `message_key`. Raw extracted bytes remain files in TAR by default, or can be written beneath the extraction root with `--attachment-storage disk|both`. The root `attachments.jsonl` sidecar produced by disk mode links the ID to its materialized path; `pstd::output::attachment_store::retrieve_attachment_by_id` validates the ID, path, size, and SHA-256 before returning bytes. A method-`5` record may carry `embedded_message_key` to link a separately emitted child; that optional field does not imply that an EML payload exists at `archive_path`.
