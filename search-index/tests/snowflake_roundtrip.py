@@ -126,7 +126,12 @@ def main():
     query_file = args.reference / "queries.jsonl"
     validation = validate(root, outcome["manifest"], count, query_file)
     expected = reference["first"]["validation"]
-    same = {k: validation[k] == expected[k] for k in ("counts", "listing_sha256", "hits_sha256")}
+    # export.sql reshards by global sent order, so only the segment count may differ.
+    def content(counts):
+        return {k: v for k, v in counts.items() if k != "segments"}
+    same = {"counts": content(validation["counts"]) == content(expected["counts"]),
+            "listing_sha256": validation["listing_sha256"] == expected["listing_sha256"],
+            "hits_sha256": validation["hits_sha256"] == expected["hits_sha256"]}
     result = {
         "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=RELEASE.parent.parent,
                                             text=True).strip(),

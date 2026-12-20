@@ -29,7 +29,13 @@
 
 - `search-index/tests/snowflake/00_setup.sql`, `01_load.sql`, `search-index/tests/snowflake_roundtrip.py`.
 
+## Result
+
+Rerun at e018853: export 174 s, GET 895 s, build 57 s. Listing, content counts and hits for all
+380 queries equal the reference; only segments differ (20 vs 100), as export.sql reshards globally.
+Recorded in `docs/operations/search-index-snowflake-export.md` and the changelog.
+
 ## Next exact change
 
-Tables are loaded. After `REMOVE @MAIL_SEARCH.IDX.INDEX_BUILD/sf-rt-1/`, rerun from `search-index/tests`:
-`python3 -B snowflake_roundtrip.py /var/tmp/pstd-sf-rt /var/tmp/pstd-sf-1m` and record the result.
+Push the branch and open a PR once the user agrees; delete this checkpoint before merge. Optional
+follow-ups: delta export with DELETE rows and null sent_us; drop `MAIL_SEARCH` stages to stop storage.
