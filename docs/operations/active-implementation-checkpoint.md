@@ -18,11 +18,18 @@
 - COPY DETAILED_OUTPUT reports only the base file name; GET needs the local directory to exist.
 - The reader accepts Snowflake's DECIMAL(p,0) INT32/INT64 (`input.rs` rejects only scale > 0).
 
+- Load (01_load.sql) took 45 s on XS; table counts equal the reference input rows exactly.
+- First export (export.sql as merged) took 167 s on XS, then `mail-index build` failed with
+  `column doc_no has the wrong type`: Snowflake 10.44 (parquet-cpp-arrow 21) writes NUMBER(p,0)
+  as FIXED_LEN_BYTE_ARRAY decimals. Probes: `::INT` gives INT32 and silently wraps beyond 32 bits;
+  `::BIGINT` gives INT64 and silently wraps beyond 64 bits. Fix in export.sql:
+  `x::NUMBER(p,0)::BIGINT` (range cast fails closed, then INT64). Contract unchanged.
+
 ## Files
 
 - `search-index/tests/snowflake/00_setup.sql`, `01_load.sql`, `search-index/tests/snowflake_roundtrip.py`.
 
 ## Next exact change
 
-When the PUT of s1..s99 completes, run `snow sql -c pstd_trial -f search-index/tests/snowflake/01_load.sql`,
-then from `search-index/tests`: `python3 -B snowflake_roundtrip.py /var/tmp/pstd-sf-rt /var/tmp/pstd-sf-1m`.
+Tables are loaded. After `REMOVE @MAIL_SEARCH.IDX.INDEX_BUILD/sf-rt-1/`, rerun from `search-index/tests`:
+`python3 -B snowflake_roundtrip.py /var/tmp/pstd-sf-rt /var/tmp/pstd-sf-1m` and record the result.
