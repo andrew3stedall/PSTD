@@ -1,3 +1,4 @@
+pub mod address_resolution;
 pub mod attachment_property_context;
 pub mod attachment_table;
 pub mod attachments;
