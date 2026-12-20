@@ -117,20 +117,20 @@ impl RootLeaf {
     /// found once, or an error for a repeated NID or a zero data block.
     fn lookup(&self, nid: u32) -> Result<Option<(BlockId, Option<BlockId>)>, &'static str> {
         let i = self.entries.partition_point(|entry| local_nid(entry) < nid);
-        let Some(entry) = self.entries.get(i).filter(|entry| local_nid(entry) == nid) else {
-            return Ok(None);
-        };
-        if self
-            .entries
-            .get(i + 1)
-            .is_some_and(|next| local_nid(next) == nid)
-        {
-            return Err("subnode_nid_repeated");
-        }
-        if entry.data_block_id.0 == 0 {
+        let matches: Vec<&SubnodeEntry> = self.entries[i..]
+            .iter()
+            .take_while(|entry| local_nid(entry) == nid)
+            .collect();
+        // The tree walk stops at the first zero data block, so that error
+        // wins over a repeat here too.
+        if matches.iter().any(|entry| entry.data_block_id.0 == 0) {
             return Err("subnode_entry_zero_data_block");
         }
-        Ok(Some((entry.data_block_id, entry.subnode_block_id)))
+        match matches.as_slice() {
+            [] => Ok(None),
+            [entry] => Ok(Some((entry.data_block_id, entry.subnode_block_id))),
+            _ => Err("subnode_nid_repeated"),
+        }
     }
 }
 

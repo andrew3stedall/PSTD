@@ -260,6 +260,10 @@ impl TcTable {
                         TcCellStatus::Present // a subnode NID, kept as stored
                     } else {
                         match heap_allocation(&self.heap, hnid) {
+                            // An object descriptor is a NID and a size.
+                            Ok(descriptor) if descriptor.len() != 8 => {
+                                TcCellStatus::ColumnWidthMismatch
+                            }
                             Ok(descriptor) => {
                                 cells.push(TcCell {
                                     tag,
@@ -958,9 +962,10 @@ mod tests {
     fn cells_are_read_by_their_storage_class() {
         // Allocation 1 (HID 0x20) is an object descriptor: NID and size.
         let descriptor = [0x41u32.to_le_bytes(), 9u32.to_le_bytes()].concat();
+        // Allocation 2 (HID 0x40) is too short to be a descriptor.
         let heap = vec![heap_block(
             &first_header(),
-            std::slice::from_ref(&descriptor),
+            &[descriptor.clone(), vec![1, 2, 3, 4]],
         )];
         let column = |tag: u32, offset: u16, bit: u8| TcColumnDescriptor {
             property_tag: tag,
@@ -980,17 +985,19 @@ mod tests {
         // Object heap IDs that do not resolve: a missing allocation, and 0.
         columns.push(column(0x6611_000d, 20, 10));
         columns.push(column(0x6612_000d, 24, 11));
-        let mut bytes = [0x20u32, 0x41, 0x20, 0x20, 5, 0x40, 0]
+        // An object heap ID whose allocation is not 8 bytes.
+        columns.push(column(0x6613_000d, 28, 12));
+        let mut bytes = [0x20u32, 0x41, 0x20, 0x20, 5, 0x60, 0, 0x40]
             .iter()
             .flat_map(|value| value.to_le_bytes())
             .collect::<Vec<_>>();
-        bytes.extend([0xf0, 0x70]);
+        bytes.extend([0xf0, 0x78]);
         let table = TcTable {
             columns,
             rows: vec![TcRow { row_id: 1, bytes }],
             heap,
             subnode_root: None,
-            bitmap_offset: 28,
+            bitmap_offset: 32,
         };
         let fixture = Fixture::new(&[]);
         let cells = table.row_cells(fixture.source(), &table.rows[0]);
@@ -1006,9 +1013,14 @@ mod tests {
                 (
                     0x6611_000d,
                     TcCellStatus::ReferenceUnresolved,
-                    0x40u32.to_le_bytes().to_vec()
+                    0x60u32.to_le_bytes().to_vec()
                 ),
                 (0x6612_000d, TcCellStatus::ReferenceUnresolved, vec![0; 4]),
+                (
+                    0x6613_000d,
+                    TcCellStatus::ColumnWidthMismatch,
+                    0x40u32.to_le_bytes().to_vec()
+                ),
             ]
         );
         let raw: Vec<(u32, Vec<u8>)> = present

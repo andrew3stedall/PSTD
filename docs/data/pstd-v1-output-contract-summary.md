@@ -235,7 +235,7 @@ fields as property rows. Fixed-width types are read from the row. Strings, binar
 GUIDs and multi-valued types are 4-byte HNIDs resolved through the heap or the
 table's subnodes; a set cell whose HNID is 0 is an empty value. A `PtypObject` cell
 that is a heap ID resolves to its 8-byte object descriptor (an ID of 0 is
-unresolved); a subnode NID is kept as stored. Cells of unclassified types (`PtypUnspecified`, `PtypNull` or unknown codes)
+unresolved, and an allocation of another size is a width mismatch); a subnode NID is kept as stored. Cells of unclassified types (`PtypUnspecified`, `PtypNull` or unknown codes)
 are kept as stored and never dereferenced. Their `status` is one of these:
 
 - `cell_present`;
