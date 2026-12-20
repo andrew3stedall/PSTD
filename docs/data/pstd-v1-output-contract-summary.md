@@ -162,9 +162,11 @@ Folder envelopes in that subtree, and normal messages in it, have
 whatever the `-t` filter, and named output profiles (EML, mbox, vCard, iCalendar and
 the rest) do not write it. Canonical `data/*.jsonl` records are never dropped. This is
 logical Deleted Items membership, not recovery of physically deleted PST records. A
-folder recorded twice, or below one, is never marked deleted. When the store's
-EntryID cannot be trusted, nothing is marked deleted and an info diagnostic
-(`wastebasket_unverified` or `wastebasket_folder_not_decoded`) says why.
+folder recorded twice, or below one, is never marked deleted. The store's property
+context is read only when its node is unique, its keys are unique and its heap was
+read structurally. When the store or its EntryID cannot be trusted, nothing is
+marked deleted and an info diagnostic (`wastebasket_unverified`,
+`wastebasket_folder_not_decoded` or `wastebasket_folder_ambiguous`) says why.
 
 This differs from readpst on purpose. readpst 0.6.76 skips, without `-D`, any folder
 whose display name case-insensitively equals `Deleted Items`, with its subtree (read

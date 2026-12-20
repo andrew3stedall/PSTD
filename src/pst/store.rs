@@ -55,21 +55,17 @@ pub fn load_wastebasket(
     nbt: &NbtIndex,
     limits: ParserLimits,
 ) -> Wastebasket {
-    let Some(entry) = nbt.lookup(NodeId(NID_MESSAGE_STORE)) else {
-        return Wastebasket::Absent("store_node_absent");
-    };
-    if nbt
-        .entries
-        .iter()
-        .filter(|candidate| candidate.node_id.0 == NID_MESSAGE_STORE)
-        .count()
-        > 1
-    {
-        return Wastebasket::Rejected("duplicate_store_nodes");
-    }
-    match crate::pst::node_payload::load_node_property_context(reader, bbt, entry, limits) {
-        Ok(loaded) => wastebasket_from_store(&loaded.properties),
-        Err(_) => Wastebasket::Rejected("store_property_context_unreadable"),
+    match crate::pst::node_payload::load_structured_property_context(
+        reader,
+        bbt,
+        nbt,
+        NID_MESSAGE_STORE,
+        limits,
+    ) {
+        Ok(Some(store)) => wastebasket_from_store(&store),
+        Ok(None) => Wastebasket::Absent("store_node_absent"),
+        Err("duplicate_nodes") => Wastebasket::Rejected("duplicate_store_nodes"),
+        Err(reason) => Wastebasket::Rejected(reason),
     }
 }
 

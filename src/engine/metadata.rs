@@ -530,15 +530,24 @@ fn extract_metadata_with_limits(
     match wastebasket.folder() {
         Some(node) => {
             let identity = format!("node_{:x}", node.0);
-            match folders
+            let mut matches = folders
                 .iter_mut()
-                .find(|folder| folder.folder_node_id.as_deref() == Some(identity.as_str()))
-            {
-                Some(folder) => {
+                .filter(|folder| folder.folder_node_id.as_deref() == Some(identity.as_str()));
+            match (matches.next(), matches.next()) {
+                (Some(folder), None) => {
                     folder.folder_role = Some(FOLDER_ROLE_DELETED_ITEMS.to_string());
                     folder.status = format!("{}; {}", folder.status, wastebasket.status());
                 }
-                None => issues.push(StatusRecord::info(
+                // Two folder records for one node cannot say which subtree is
+                // Deleted Items, so neither is marked.
+                (Some(_), Some(_)) => issues.push(StatusRecord::info(
+                    run_id,
+                    "wastebasket_folder_ambiguous",
+                    format!(
+                        "The store names {identity} as Deleted Items, but more than one decoded folder has that node, so no item is marked deleted."
+                    ),
+                )),
+                (None, _) => issues.push(StatusRecord::info(
                     run_id,
                     "wastebasket_folder_not_decoded",
                     format!(
