@@ -196,7 +196,7 @@ mod tests {
         .collect()
     }
 
-    fn row<'a>(rows: &'a [serde_json::Value], tag: u32) -> &'a serde_json::Value {
+    fn row(rows: &[serde_json::Value], tag: u32) -> &serde_json::Value {
         let id = format!("0x{:04x}", tag >> 16);
         rows.iter()
             .find(|row| row["property_id"] == id)
