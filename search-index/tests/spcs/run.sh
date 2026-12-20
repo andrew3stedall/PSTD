@@ -1,39 +1,22 @@
 #!/bin/sh
-# Runs service_load.py against the index on the stage mount, then against a copy of the
-# same files on the node's local disk. Results go to the writable results mount.
-# Environment: MANIFEST, PSTD_REVISION, RUN, CLIENTS (default 1,4,16,64).
+# Hydrate the generation from the stage mount to node-local disk, verify it, then run
+# service_load.py against the local copy. Set STAGE_RUN=1 to also run it on the stage mount
+# (slow: every uncached 4 KiB read is an object-store round trip).
+# Environment: MANIFEST, PSTD_REVISION, RUN, CLIENTS (default 1,4,16,64), THREADS (default 16).
 set -u
 CLIENTS=${CLIENTS:-1,4,16,64}
 OUT=/results/$RUN
 mkdir -p /w "$OUT"
-log() { echo "$(date -u +%FT%TZ) $*"; }
 cd /bench/tests
+save() { for f in "$@"; do [ -f "/w/$f" ] && cp "/w/$f" "$OUT/$f"; done; }
 
-log "stage run"
-python3 service_load.py /index "$MANIFEST" /w/stage /w/stage.json --clients "$CLIENTS" > /w/stage.log 2>&1
-echo "exit $?" >> /w/stage.log
-cat /w/stage.log
+python3 /bench/tests/hydrate.py /index /local/index "$MANIFEST" --threads "${THREADS:-16}" | tee /w/hydrate.json
+save hydrate.json
+python3 -u service_load.py /local/index "$MANIFEST" /w/local /w/local.json --clients "$CLIENTS" 2>&1 | tee /w/local.log
+save local.json local.log
 
-log "copy to local disk"
-start=$(date +%s.%N)
-mkdir -p /local/index/manifests /local/index/packs
-cp /index/manifests/"$MANIFEST".json /local/index/manifests/
-python3 -c "
-import json, shutil, sys
-m = json.load(open('/index/manifests/$MANIFEST.json'))
-for p in m['packs']:
-    shutil.copyfile('/index/' + p['path'], '/local/index/' + p['path'])
-"
-end=$(date +%s.%N)
-echo "{\"copy_seconds\": $(echo "$end - $start" | awk '{print $1 - $3}'), \"bytes\": $(du -sb /local/index | cut -f1)}" > /w/copy.json
-cat /w/copy.json
-
-log "local run"
-python3 service_load.py /local/index "$MANIFEST" /w/local /w/local.json --clients "$CLIENTS" > /w/local.log 2>&1
-echo "exit $?" >> /w/local.log
-cat /w/local.log
-
-for f in stage.json stage.log copy.json local.json local.log; do
-  [ -f /w/$f ] && cp /w/$f "$OUT/$f"
-done
-log "done"
+if [ "${STAGE_RUN:-0}" = 1 ]; then
+  python3 -u service_load.py /index "$MANIFEST" /w/stage /w/stage.json --clients "$CLIENTS" 2>&1 | tee /w/stage.log
+  save stage.json stage.log
+fi
+echo done

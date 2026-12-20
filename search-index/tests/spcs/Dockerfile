@@ -9,6 +9,6 @@ FROM python:3.12-slim-bookworm
 COPY --from=build /build/target/release/mail-index /bench/target/release/mail-index
 COPY search-index/tests/bench.py search-index/tests/service_load.py /bench/tests/
 COPY search-index/tests/spcs/run.sh search-index/tests/spcs/probe.sh /bench/
-COPY search-index/tests/spcs/stage_probe.py /bench/tests/
+COPY search-index/tests/spcs/stage_probe.py search-index/tests/spcs/hydrate.py /bench/tests/
 ENV PYTHONDONTWRITEBYTECODE=1
 ENTRYPOINT ["/bin/sh", "/bench/run.sh"]
