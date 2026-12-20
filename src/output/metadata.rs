@@ -435,6 +435,24 @@ pub struct EvidenceRecord {
     /// Property evidence only: why `decoded_value` is present or absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_status: Option<String>,
+    /// Property evidence in the named range (`0x8000` up) only: the stable
+    /// identity from this PST's Name-to-ID map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_property: Option<NamedPropertyEvidence>,
+}
+
+/// A named property's identity. `lid` or `name` is set only when resolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NamedPropertyEvidence {
+    /// resolved | unresolved_local_id | ambiguous_local_id | mapping_absent |
+    /// mapping_malformed
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_set: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

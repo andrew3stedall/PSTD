@@ -2,6 +2,17 @@
 
 _Last reviewed: 15 December 2026._
 
+## Named properties keep their identity across PSTs (#602)
+
+Named properties use IDs from `0x8000` up that each PST assigns differently. `pstd
+extract` now reads each PST's Name-to-ID map. Property rows in that range in
+`data/evidence.jsonl` carry `named_property`: the property-set GUID with its numeric
+LID or string name, or a status saying why the ID could not be translated.
+Well-known identities also get their Microsoft name in `property_name`, such as
+`PidLidReminderSet`. A new `name_to_id_map` evidence row says how the map was read.
+In the library, `NameToIdMap::local_tag` gives the local tag of a named property in a
+PST.
+
 ## Every MAPI property is decoded by its type (#601)
 
 `pstd extract` property rows in `data/evidence.jsonl` now carry `property_id`,

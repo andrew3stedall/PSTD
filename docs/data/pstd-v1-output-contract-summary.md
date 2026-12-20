@@ -177,6 +177,22 @@ Value shapes by `kind`:
 | `object` | `{"nid": n}` plus `size_bytes` when an 8-byte descriptor was read |
 | `multiple_<kind>` | array in source order; `multiple_binary` elements are hex |
 
+Properties in the named range (`0x8000` up) also carry `named_property`, translated
+through this PST's own Name-to-ID map, because local IDs differ between PSTs:
+
+```text
+named_property   {"status": "resolved", "property_set": "<guid>", "lid": 34064}
+                 {"status": "resolved", "property_set": "<guid>", "name": "Keywords"}
+                 {"status": "unresolved_local_id" | "ambiguous_local_id" |
+                            "mapping_absent" | "mapping_malformed"}
+```
+
+The stable identity is the property set with the LID or name, never the local ID in
+`property_id`. `property_name` gives the [MS-OXPROPS] name, such as
+`PidLidSideEffects`, only for well-known identities; custom properties keep their
+full identity without one. One `evidence_kind=name_to_id_map` row per run records
+whether the map was absent, malformed, or loaded, with entry and skip counts.
+
 `decode_status` values:
 
 | status | meaning |
