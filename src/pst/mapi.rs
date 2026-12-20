@@ -106,26 +106,6 @@ pub const PR_ATTACH_CONTENT_ID_A: u32 = 0x3712_001e;
 pub const PR_ATTACH_SIZE: u32 = 0x0e20_0003;
 pub const PR_ATTACHMENT_HIDDEN: u32 = 0x7ffe_000b;
 
-const KNOWN_VALUE_TYPE_CODES: &[u16] = &[
-    0x0002, // PtypInteger16
-    0x0003, // PtypInteger32
-    0x0005, // PtypFloating64
-    0x000b, // PtypBoolean
-    0x000d, // PtypObject
-    0x0014, // PtypInteger64
-    0x001e, // PtypString8
-    0x001f, // PtypString
-    0x0040, // PtypTime
-    0x0048, // PtypGuid
-    0x0102, // PtypBinary
-    0x1002, // PtypMultipleInteger16
-    0x1003, // PtypMultipleInteger32
-    0x101e, // PtypMultipleString8
-    0x101f, // PtypMultipleString
-    0x1040, // PtypMultipleTime
-    0x1102, // PtypMultipleBinary
-];
-
 pub const SELECTED_PROPERTIES: &[MapiPropertyDef] = &[
     MapiPropertyDef {
         tag: PR_SUBJECT,
@@ -475,8 +455,14 @@ pub fn property_value_type_code(tag: u32) -> u16 {
     (tag & 0xffff) as u16
 }
 
+/// Every [MS-OXCDATA] datatype a stored property can carry counts as known,
+/// whether or not PSTD has a name for the property.
 pub fn has_known_value_type(tag: u32) -> bool {
-    KNOWN_VALUE_TYPE_CODES.contains(&property_value_type_code(tag))
+    use crate::pst::mapi_types::PropertyType;
+    !matches!(
+        PropertyType::from_tag(tag),
+        PropertyType::Unsupported(_) | PropertyType::Unspecified | PropertyType::Null
+    )
 }
 
 pub fn byte_swapped_tag(tag: u32) -> u32 {
@@ -794,8 +780,10 @@ pub fn decode_string8_with_status(raw: &[u8], fallback_charset: Option<&str>) ->
     }
 }
 
+/// The resolved code page is authoritative: a leading byte-order mark is
+/// data in that code page, never a switch to another encoding.
 fn decode_with_encoding(encoding: &'static encoding_rs::Encoding, raw: &[u8]) -> (String, bool) {
-    let (decoded, _, had_errors) = encoding.decode(raw);
+    let (decoded, had_errors) = encoding.decode_without_bom_handling(raw);
     (decoded.into_owned(), had_errors)
 }
 

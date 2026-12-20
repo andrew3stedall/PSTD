@@ -213,9 +213,13 @@ pub enum TypedValue {
     MultipleBinary(Vec<String>),
 }
 
+/// A PST object value names the subnode that holds the object. A PC slot
+/// holds the NID directly; an 8-byte descriptor ([MS-PST] 2.3.3.5) adds its size.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectReference {
     pub nid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -249,6 +253,14 @@ pub enum DecodeStatus {
     OpaqueType,
     /// The datatype code is not a MAPI type PSTD recognises.
     UnsupportedType,
+    /// A Boolean byte other than 0 or 1.
+    InvalidValue,
+    /// An object slot holds a heap ID whose descriptor was not resolved.
+    ObjectDescriptorUnresolved,
+    /// A well-formed multi-value has more elements than PSTD decodes.
+    MultiValueLimitExceeded,
+    /// The value is larger than the evidence row may carry decoded.
+    ExceedsEvidenceLimit,
 }
 
 impl DecodeStatus {
@@ -262,6 +274,10 @@ impl DecodeStatus {
             Self::NonFiniteFloat => "non_finite_float",
             Self::OpaqueType => "opaque_type_raw_only",
             Self::UnsupportedType => "unsupported_type_raw_only",
+            Self::InvalidValue => "invalid_value",
+            Self::ObjectDescriptorUnresolved => "object_descriptor_unresolved",
+            Self::MultiValueLimitExceeded => "multi_value_limit_exceeded",
+            Self::ExceedsEvidenceLimit => "exceeds_evidence_limit",
         }
     }
 }
@@ -299,14 +315,32 @@ pub fn decode_typed(
         },
         PropertyType::Boolean => match raw.len() {
             // One byte in a table cell; a 4-byte inline slot in a PC.
-            1 | 2 | 4 => ok(TypedValue::Boolean(raw[0] != 0)),
+            // [MS-OXCDATA] 2.11.1 restricts the value to 0 or 1.
+            1 | 2 | 4 => match raw[0] {
+                0 | 1 => ok(TypedValue::Boolean(raw[0] == 1)),
+                _ => (None, InvalidValue),
+            },
             _ => (None, MalformedLength),
         },
-        PropertyType::Object => match exact::<4>(raw) {
-            Some(b) => ok(TypedValue::Object(ObjectReference {
-                nid: u32::from_le_bytes(b),
+        PropertyType::Object => match raw.len() {
+            4 => {
+                let hnid = u32::from_le_bytes(raw.try_into().expect("four bytes"));
+                // An HNID whose NID type bits are zero is a heap ID: it points
+                // at a descriptor the reader did not resolve, not at a node.
+                if hnid & 0x1f == 0 {
+                    (None, ObjectDescriptorUnresolved)
+                } else {
+                    ok(TypedValue::Object(ObjectReference {
+                        nid: hnid,
+                        size_bytes: None,
+                    }))
+                }
+            }
+            8 => ok(TypedValue::Object(ObjectReference {
+                nid: u32::from_le_bytes(raw[..4].try_into().expect("four bytes")),
+                size_bytes: Some(u32::from_le_bytes(raw[4..].try_into().expect("four bytes"))),
             })),
-            None => (None, MalformedLength),
+            _ => (None, MalformedLength),
         },
         PropertyType::Binary => ok(TypedValue::Binary(BinaryReference {
             size_bytes: raw.len() as u64,
@@ -351,12 +385,12 @@ pub fn decode_typed(
             Ok((value, lossy)) => (Some(value), if lossy { DecodedLossy } else { Decoded }),
             Err(status) => (None, status),
         },
-        PropertyType::ServerId | PropertyType::Restriction | PropertyType::RuleAction => {
-            (None, OpaqueType)
-        }
-        PropertyType::Unspecified | PropertyType::Null | PropertyType::Unsupported(_) => {
-            (None, UnsupportedType)
-        }
+        PropertyType::ServerId
+        | PropertyType::Restriction
+        | PropertyType::RuleAction
+        | PropertyType::Unspecified
+        | PropertyType::Null => (None, OpaqueType),
+        PropertyType::Unsupported(_) => (None, UnsupportedType),
     }
 }
 
@@ -423,11 +457,11 @@ fn decode_multiple(
 ) -> Result<(TypedValue, bool), DecodeStatus> {
     use DecodeStatus::*;
     if let Some(width) = scalar.fixed_width() {
-        if !raw.len().is_multiple_of(width) {
+        if raw.len() % width != 0 {
             return Err(MalformedMultiValue);
         }
         if raw.len() / width > MAX_MULTI_VALUE_ELEMENTS {
-            return Err(MalformedMultiValue);
+            return Err(MultiValueLimitExceeded);
         }
         let elements = raw
             .chunks_exact(width)
@@ -501,19 +535,23 @@ fn collect_fixed(scalar: ScalarType, elements: Vec<TypedValue>) -> TypedValue {
 /// Split a variable-width multi-value into its items, validating that the
 /// offset table is in bounds, starts after itself and never decreases.
 fn variable_items(raw: &[u8]) -> Result<Vec<&[u8]>, DecodeStatus> {
-    use DecodeStatus::MalformedMultiValue;
+    use DecodeStatus::{MalformedMultiValue, MultiValueLimitExceeded};
+    // An empty reference (HNID 0) is an empty value, as for packed arrays.
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
     let count = raw
         .get(..4)
         .map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")) as usize)
         .ok_or(MalformedMultiValue)?;
-    if count > MAX_MULTI_VALUE_ELEMENTS {
-        return Err(MalformedMultiValue);
-    }
     let table_end = count
         .checked_mul(4)
         .and_then(|bytes| bytes.checked_add(4))
         .filter(|end| *end <= raw.len())
         .ok_or(MalformedMultiValue)?;
+    if count > MAX_MULTI_VALUE_ELEMENTS {
+        return Err(MultiValueLimitExceeded);
+    }
     let offsets = raw[4..table_end]
         .chunks_exact(4)
         .map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")) as usize)
@@ -540,15 +578,20 @@ fn variable_items(raw: &[u8]) -> Result<Vec<&[u8]>, DecodeStatus> {
 }
 
 /// UTF-16LE text ends at the first NUL unit. An odd byte count is malformed.
+/// Non-NUL units after the terminator are dropped, so the text is lossy.
 fn utf16_text(raw: &[u8]) -> (Option<String>, bool) {
-    if !raw.len().is_multiple_of(2) {
+    if raw.len() % 2 != 0 {
         return (None, false);
     }
-    let units = raw
+    let all = raw
         .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .take_while(|unit| *unit != 0);
-    let mut lossy = false;
+        .map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let end = all
+        .clone()
+        .position(|unit| unit == 0)
+        .unwrap_or(raw.len() / 2);
+    let mut lossy = all.clone().skip(end).any(|unit| unit != 0);
+    let units = all.take(end);
     let text = char::decode_utf16(units)
         .map(|c| {
             c.unwrap_or_else(|_| {
@@ -578,6 +621,8 @@ pub fn time_value(filetime: u64) -> TimeValue {
             let nanos = (delta.rem_euclid(10_000_000) * 100) as u32;
             chrono::DateTime::from_timestamp(secs, nanos)
         })
+        // RFC 3339 has four-digit years; later instants keep only the ticks.
+        .filter(|time| chrono::Datelike::year(time) <= 9999)
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
     TimeValue { filetime, utc }
 }
@@ -675,7 +720,18 @@ mod tests {
         assert_eq!(decoded(0x000b, &[0]), TypedValue::Boolean(false));
         assert_eq!(
             decoded(0x000d, &0x0000_8044u32.to_le_bytes()),
-            TypedValue::Object(ObjectReference { nid: 0x8044 })
+            TypedValue::Object(ObjectReference {
+                nid: 0x8044,
+                size_bytes: None
+            })
+        );
+        let descriptor = [0x44u8, 0x80, 0, 0, 0x10, 0x27, 0, 0];
+        assert_eq!(
+            decoded(0x000d, &descriptor),
+            TypedValue::Object(ObjectReference {
+                nid: 0x8044,
+                size_bytes: Some(10_000)
+            })
         );
         assert_eq!(
             decoded(0x0014, &(-9i64).to_le_bytes()),
@@ -714,6 +770,15 @@ mod tests {
         let (value, status) = decode_typed(0x8001_001e, &[0xc3, 0x28], Some("utf-8"));
         assert_eq!(status, DecodeStatus::DecodedLossy);
         assert!(value.is_some());
+        // Text after an embedded NUL is dropped, so the decoding is lossy.
+        let mut embedded = utf16z("ab");
+        embedded.extend(utf16z("cd"));
+        let (value, status) = decode_typed(0x8001_001f, &embedded, None);
+        assert_eq!(value, Some(TypedValue::String("ab".into())));
+        assert_eq!(status, DecodeStatus::DecodedLossy);
+        // A byte-order mark never overrides the context code page.
+        let (value, _) = decode_typed(0x8001_001e, &[0xef, 0xbb, 0xbf, 0x41, 0], Some("gbk"));
+        assert_ne!(value, Some(TypedValue::String("A".into())));
         let lone_surrogate = 0xd800u16.to_le_bytes();
         assert_eq!(
             status_of(0x001f, &lone_surrogate),
@@ -791,6 +856,9 @@ mod tests {
             decoded(0x101f, &variable(&[])),
             TypedValue::MultipleString(vec![])
         );
+        // An empty reference decodes as an empty list for every layout.
+        assert_eq!(decoded(0x101f, &[]), TypedValue::MultipleString(vec![]));
+        assert_eq!(decoded(0x1003, &[]), TypedValue::MultipleInteger32(vec![]));
     }
 
     #[test]
@@ -801,6 +869,13 @@ mod tests {
         assert_eq!(status(0x0040, &[0; 9]), DecodeStatus::MalformedLength);
         assert_eq!(status(0x0048, &[0; 15]), DecodeStatus::MalformedLength);
         assert_eq!(status(0x000b, &[]), DecodeStatus::MalformedLength);
+        assert_eq!(status(0x000b, &[2, 0, 0, 0]), DecodeStatus::InvalidValue);
+        // A heap ID in an object slot is not a node reference.
+        assert_eq!(
+            status(0x000d, &0x0000_0020u32.to_le_bytes()),
+            DecodeStatus::ObjectDescriptorUnresolved
+        );
+        assert_eq!(status(0x000d, &[1, 2, 3]), DecodeStatus::MalformedLength);
         assert_eq!(status(0x001f, &[0x41]), DecodeStatus::MalformedLength);
         assert_eq!(
             status(0x0005, &f64::NAN.to_le_bytes()),
@@ -832,13 +907,21 @@ mod tests {
             status(0x101f, &[0, 0, 0, 0, 1]),
             DecodeStatus::MalformedMultiValue
         );
-        // Hostile count is bounded before allocation.
+        // A count the offset table cannot hold is malformed before allocation.
         assert_eq!(
             status(0x1102, &u32::MAX.to_le_bytes()),
             DecodeStatus::MalformedMultiValue
         );
+        // A well-formed but oversized value is a limit, not corruption.
+        let many = vec![0u8; 2 * (MAX_MULTI_VALUE_ELEMENTS + 1)];
+        assert_eq!(status(0x1002, &many), DecodeStatus::MultiValueLimitExceeded);
+        let empty_items = vec![&[][..]; MAX_MULTI_VALUE_ELEMENTS + 1];
+        assert_eq!(
+            status(0x1102, &variable(&empty_items)),
+            DecodeStatus::MultiValueLimitExceeded
+        );
         assert_eq!(status(0x00fb, &[1, 2]), DecodeStatus::OpaqueType);
-        assert_eq!(status(0x0001, &[]), DecodeStatus::UnsupportedType);
+        assert_eq!(status(0x0001, &[]), DecodeStatus::OpaqueType);
         assert_eq!(status(0x0099, &[1]), DecodeStatus::UnsupportedType);
         assert_eq!(status(0x1099, &[1]), DecodeStatus::UnsupportedType);
     }
@@ -854,6 +937,12 @@ mod tests {
     #[test]
     fn time_values_outside_the_calendar_keep_only_raw_ticks() {
         assert_eq!(time_value(u64::MAX).utc, None);
+        // Year 10000 has no RFC 3339 form.
+        assert_eq!(time_value(2_650_467_744_000_000_000).utc, None);
+        assert_eq!(
+            time_value(2_650_467_743_990_000_000).utc.as_deref(),
+            Some("9999-12-31T23:59:59Z")
+        );
         assert_eq!(time_value(0).utc.as_deref(), Some("1601-01-01T00:00:00Z"));
     }
 

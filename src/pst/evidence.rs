@@ -5,7 +5,9 @@ use crate::output::metadata::EvidenceRecord;
 use crate::pst::mapi::property_def;
 use crate::pst::mapi_types::{decode_typed, DecodeStatus, PropertyType};
 use crate::pst::primitives::{BlockId, NodeId};
-use crate::pst::property_context::{PropertyContext, PropertyValue};
+use crate::pst::property_context::{
+    PropertyContext, PropertyValue, PQ10_TRAVERSAL_STATUS_TAG, UNRESOLVED_REFERENCE_STATUS,
+};
 use crate::pst::subnodes::SubnodeReference;
 
 const MAX_RAW_EVIDENCE_BYTES: usize = 64 * 1024;
@@ -51,20 +53,23 @@ pub fn property_records(
         .collect()
 }
 
-/// The PQ10 traversal marker is a synthetic status row, not a source property.
-const SYNTHETIC_STATUS_TAG: u32 = 0xffff_fffe;
-const UNRESOLVED_STATUS: &str = "property_value_reference_unresolved";
-
 fn typed_fields(value: &PropertyValue, string8_charset: Option<&str>) -> EvidenceRecord {
     let mut record = EvidenceRecord::default();
-    if value.tag == SYNTHETIC_STATUS_TAG {
+    if value.tag == PQ10_TRAVERSAL_STATUS_TAG {
         return record;
     }
     record.property_id = Some(format!("0x{:04x}", value.tag >> 16));
     record.property_type = Some(PropertyType::from_tag(value.tag).name());
     record.property_name = property_def(value.tag).map(|def| def.name.to_string());
-    let (decoded, status) = if value.status == UNRESOLVED_STATUS {
+    let (decoded, status) = if value.status == UNRESOLVED_REFERENCE_STATUS {
         (None, DecodeStatus::HnidUnresolved)
+    } else if value.raw.len() > MAX_RAW_EVIDENCE_BYTES
+        && PropertyType::from_tag(value.tag) != PropertyType::Binary
+    {
+        // The row carries at most this many raw bytes, so it carries no
+        // decoded value that would restate more of them. A scalar binary
+        // value is only its size, so it stays bounded at any length.
+        (None, DecodeStatus::ExceedsEvidenceLimit)
     } else {
         decode_typed(value.tag, &value.raw, string8_charset)
     };
@@ -155,6 +160,122 @@ fn raw_fields(bytes: &[u8]) -> (u64, Option<String>, Option<String>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::pst::bth::{BthEntry, BthHeader, BthMap};
+    use serde_json::json;
+
+    fn bth(entries: Vec<(u32, Vec<u8>)>) -> BthMap {
+        BthMap {
+            header: BthHeader {
+                key_size: 4,
+                value_size: 0,
+                entry_count: entries.len() as u16,
+                root_allocation: 0,
+            },
+            entries: entries
+                .into_iter()
+                .map(|(tag, value)| BthEntry {
+                    unresolved_hnid: None,
+                    key: tag.to_le_bytes().to_vec(),
+                    value,
+                })
+                .collect(),
+        }
+    }
+
+    fn rows_for(entries: Vec<(u32, Vec<u8>)>) -> Vec<serde_json::Value> {
+        let report = PropertyContext::from_bth_with_fallback_charset(&bth(entries), None).unwrap();
+        property_records(
+            "msg-test",
+            NodeId(0x24),
+            BlockId(0x80),
+            &report.context,
+            Some(report.charset_resolution.charset.as_str()),
+        )
+        .into_iter()
+        .map(|record| serde_json::to_value(record).unwrap())
+        .collect()
+    }
+
+    fn row<'a>(rows: &'a [serde_json::Value], tag: u32) -> &'a serde_json::Value {
+        let id = format!("0x{:04x}", tag >> 16);
+        rows.iter()
+            .find(|row| row["property_id"] == id)
+            .unwrap_or_else(|| panic!("row {id}"))
+    }
+
+    #[test]
+    fn string8_rows_use_the_code_page_the_context_resolves() {
+        // PidTagMessageCodepage 1252 selects windows-1252 for String8 values,
+        // registered or not: 0x80 is the euro sign there, not U+0080.
+        let rows = rows_for(vec![
+            (0x3ffd_0003, 1252u32.to_le_bytes().to_vec()),
+            (0x0037_001e, vec![0x80, b'1', 0]),
+            (0x8123_001e, vec![0x93, b'q', 0x94, 0]),
+            (0x8124_101e, {
+                let mut mv = 1u32.to_le_bytes().to_vec();
+                mv.extend(8u32.to_le_bytes());
+                mv.extend([0x80, 0]);
+                mv
+            }),
+        ]);
+        assert_eq!(
+            row(&rows, 0x0037_001e)["decoded_value"],
+            json!({"kind": "string", "value": "\u{20ac}1"})
+        );
+        assert_eq!(row(&rows, 0x0037_001e)["property_name"], "subject");
+        assert_eq!(
+            row(&rows, 0x8123_001e)["decoded_value"],
+            json!({"kind": "string", "value": "\u{201c}q\u{201d}"})
+        );
+        assert!(row(&rows, 0x8123_001e).get("property_name").is_none());
+        assert_eq!(
+            row(&rows, 0x8124_101e)["decoded_value"],
+            json!({"kind": "multiple_string", "value": ["\u{20ac}"]})
+        );
+    }
+
+    #[test]
+    fn lossy_and_failed_decodes_reach_the_row_with_raw_bytes() {
+        let rows = rows_for(vec![
+            (0x3ffd_0003, 65001u32.to_le_bytes().to_vec()), // UTF-8
+            (0x8001_001e, vec![0xc3, 0x28, 0]),
+            (0x8002_0003, vec![1, 2, 3]),
+            (0x8003_000b, vec![7, 0, 0, 0]),
+        ]);
+        assert_eq!(row(&rows, 0x8001_001e)["decode_status"], "decoded_lossy");
+        assert_eq!(row(&rows, 0x8001_001e)["raw_bytes_hex"], "c32800");
+        assert_eq!(row(&rows, 0x8002_0003)["decode_status"], "malformed_length");
+        assert!(row(&rows, 0x8002_0003).get("decoded_value").is_none());
+        assert_eq!(row(&rows, 0x8002_0003)["raw_bytes_hex"], "010203");
+        assert_eq!(row(&rows, 0x8003_000b)["decode_status"], "invalid_value");
+    }
+
+    #[test]
+    fn values_beyond_the_evidence_limit_are_not_decoded_into_the_row() {
+        let large_text: Vec<u8> = "x"
+            .repeat(super::MAX_RAW_EVIDENCE_BYTES)
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let rows = rows_for(vec![
+            (0x1000_001f, large_text),
+            (0x8001_0102, vec![0; super::MAX_RAW_EVIDENCE_BYTES + 1]),
+        ]);
+        let body = row(&rows, 0x1000_001f);
+        assert_eq!(body["decode_status"], "exceeds_evidence_limit");
+        assert!(body.get("decoded_value").is_none());
+        assert_eq!(
+            body["raw_bytes_hex"].as_str().unwrap().len(),
+            2 * super::MAX_RAW_EVIDENCE_BYTES
+        );
+        // A scalar binary value is described by size only, at any length.
+        assert_eq!(
+            row(&rows, 0x8001_0102)["decoded_value"],
+            json!({"kind": "binary", "value": {"size_bytes": super::MAX_RAW_EVIDENCE_BYTES + 1}})
+        );
+    }
+
     use std::collections::HashMap;
 
     use super::property_records;

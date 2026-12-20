@@ -43,8 +43,15 @@ fn property_evidence(input: &Path) -> Vec<Value> {
             );
         }
     }
-    rows.retain(|row| row["evidence_kind"] == "property" && row.get("property_id").is_some());
-    rows
+    rows.retain(|row| row["evidence_kind"] == "property");
+    // Only the synthetic traversal status row lacks a property identity.
+    let (source, synthetic): (Vec<Value>, Vec<Value>) = rows
+        .into_iter()
+        .partition(|row| row.get("property_id").is_some());
+    assert!(synthetic
+        .iter()
+        .all(|row| row["property_tag"] == 0xffff_fffeu32));
+    source
 }
 
 #[test]
@@ -118,4 +125,31 @@ fn unresolved_references_are_distinguished_from_decode_failures() {
         .iter()
         .filter(|row| row["decode_status"] != "hnid_unresolved")
         .all(|row| row["decode_status"] == "decoded"));
+}
+
+#[test]
+fn every_upstream_fixture_property_has_a_type_and_an_explicit_status() {
+    for fixture in [
+        "tests/fixtures/pst/sample.pst",
+        "tests/fixtures/upstream/tika-testPST.pst",
+        "tests/fixtures/upstream/tika-various-body-types.pst",
+        "tests/fixtures/upstream/java-libpst-dist-list.pst",
+    ] {
+        let rows = property_evidence(Path::new(fixture));
+        assert!(!rows.is_empty(), "{fixture}");
+        for row in &rows {
+            assert!(row["property_type"].as_str().is_some(), "{fixture}: {row}");
+            let status = row["decode_status"].as_str().expect("decode_status");
+            assert_eq!(
+                row.get("decoded_value").is_some(),
+                status == "decoded" || status == "decoded_lossy",
+                "{fixture}: {row}"
+            );
+            // A known datatype is never reported as a suspicious key.
+            assert!(
+                !row["status"].as_str().unwrap().contains("suspicious"),
+                "{fixture}: {row}"
+            );
+        }
+    }
 }
