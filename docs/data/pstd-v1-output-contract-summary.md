@@ -145,6 +145,36 @@ attachment references so a consumer can retrieve or materialize them independent
 The public `pstd::output::reconstruction::reconstruct_email` helper accepts one row
 and separately retrieved attachment payloads and returns deterministic EML bytes.
 
+### Folders, deleted items and counts
+
+`folders.jsonl` carries each folder's own counts: `item_count_total`
+(`PidTagContentCount`), `item_count_unread`, `item_count_associated`
+(`PidTagAssociatedContentCount`) and `has_subfolders`, each `null` when the folder does
+not record it. `child_folder_count` is the number of decoded child folders.
+
+Deleted Items is the folder the message store names in `PidTagIpmWastebasketEntryId`,
+accepted only when the EntryID's provider UID equals the store's `PidTagRecordKey` and
+its NID is a normal folder. That folder has `folder_role: "deleted_items"`; a folder
+name is never used, so a localized name such as `Éléments supprimés` is found too.
+Folder envelopes in that subtree, and normal messages in it, have
+`visibility: "deleted"` in `items.jsonl`; associated items stay `associated`. Under a
+`-t` item-type filter a deleted item routes as `filtered_deleted` unless
+`--include-deleted` is set. Canonical records are never dropped. This is logical
+Deleted Items membership, not recovery of physically deleted PST records. When the
+store's EntryID cannot be trusted, nothing is marked deleted and an info diagnostic
+(`wastebasket_unverified` or `wastebasket_folder_not_decoded`) says why.
+
+Each `item_routing_counts.jsonl` row adds `associated_item_count`,
+`deleted_item_count` and `count_status`, which compares distinct decoded source nodes
+with the folder's own counts:
+
+```text
+counts_reconciled; content=matched; associated=matched
+counts_partially_reconciled; content=matched; associated=source_unavailable
+counts_differ; content=matched; associated=source_228_decoded_0
+not_applicable_root | not_applicable_search_folder | not_applicable_no_folder_record
+```
+
 ### Property evidence
 
 `data/evidence.jsonl` keeps one `evidence_kind=property` row per source property of

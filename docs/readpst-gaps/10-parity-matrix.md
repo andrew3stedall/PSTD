@@ -148,7 +148,7 @@ PSTD-unsupported statuses. None are promoted to ordinary email.
 | CLI-05 | Overwrite/unique output policy | Partial | Explicit policy in run config and adapter tests. |
 | CLI-06 | Fallback charset (`-C`) | Partial | Validated `iso-8859-1`, `windows-1252`/`cp1252`, `utf-8`, Shift-JIS/`cp932`, GBK/`cp936`, EUC-KR/`cp949`, and Big5/`cp950` fallbacks reach message, folder, table-row attachment, and embedded-message property contexts; supported per-context `PR_MESSAGE_CODEPAGE`/`PR_INTERNET_CPID` values now select String8 decoding, with raw evidence/provenance, explicit malformed-conversion counts, and fail-closed conflicts. Broader item-level and producer corpus coverage remains open. |
 | CLI-07 | Prefer UTF-8 (`-8`) | Partial | Explicit body/output encoding policy with raw-byte retention. |
-| CLI-08 | Include deleted items (`-D`) | Gap | Deleted traversal, filter, counts, and scoped records. |
+| CLI-08 | Include deleted items (`-D`) | Partial | Deleted Items is identified from the store's `PidTagIpmWastebasketEntryId` (provider UID checked against `PidTagRecordKey`), not a folder name, so localized names work (#604). Its subtree has `visibility: deleted`; under `-t` filters deleted items route as `filtered_deleted` unless `--include-deleted`, and canonical records are kept. Identified on all four upstream fixtures, including the French `Éléments supprimés`. No fixture holds items in Deleted Items, so deleted-item routing is proven by synthetic tests only; readpst parity for the default (unfiltered) EML profiles is not yet pinned. |
 | CLI-09 | Item-type filter (`-t`) | Partial | Applied to every named mail/typed output projection through routed source identities; broad mixed-folder differential evidence remains. |
 | CLI-10 | Attachment extension allow-list (`-a`) | Implemented | Normalized case-insensitive filtering applies across mailbox, separate, KMail, and MSG/EML projections; filtered decisions are explicit and canonical attachment records/payloads remain complete. |
 | CLI-11 | Suppress synthetic RTF attachment (`-b`) | Partial | Adapter policy that does not erase canonical RTF evidence. |
@@ -176,9 +176,9 @@ PSTD-unsupported statuses. None are promoted to ordinary email.
 | ID | Capability | Status | Closure evidence |
 |---|---|---|---|
 | ITEM-01 | Folder hierarchy and paths | Partial | Complete folder ownership across producers and duplicate-name cases. |
-| ITEM-02 | Content/unread/associated/child counts | Partial | Counts reconcile with typed item statuses. |
+| ITEM-02 | Content/unread/associated/child counts | Partial | Folders carry content, unread and associated counts and the subfolder flag from their own properties, and decoded child counts (#604). `item_routing_counts.jsonl` reconciles distinct decoded normal and associated items against them in `count_status`. Every folder on the four upstream fixtures reconciles its content count; tika-various-body-types Inbox reports 228 associated items with no associated nodes in the PST, recorded as `counts_differ`. Search folders are not reconciled. |
 | ITEM-03 | Mixed item types in one folder | Partial | Production routing statuses plus a synthetic mixed-folder class matrix; an admissible mixed PST and typed output adapters remain required. |
-| ITEM-04 | Deleted and associated contents | Gap | Visible/deleted/associated filtering with explicit counts. |
+| ITEM-04 | Deleted and associated contents | Partial | Visible, deleted and associated items carry explicit visibility and per-folder counts, and route by `--include-deleted` and `--include-associated` (#604). Orphaned associated rows (a folder count with no decodable nodes) are reported, not recovered. Physically deleted record recovery is out of scope. |
 | ITEM-05 | Ordinary note/email | Partial | Broader message metadata/body/attachment corpus. |
 | ITEM-06 | Schedule/meeting email | Gap | Email plus validated `text/calendar` part. |
 | ITEM-07 | Appointment/event | Partial | Typed appointment record and deterministic iCalendar profile; recurrence/date property corpus remains required. |

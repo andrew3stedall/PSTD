@@ -2,6 +2,18 @@
 
 _Last reviewed: 15 December 2026._
 
+## Deleted Items from the store, and reconciled folder counts (#604)
+
+Deleted Items is now the folder the message store names as its wastebasket, checked
+against the store's own UID, instead of a folder name, so localized names such as
+`Éléments supprimés` are found. That folder has `folder_role: "deleted_items"`, and
+its subtree and normal messages in it have `visibility: "deleted"` in `items.jsonl`;
+with a `-t` filter they route as `filtered_deleted` unless `--include-deleted`.
+Folders now report `item_count_unread`, `item_count_associated`, `has_subfolders` and
+a decoded `child_folder_count`, and `item_routing_counts.jsonl` adds
+`associated_item_count`, `deleted_item_count` and a `count_status` that compares
+decoded items with each folder's own counts.
+
 ## Named properties keep their identity across PSTs (#602)
 
 Named properties use IDs from `0x8000` up that each PST assigns differently. `pstd

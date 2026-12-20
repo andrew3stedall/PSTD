@@ -174,7 +174,7 @@ jobs:
                   'folder_name': 'node_122',
                   'folder_path': '/node_122',
                   'item_count_total': 0,
-                  'child_folder_count': None,
+                  'child_folder_count': 5,
               },
               {
                   'folder_key': 'folder_f65c580d3cda4ace',
@@ -183,7 +183,7 @@ jobs:
                   'folder_name': 'SPAM Search Folder 2',
                   'folder_path': '/SPAM Search Folder 2',
                   'item_count_total': 0,
-                  'child_folder_count': None,
+                  'child_folder_count': 0,
               },
               {
                   'folder_key': 'folder_b6721eebbda60057',
@@ -192,7 +192,7 @@ jobs:
                   'folder_name': 'Début du fichier de données Outlook',
                   'folder_path': '/Début du fichier de données Outlook',
                   'item_count_total': 7,
-                  'child_folder_count': None,
+                  'child_folder_count': 1,
               },
               {
                   'folder_key': 'folder_5769a9840120442c',
@@ -201,7 +201,7 @@ jobs:
                   'folder_name': 'Racine (pour la recherche)',
                   'folder_path': '/Racine (pour la recherche)',
                   'item_count_total': 0,
-                  'child_folder_count': None,
+                  'child_folder_count': 0,
               },
               {
                   'folder_key': 'folder_e04c6c42560935fe',
@@ -210,7 +210,7 @@ jobs:
                   'folder_name': 'Éléments supprimés',
                   'folder_path': '/Début du fichier de données Outlook/Éléments supprimés',
                   'item_count_total': 0,
-                  'child_folder_count': None,
+                  'child_folder_count': 0,
               },
               {
                   'folder_key': 'folder_dcc9052e2b2f88d3',
@@ -219,7 +219,7 @@ jobs:
                   'folder_name': 'IPM_COMMON_VIEWS',
                   'folder_path': '/IPM_COMMON_VIEWS',
                   'item_count_total': 0,
-                  'child_folder_count': None,
+                  'child_folder_count': 0,
               },
               {
                   'folder_key': 'folder_04676627187d2114',
@@ -228,7 +228,7 @@ jobs:
                   'folder_name': 'ItemProcSearch',
                   'folder_path': '/ItemProcSearch',
                   'item_count_total': 0,
-                  'child_folder_count': None,
+                  'child_folder_count': 0,
               },
           ]
           if actual_folders != expected_folders:
