@@ -1,9 +1,10 @@
 use sha2::{Digest, Sha256};
 
 use crate::output::ids;
-use crate::output::metadata::EvidenceRecord;
+use crate::output::metadata::{EvidenceRecord, NamedPropertyEvidence};
 use crate::pst::mapi::property_def;
 use crate::pst::mapi_types::{decode_typed, DecodeStatus, PropertyType};
+use crate::pst::named_properties::{known_named_property, NameToIdMap, NamedKind, NamedResolution};
 use crate::pst::primitives::{BlockId, NodeId};
 use crate::pst::property_context::{
     PropertyContext, PropertyValue, PQ10_TRAVERSAL_STATUS_TAG, UNRESOLVED_REFERENCE_STATUS,
@@ -22,6 +23,7 @@ pub fn property_records(
     data_block_id: BlockId,
     properties: &PropertyContext,
     string8_charset: Option<&str>,
+    names: &NameToIdMap,
 ) -> Vec<EvidenceRecord> {
     let mut values = properties.values.values().collect::<Vec<_>>();
     values.sort_by_key(|value| value.tag);
@@ -47,20 +49,42 @@ pub fn property_records(
                 raw_sha256,
                 raw_bytes_hex,
                 status: value.status.clone(),
-                ..typed_fields(value, string8_charset)
+                ..typed_fields(value, string8_charset, names)
             }
         })
         .collect()
 }
 
-fn typed_fields(value: &PropertyValue, string8_charset: Option<&str>) -> EvidenceRecord {
+fn typed_fields(
+    value: &PropertyValue,
+    string8_charset: Option<&str>,
+    names: &NameToIdMap,
+) -> EvidenceRecord {
     let mut record = EvidenceRecord::default();
     if value.tag == PQ10_TRAVERSAL_STATUS_TAG {
         return record;
     }
-    record.property_id = Some(format!("0x{:04x}", value.tag >> 16));
+    let property_id = (value.tag >> 16) as u16;
+    record.property_id = Some(format!("0x{property_id:04x}"));
     record.property_type = Some(PropertyType::from_tag(value.tag).name());
-    record.property_name = property_def(value.tag).map(|def| def.name.to_string());
+    if !NameToIdMap::is_named_property_id(property_id) {
+        record.property_name = property_def(value.tag).map(|def| def.name.to_string());
+    } else {
+        let resolution = names.resolve(property_id);
+        let mut named = NamedPropertyEvidence {
+            status: resolution.status().to_string(),
+            ..NamedPropertyEvidence::default()
+        };
+        if let NamedResolution::Resolved(key) = resolution {
+            named.property_set = key.property_set.clone();
+            match &key.kind {
+                NamedKind::Lid(lid) => named.lid = Some(*lid),
+                NamedKind::Name(name) => named.name = Some(name.clone()),
+            }
+            record.property_name = known_named_property(key).map(str::to_string);
+        }
+        record.named_property = Some(named);
+    }
     let (decoded, status) = if value.status == UNRESOLVED_REFERENCE_STATUS {
         (None, DecodeStatus::HnidUnresolved)
     } else if value.raw.len() > MAX_RAW_EVIDENCE_BYTES
@@ -95,6 +119,21 @@ pub fn property_failure_record(
         None,
         None,
         status,
+    )
+}
+
+/// One row per PST saying whether and how this PST's Name-to-ID map was read.
+pub fn name_to_id_map_record(pst_id: &str, names: &NameToIdMap) -> EvidenceRecord {
+    evidence_record(
+        pst_id,
+        "name_to_id_map",
+        format!(
+            "node_{:x}",
+            crate::pst::named_properties::NID_NAME_TO_ID_MAP
+        ),
+        None,
+        None,
+        &names.status,
     )
 }
 
@@ -194,6 +233,7 @@ mod tests {
             BlockId(0x80),
             &report.context,
             Some(report.charset_resolution.charset.as_str()),
+            &crate::pst::named_properties::NameToIdMap::absent(),
         )
         .into_iter()
         .map(|record| serde_json::to_value(record).unwrap())
@@ -320,6 +360,7 @@ mod tests {
             BlockId(0x80),
             &PropertyContext::from_values(values),
             None,
+            &crate::pst::named_properties::NameToIdMap::absent(),
         );
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].raw_size_bytes, 2);

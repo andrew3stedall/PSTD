@@ -7,6 +7,19 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 fn property_evidence(input: &Path) -> Vec<Value> {
+    let mut rows = evidence(input);
+    rows.retain(|row| row["evidence_kind"] == "property");
+    // Only the synthetic traversal status row lacks a property identity.
+    let (source, synthetic): (Vec<Value>, Vec<Value>) = rows
+        .into_iter()
+        .partition(|row| row.get("property_id").is_some());
+    assert!(synthetic
+        .iter()
+        .all(|row| row["property_tag"] == 0xffff_fffeu32));
+    source
+}
+
+fn evidence(input: &Path) -> Vec<Value> {
     let output = tempfile::tempdir().expect("output directory");
     let config = pstd::config::ExtractConfig {
         input: input.to_path_buf(),
@@ -43,15 +56,7 @@ fn property_evidence(input: &Path) -> Vec<Value> {
             );
         }
     }
-    rows.retain(|row| row["evidence_kind"] == "property");
-    // Only the synthetic traversal status row lacks a property identity.
-    let (source, synthetic): (Vec<Value>, Vec<Value>) = rows
-        .into_iter()
-        .partition(|row| row.get("property_id").is_some());
-    assert!(synthetic
-        .iter()
-        .all(|row| row["property_tag"] == 0xffff_fffeu32));
-    source
+    rows
 }
 
 #[test]
@@ -150,6 +155,85 @@ fn every_upstream_fixture_property_has_a_type_and_an_explicit_status() {
                 !row["status"].as_str().unwrap().contains("suspicious"),
                 "{fixture}: {row}"
             );
+            // Every named-range property resolves through the fixture's own map.
+            if row["property_id"].as_str().unwrap() >= "0x8000" {
+                assert_eq!(
+                    row["named_property"]["status"], "resolved",
+                    "{fixture}: {row}"
+                );
+            }
         }
     }
+}
+
+/// Local named-property IDs for one identity, from one PST's evidence.
+fn local_ids(rows: &[Value], property_set: &str, lid: u64) -> Vec<String> {
+    let mut ids: Vec<String> = rows
+        .iter()
+        .filter(|row| {
+            row["named_property"]["property_set"] == property_set
+                && row["named_property"]["lid"] == lid
+        })
+        .map(|row| row["property_id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+#[test]
+fn named_properties_resolve_through_each_psts_own_map() {
+    const PSETID_COMMON: &str = "00062008-0000-0000-c000-000000000046";
+    const PID_LID_SIDE_EFFECTS: u64 = 0x8510;
+    let first = property_evidence(Path::new("tests/fixtures/upstream/tika-testPST.pst"));
+    let second = property_evidence(Path::new(
+        "tests/fixtures/upstream/tika-various-body-types.pst",
+    ));
+    // The same semantic property has a different local ID in each PST.
+    assert_eq!(
+        local_ids(&first, PSETID_COMMON, PID_LID_SIDE_EFFECTS),
+        ["0x8010"]
+    );
+    assert_eq!(
+        local_ids(&second, PSETID_COMMON, PID_LID_SIDE_EFFECTS),
+        ["0x8011"]
+    );
+    for rows in [&first, &second] {
+        let named: Vec<&Value> = rows
+            .iter()
+            .filter(|row| row.get("named_property").is_some())
+            .collect();
+        assert!(!named.is_empty());
+        for row in &named {
+            assert_eq!(row["named_property"]["status"], "resolved", "{row}");
+            assert!(row["property_id"].as_str().unwrap() >= "0x8000");
+        }
+        let side_effects = named
+            .iter()
+            .find(|row| {
+                row["named_property"]["lid"] == PID_LID_SIDE_EFFECTS
+                    && row["named_property"]["property_set"] == PSETID_COMMON
+            })
+            .unwrap();
+        assert_eq!(side_effects["property_name"], "PidLidSideEffects");
+        // String-named properties keep custom names PSTD has no registry entry for.
+        assert!(named.iter().any(|row| {
+            row["named_property"]["property_set"] == "00020386-0000-0000-c000-000000000046"
+                && row["named_property"]["name"].is_string()
+                && row.get("property_name").is_none()
+        }));
+        // Standard properties never carry a named identity.
+        assert!(rows
+            .iter()
+            .filter(|row| row["property_id"].as_str().unwrap() < "0x8000")
+            .all(|row| row.get("named_property").is_none()));
+    }
+    let map = evidence(Path::new("tests/fixtures/upstream/tika-testPST.pst"))
+        .into_iter()
+        .find(|row| row["evidence_kind"] == "name_to_id_map")
+        .expect("map status row");
+    assert!(map["status"]
+        .as_str()
+        .unwrap()
+        .starts_with("name_to_id_map_loaded; entries="));
 }

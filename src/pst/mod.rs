@@ -31,6 +31,7 @@ pub mod message_ownership;
 pub mod message_table;
 pub mod message_table_membership;
 pub mod messages;
+pub mod named_properties;
 pub mod nbt;
 pub mod node_payload;
 pub mod payload;
