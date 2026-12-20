@@ -1,7 +1,9 @@
 """Run search-index/export.sql in Snowflake, build the download and compare it with a local build.
 
 The upstream tables must already hold the corpus (tests/snowflake/01_load.sql) and the reference
-directory must hold a scale_rehearsal.py run of the same corpus with results.json.
+directory must hold a scale_rehearsal.py run of the same corpus with results.json. With --parent the
+run is a delta (tests/snowflake/02_load_delta.sql) built into --root on top of the Snowflake parent and
+compared with the same generator delta built locally (--local-export, --local-root, --local-manifest).
 Needs the Snowflake CLI (`snow`) with a named connection.
 """
 import argparse
@@ -25,6 +27,30 @@ def snow(connection, sql_file, log):
     if output.returncode:
         raise RuntimeError(f"snow sql failed, see {log}")
     return json.loads(output.stdout), round(time.monotonic() - started, 3)
+
+
+def summarise(root, sha, query_file):
+    """Pack integrity, listing and query hits of any generation, for comparing two builds."""
+    path = root / "manifests" / f"{sha}.json"
+    manifest = json.loads(path.read_bytes())
+    if digest(path) != sha:
+        raise ValueError("manifest digest mismatch")
+    for pack in manifest["packs"]:
+        pack_path = root / pack["path"]
+        if pack_path.stat().st_size != pack["bytes"] or digest(pack_path) != pack["sha256"]:
+            raise ValueError("pack length or digest mismatch")
+    exe = RELEASE / "mail-index"
+    listing = subprocess.check_output([exe, "list", "--root", root, "--manifest", sha])
+    result = subprocess.check_output(
+        [exe, "query", "--root", root, "--manifest", sha, "--queries", query_file])
+    hits = [json.loads(line)["hits"] for line in result.splitlines()]
+    if len(hits) != len(query_file.read_bytes().splitlines()) or not any(hits):
+        raise ValueError("missing query results")
+    return {"manifest": sha, "parent": manifest["parent"], "pack_count": len(manifest["packs"]),
+            "counts": manifest["counts"], "listing_rows": len(listing.splitlines()),
+            "listing_sha256": hashlib.sha256(listing).hexdigest(),
+            "hits_sha256": hashlib.sha256(json.dumps(hits, sort_keys=True).encode()).hexdigest(),
+            "queries": len(hits)}
 
 
 def render(run, docs_per_shard, shards, warehouse):
@@ -65,11 +91,24 @@ def main():
     parser.add_argument("--docs-per-shard", type=int, default=50_000)
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--memory-mb", type=int, default=2048)
+    parser.add_argument("--parent", help="parent manifest in --root: export a delta")
+    parser.add_argument("--root", type=Path, help="index root holding the parent")
+    parser.add_argument("--watermark", type=int, default=1)
+    parser.add_argument("--local-export", type=Path, help="the same delta as generated locally")
+    parser.add_argument("--local-root", type=Path, help="root of the local delta build")
+    parser.add_argument("--local-manifest", help="manifest of the local delta build")
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir()
-    reference = json.loads((args.reference / "results.json").read_bytes())
-    count = reference["messages"]
+    query_file = args.reference / "queries.jsonl"
+    if args.parent:
+        local = json.loads((args.local_export / "export.json").read_bytes())
+        count = local["work_count"]
+        reference_rows = {t: sum(e[t]["rows"] for e in local["shards"]) for t in TABLES}
+    else:
+        reference = json.loads((args.reference / "results.json").read_bytes())
+        count = reference["messages"]
+        reference_rows = reference["input_rows"]
     shards = -(-count // args.docs_per_shard)
 
     sql = work / "export.sql"
@@ -106,15 +145,17 @@ def main():
         entries.append(shard)
     if sum(e["head"]["rows"] for e in entries) != count:
         raise ValueError("head rows do not add up to the reference message count")
-    export = {"version": 1, "run": args.run, "kind": "bootstrap", "parent": None,
-              "policy_epoch": 1, "watermark": 1, "work_count": count, "shards": entries}
+    export = {"version": 1, "run": args.run, "kind": "delta" if args.parent else "bootstrap",
+              "parent": args.parent, "policy_epoch": 1, "watermark": args.watermark,
+              "work_count": count, "shards": entries}
     (source / "export.json").write_text(json.dumps(export, sort_keys=True))
     input_rows = {t: sum(e[t]["rows"] for e in entries) for t in TABLES}
-    if input_rows != reference["input_rows"]:
+    if input_rows != reference_rows:
         raise ValueError(f"row totals differ from the reference: {input_rows}")
 
-    root = work / "index"
-    root.mkdir()
+    root = args.root.resolve() if args.parent else work / "index"
+    if not args.parent:
+        root.mkdir()
     started = time.monotonic()
     log = work / "build.json"
     with log.open("wb") as out:
@@ -123,9 +164,14 @@ def main():
                        stdout=out, check=True)
     build_seconds = round(time.monotonic() - started, 3)
     outcome = json.loads(log.read_bytes())
-    query_file = args.reference / "queries.jsonl"
-    validation = validate(root, outcome["manifest"], count, query_file)
-    expected = reference["first"]["validation"]
+    if outcome["status"] != "built":
+        raise ValueError(f"expected a new generation, got {outcome}")
+    if args.parent:
+        validation = summarise(root, outcome["manifest"], query_file)
+        expected = summarise(args.local_root, args.local_manifest, query_file)
+    else:
+        validation = validate(root, outcome["manifest"], count, query_file)
+        expected = reference["first"]["validation"]
     # export.sql reshards by global sent order, so only the segment count may differ.
     def content(counts):
         return {k: v for k, v in counts.items() if k != "segments"}
@@ -137,12 +183,12 @@ def main():
                                             text=True).strip(),
         "binary_sha256": digest(RELEASE / "mail-index"),
         "export_sql_sha256": hashlib.sha256(EXPORT_SQL.read_bytes()).hexdigest(),
-        "messages": count, "shards": shards, "docs_per_shard": args.docs_per_shard,
+        "kind": export["kind"], "parent": args.parent, "head_rows": count, "shards": shards, "docs_per_shard": args.docs_per_shard,
         "input_rows": input_rows,
         "input_bytes": sum(e[t]["bytes"] for e in entries for t in TABLES),
         "export_seconds": export_seconds, "get_seconds": get_seconds,
         "build_seconds": build_seconds, "validation": validation,
-        "reference_manifest": expected["manifest"], "matches_reference": same,
+        "reference": expected, "matches_reference": same,
     }
     (work / "results.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result), flush=True)
