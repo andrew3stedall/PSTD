@@ -457,7 +457,7 @@ fn decode_multiple(
 ) -> Result<(TypedValue, bool), DecodeStatus> {
     use DecodeStatus::*;
     if let Some(width) = scalar.fixed_width() {
-        if raw.len() % width != 0 {
+        if !raw.len().is_multiple_of(width) {
             return Err(MalformedMultiValue);
         }
         if raw.len() / width > MAX_MULTI_VALUE_ELEMENTS {
@@ -580,7 +580,7 @@ fn variable_items(raw: &[u8]) -> Result<Vec<&[u8]>, DecodeStatus> {
 /// UTF-16LE text ends at the first NUL unit. An odd byte count is malformed.
 /// Non-NUL units after the terminator are dropped, so the text is lossy.
 fn utf16_text(raw: &[u8]) -> (Option<String>, bool) {
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         return (None, false);
     }
     let all = raw
