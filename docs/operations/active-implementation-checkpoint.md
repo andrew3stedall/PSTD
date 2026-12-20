@@ -56,6 +56,10 @@ filters (`mailrt02`) and lazily read routing checksum tables. Seed more absent-w
   0.4 MiB and the largest `miss_word` from 10.4 to 0.9 MiB. Index 4,608,070,023 bytes (+1.4%);
   routing 149.9 MB against 86.1 MB.
 - Before (main, #683 15M): `miss` body 2.6/8.7/91.4 MiB, `miss_word` 1.9/5.0/94.2 MiB.
+- 1M `service_load.py` done: `~/pstd-684-load-1m.json`, all waves 380/380 ok. Worst `miss`
+  0.4 MiB and `miss_word` 0.92 MiB.
+- FORMAT.md documents mailrt02 (`cbaeabe`). `~/pstd-service-15m` was deleted with the user's
+  approval to make room.
 
 ## Blockers / unresolved evidence
 
@@ -63,6 +67,7 @@ filters (`mailrt02`) and lazily read routing checksum tables. Seed more absent-w
 
 ## Next exact change
 
-Rebuild 15M with `scale_rehearsal.py` (input about 90 GB plus an index of about 70 GB; it needs
-disk space freed first), then run `service_load.py` at 1M (`~/pstd-684-1m-a`, `f1980d25…`)
-and at 15M. Then update FORMAT.md (mailrt02) and search-service-load.md.
+15M rebuild running: `scale_rehearsal.py ~/pstd-684-15m --shards 1500 ... --single-build`
+(log `~/pstd-684-15m.log`). Then compare all 380 hits against `ref-15m.out`, delete
+`~/pstd-684-15m/input`, evict the other indexes, run `service_load.py` at 15M into
+`~/pstd-684-load-15m.json`, and write the #684 section of `search-service-load.md`.
