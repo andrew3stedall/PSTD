@@ -1,7 +1,7 @@
 # Pack format `mailpk03`
 
 A generation is a manifest and the packs that it lists. This file gives the exact
-bytes of part packs (`mailpk03`), routing packs (`mailrt01`), the state pack (`mailst01`),
+bytes of part packs (`mailpk03`), routing packs (`mailrt02`), the state pack (`mailst01`),
 and the extra manifest keys.
 
 * Integers are little endian. `u16`, `u32`, `u64` have fixed size.
@@ -228,20 +228,38 @@ which only lets a delta skip groups. It is the low half of `hash_long` in
 
 ## Routing packs
 
-Optional routing packs (`mailrt01`) sit after part packs and before the state pack. Each
+Optional routing packs (`mailrt02`) sit after part packs and before the state pack. Each
 covers up to 64 part packs in bucket-transposed 64-bit blocked Bloom filters so checking
 one word, facet, or message key against all covered parts takes one verified 4096-byte
-page read.
+page read, and one page of its checksum table.
 
 ```text
-"mailrt01"                      8 bytes
-word filter                     word_buckets × P × u64 (k = 4 probes)
-facet filter                    facet_buckets × P × u64 (k = 5 probes)
-key filter                      key_buckets × P × u64 (k = 5 probes)
+"mailrt02"                      8 bytes
+word filter                     word_buckets × P × u64
+facet filter                    facet_buckets × P × u64
+key filter                      key_buckets × P × u64
 page table                      u32 CRC-32 per 4096-byte page
-footer                          4 × u32 (P, word_buckets, facet_buckets, key_buckets)
-                                followed by u32 CRC-32 per 4096 bytes of the page table
+footer                          4 × u32 (P, word_buckets, facet_buckets, key_buckets), u64 seed,
+                                then u32 CRC-32 per 4096 bytes of the page table
 ```
+
+Bucket `b` of a filter holds the u64 of each of the P parts in slot order. A filter has
+`ceil(n / 6)` buckets, where n is the number of distinct items of the part with the most,
+or none if n is 0. The items are words, facets (kind byte and value) and message keys, and
+`h` is `hash_bytes` of the item in [text.rs](src/text.rs). With `mix(z)` the SplitMix64
+finalizer (`z ^= z >> 30; z *= 0xbf58476d1ce4e5b9; z ^= z >> 27; z *= 0x94d049bb133111eb;
+z ^= z >> 31`, wrapping):
+
+* the bucket is the top 64 bits of the 128-bit product `mix(h ^ seed) × buckets`;
+* in slot s the item sets five bits: with
+  `m = mix(h ^ rotate_left(seed, 32) ^ (s + 1) × 0x9e3779b97f4a7c15)`, bits
+  `m >> 6i & 63` for i from 0 to 4.
+
+A part may hold the item if all of its bits are set. Parts share most of their words, so the
+bits differ by slot and the bucket by seed: an absent word that passes one part's filter by
+chance is not more likely to pass the others. The builder uses the number of the group's
+first part in the manifest as the seed. `mailrt01` packs, whose parts shared one bucket and
+mask, are not read. Build such an index again.
 
 ## State pack
 
