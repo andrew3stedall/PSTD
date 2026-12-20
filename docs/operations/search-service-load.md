@@ -479,3 +479,96 @@ Other classes at 15M, as in the #683 table:
   that visit every part remain the slowest classes at 15M.
 - Run the clients on a separate host to separate client CPU from service
   contention at 16 and more clients.
+
+## Sender-plus-subject rerun (#685)
+
+This run isolates the 30 seeded `people` queries on the #684 15M index.
+Each connection waits 50 ms after processing a response before sending the
+next request. Client and service still share the 12-logical-CPU host. Each
+wave starts a fresh service and warms it with the same request plan. All
+ranges below are logical reads, including reads satisfied from cache.
+
+The query already intersects postings in newest-first document order within
+each part. Previously it evaluated routing packs for the entire date range
+before searching any part. It now evaluates a routing pack on first use and
+reuses the resulting mask for that query. Once the 50th hit sets a cutoff,
+parts older than that hit and their unused routing packs can be skipped.
+Parts that can tie the cutoff remain eligible. Bloom filters still only
+rule out parts. The reader, verifier and access checks still determine
+which hits are returned.
+
+From the repository root, build the baseline from `c994c9c` and the candidate
+from `21b894c` with
+`cargo build --manifest-path search-index/Cargo.toml --locked --release`.
+Save the respective binaries as `/tmp/mail-index-685-old` and
+`/tmp/mail-index-685-new`. Run the updated harness against both:
+
+```sh
+ROOT="$HOME/pstd-684-15m/first"
+MANIFEST=b928cdb735c25b9b6515268d37ab341d7cf00cce7afc2cd822c65ddd378e743f
+for variant in old new; do
+  PYTHONDONTWRITEBYTECODE=1 python3 search-index/tests/service_load.py \
+    "$ROOT" "$MANIFEST" "/tmp/685-$variant-wave" "/tmp/685-$variant-wave.json" \
+    --binary "/tmp/mail-index-685-$variant" --query-class people \
+    --caches warm --clients 1,10,50,100 --think-ms 50
+done
+```
+
+The two CLI references produced the same ordered hit digest,
+`d60c2fcfff94494827eb7b3e81bba2df29dbc44aaa62f832ad0861277c963f60`.
+
+| Clients | Warm p95 before (ms) | Warm p95 after (ms) | Verified responses per binary |
+|---:|---:|---:|---:|
+| 1 | 53.143 | 47.954 | 90 |
+| 10 | 81.982 | 72.948 | 300 |
+| 50 | 512.319 | 469.430 | 1,500 |
+| 100 | 1,337.908 | 1,154.038 | 3,000 |
+
+The one-client row uses a paired repeat with `--clients 1 --passes 3` and
+fresh work directories. The initial one-client sweep gave 51.217 ms before
+and 197.451 ms after. The after wave ran immediately following the
+100-client baseline and reported 98.3% host CPU busy versus 12.7% before.
+The paired repeat reported 5.0% before and 4.2% after. The 50- and
+100-client waves still exceeded 100 ms despite think time. Both
+100-client waves spent over 96% of host CPU time busy.
+
+| Per-query work | Before | After |
+|---|---:|---:|
+| Median logical reads | 3,478.5 | 3,150.5 |
+| Maximum logical reads | 12,021 | 11,744 |
+| Median logical bytes | 21,289,761.5 | 20,314,177.5 |
+| Maximum logical bytes | 74,252,113 | 73,438,257 |
+
+Every measured service response matched the corresponding ordered reference.
+The service reported zero storage read bytes in the measured warm waves.
+
+### Baseline breakdown
+
+A separate instrumented baseline run counted ranges and bytes around filter
+setup and cursor seeks, document metadata loads, card reads and final card
+materialization, and routing. It sampled Linux thread CPU time around those
+same calls. The table shows stage medians for the five warm service
+requests with the largest attributed byte totals. Facet seeks include both
+sender and authorization scopes. The subject stage includes the source
+window map. Document metadata includes sent-time order and attachment
+offsets. Pack-open accounting and remaining query work are outside these
+stages. Repeated CPU clock sampling around individual seeks adds overhead,
+so the CPU figures are diagnostic and come from a separate run from the
+latency table.
+
+| Baseline structure | Logical reads | Logical bytes | Instrumented CPU (ms) |
+|---|---:|---:|---:|
+| Sender and scope facets | 7,018 | 36,271,240 | 73.11 |
+| Subject postings and source windows | 2,052 | 23,824,384 | 8.13 |
+| Document metadata | 96 | 1,687,552 | 0.05 |
+| Cards | 249 | 1,309,884 | 1.59 |
+| Routing | 349 | 1,029,560 | 0.50 |
+
+Facet and subject posting work dominates logical bytes on these queries.
+A follow-up can investigate scope posting intersection when policy grants
+cover most of a part, while keeping per-hit authorization.
+
+All 380 seeded CLI queries also returned identical ordered hits before and
+after. The search-index Rust tests passed (18 tests), as did the quick
+acceptance suite (23 passed, one memory stress test skipped), including
+byte-for-byte build determinism across thread counts.
