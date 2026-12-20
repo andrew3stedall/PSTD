@@ -1147,6 +1147,7 @@ pub(crate) struct Index {
     shelf: Shelf<Part>,
     cache: Arc<PageCache>,
     routings: Vec<RoutingSlot>,
+    part_routes: Vec<Vec<(usize, usize)>>,
     /// Parts by their newest message.
     order: Vec<usize>,
 }
@@ -1180,114 +1181,89 @@ impl Index {
         Ok(pack)
     }
 
-    /// Computes which parts survive the query's routing Bloom filters (facets first, then words).
-    fn route(&self, q: &Query, in_range: &[bool], reads: &Reads) -> Res<Vec<bool>> {
-        let mut allowed = in_range.to_vec();
-        if self.routings.is_empty() || !allowed.iter().any(|&a| a) {
-            return Ok(allowed);
+    /// Computes the surviving slots when the newest-first traversal reaches a routing pack.
+    fn route(&self, slot: &RoutingSlot, q: &Query, in_range: &[bool], reads: &Reads) -> Res<u64> {
+        let mut mask = 0u64;
+        for (s, idx) in slot.parts.iter().enumerate() {
+            if idx.is_some_and(|idx| in_range[idx]) {
+                mask |= 1 << s;
+            }
         }
-        let has_facets =
-            !q.facets.is_empty() || q.files.as_ref().is_some_and(|f| !f.facets.is_empty());
-        let has_words = !q.text.is_empty() || q.files.as_ref().is_some_and(|f| !f.text.is_empty());
-        if !has_facets && !has_words {
-            return Ok(allowed);
-        }
-        for slot in &self.routings {
-            let mut mask = 0u64;
-            for (s, maybe_idx) in slot.parts.iter().enumerate() {
-                if let Some(idx) = maybe_idx {
-                    if allowed[*idx] {
-                        mask |= 1u64 << s;
-                    }
+        let rpack = self.open_routing(slot, reads)?;
+        // Check facet filters first (higher selectivity, tiny filter).
+        for group in &q.facets {
+            let mut gmask = 0u64;
+            for name in group {
+                gmask |= rpack.may_have(FilterKind::Facet, name, reads)?;
+                if (gmask & mask) == mask {
+                    break;
                 }
             }
+            mask &= gmask;
             if mask == 0 {
-                continue;
+                break;
             }
-            let rpack = self.open_routing(slot, reads)?;
-            // Check facet filters first (higher selectivity, tiny filter).
-            for group in &q.facets {
-                let mut gmask = 0u64;
-                for name in group {
-                    gmask |= rpack.may_have(FilterKind::Facet, name, reads)?;
-                    if (gmask & mask) == mask {
+        }
+        if mask != 0 {
+            if let Some(files) = &q.files {
+                for name in &files.facets {
+                    mask &= rpack.may_have(FilterKind::Facet, name, reads)?;
+                    if mask == 0 {
                         break;
                     }
                 }
-                mask &= gmask;
+            }
+        }
+        if mask != 0 {
+            let check_clause = |clause: &Clause, mask: &mut u64| -> Res<()> {
+                match clause {
+                    Clause::All(groups) => {
+                        for group in groups {
+                            let mut gmask = 0u64;
+                            for w in group {
+                                gmask |= rpack.may_have(FilterKind::Word, w.as_bytes(), reads)?;
+                                if (gmask & *mask) == *mask {
+                                    break;
+                                }
+                            }
+                            *mask &= gmask;
+                            if *mask == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    Clause::Near { words, .. } => {
+                        for (i, w) in words.iter().enumerate() {
+                            if words[..i].iter().any(|prev| prev == w) {
+                                continue;
+                            }
+                            *mask &= rpack.may_have(FilterKind::Word, w.as_bytes(), reads)?;
+                            if *mask == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            };
+            for (_, c) in &q.text {
+                check_clause(c, &mut mask)?;
                 if mask == 0 {
                     break;
                 }
             }
             if mask != 0 {
                 if let Some(files) = &q.files {
-                    for name in &files.facets {
-                        mask &= rpack.may_have(FilterKind::Facet, name, reads)?;
+                    for (_, c) in &files.text {
+                        check_clause(c, &mut mask)?;
                         if mask == 0 {
                             break;
                         }
                     }
                 }
             }
-            if mask != 0 && has_words {
-                let check_clause = |clause: &Clause, mask: &mut u64| -> Res<()> {
-                    match clause {
-                        Clause::All(groups) => {
-                            for group in groups {
-                                let mut gmask = 0u64;
-                                for w in group {
-                                    gmask |=
-                                        rpack.may_have(FilterKind::Word, w.as_bytes(), reads)?;
-                                    if (gmask & *mask) == *mask {
-                                        break;
-                                    }
-                                }
-                                *mask &= gmask;
-                                if *mask == 0 {
-                                    break;
-                                }
-                            }
-                        }
-                        Clause::Near { words, .. } => {
-                            for (i, w) in words.iter().enumerate() {
-                                if words[..i].iter().any(|prev| prev == w) {
-                                    continue;
-                                }
-                                *mask &= rpack.may_have(FilterKind::Word, w.as_bytes(), reads)?;
-                                if *mask == 0 {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
-                };
-                for (_, c) in &q.text {
-                    check_clause(c, &mut mask)?;
-                    if mask == 0 {
-                        break;
-                    }
-                }
-                if mask != 0 {
-                    if let Some(files) = &q.files {
-                        for (_, c) in &files.text {
-                            check_clause(c, &mut mask)?;
-                            if mask == 0 {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            for (s, maybe_idx) in slot.parts.iter().enumerate() {
-                if let Some(idx) = maybe_idx {
-                    if (mask >> s) & 1 == 0 {
-                        allowed[*idx] = false;
-                    }
-                }
-            }
         }
-        Ok(allowed)
+        Ok(mask)
     }
 
     fn search(&self, q: &Query, access: Option<&Access<'_>>) -> Res<Answer> {
@@ -1311,10 +1287,15 @@ impl Index {
             }
             in_range[i] = true;
         }
-        let allowed = self.route(q, &in_range, &reads)?;
+        let has_filters = !q.facets.is_empty()
+            || !q.text.is_empty()
+            || q.files
+                .as_ref()
+                .is_some_and(|f| !f.facets.is_empty() || !f.text.is_empty());
+        let mut route_masks = vec![None; self.routings.len()];
         let mut found: Vec<Candidate> = vec![];
-        for &i in &self.order {
-            if !allowed[i] {
+        'parts: for &i in &self.order {
+            if !in_range[i] {
                 continue;
             }
             let Some(entry) = &self.manifest.packs[i].part else {
@@ -1324,6 +1305,22 @@ impl Index {
             let cutoff = found.get(q.limit - 1).map(|c| c.age);
             if cutoff.is_some_and(|c| age(entry.newest) > c) {
                 break;
+            }
+            if has_filters {
+                for &(route, slot) in &self.part_routes[i] {
+                    let mask = match route_masks[route] {
+                        Some(mask) => mask,
+                        None => *route_masks[route].insert(self.route(
+                            &self.routings[route],
+                            q,
+                            &in_range,
+                            &reads,
+                        )?),
+                    };
+                    if (mask >> slot) & 1 == 0 {
+                        continue 'parts;
+                    }
+                }
             }
             let part = self.open(i, &reads)?;
             self.search_part(
@@ -1606,7 +1603,7 @@ pub(crate) fn load(root: &Path, digest: &str) -> Res<Index> {
     };
     let mut order: Vec<usize> = (0..manifest.part_count()).filter(live).collect();
     order.sort_by_key(|&i| newest(i));
-    let routings = manifest
+    let routings: Vec<_> = manifest
         .routings()
         .map(|(pack_index, _, r)| RoutingSlot {
             pack_index,
@@ -1614,11 +1611,20 @@ pub(crate) fn load(root: &Path, digest: &str) -> Res<Index> {
             open: OnceLock::new(),
         })
         .collect();
+    let mut part_routes = vec![vec![]; manifest.part_count()];
+    for (route, routing) in routings.iter().enumerate() {
+        for (slot, &part) in routing.parts.iter().enumerate() {
+            if let Some(part) = part {
+                part_routes[part].push((route, slot));
+            }
+        }
+    }
     Ok(Index {
         root: root.to_owned(),
         shelf: Shelf::new(manifest.part_count()),
         cache: Arc::new(PageCache::default()),
         routings,
+        part_routes,
         order,
         manifest,
     })

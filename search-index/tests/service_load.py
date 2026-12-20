@@ -1,6 +1,6 @@
 """Measure `mail-index serve` latency and throughput under concurrent clients on Linux.
 
-Serves one built index and replays the 300 seeded queries from `bench.py` over persistent
+Serves one built index and replays the seeded queries from `bench.py` over persistent
 Unix-socket connections, one client process per connection. Every response is checked
 against `mail-index query` output for the same query. Writes machine-readable results to
 OUT and prints one summary line per wave.
@@ -92,10 +92,10 @@ def host_profile(root):
 
 
 class Service:
-    def __init__(self, root, state, sock):
+    def __init__(self, root, state, sock, binary):
         self.sock = sock
         sock.unlink(missing_ok=True)
-        self.process = subprocess.Popen([EXE, "serve", "--root", root, "--state", state,
+        self.process = subprocess.Popen([binary, "serve", "--root", root, "--state", state,
                                          "--socket", sock])
         for _ in range(1000):
             if sock.exists():
@@ -124,8 +124,8 @@ class Service:
 WIRE = {}
 
 
-def client(sock, plan, barrier, timeout, conn):
-    """Run one connection. Sends (index, latency_ms, status, logical_bytes) rows and start/end."""
+def client(sock, plan, barrier, timeout, think_s, conn):
+    """Run one connection. Sends (index, latency_ms, status, logical_bytes, logical_reads) rows and start/end."""
     rows = []
     try:
         with socket.socket(socket.AF_UNIX) as s:
@@ -134,7 +134,9 @@ def client(sock, plan, barrier, timeout, conn):
             with s.makefile("rwb") as wire:
                 barrier.wait()
                 started = time.monotonic()
-                for i in plan:
+                for step, i in enumerate(plan):
+                    if step and think_s:
+                        time.sleep(think_s)
                     request = WIRE["requests"][i]
                     t = time.perf_counter()
                     try:
@@ -142,20 +144,21 @@ def client(sock, plan, barrier, timeout, conn):
                         wire.flush()
                         line = wire.readline()
                     except TimeoutError:
-                        rows.append((i, 1000 * (time.perf_counter() - t), "timeout", None))
+                        rows.append((i, 1000 * (time.perf_counter() - t), "timeout", None, None))
                         break
                     elapsed = 1000 * (time.perf_counter() - t)
                     if not line:
-                        rows.append((i, elapsed, "disconnect", None))
+                        rows.append((i, elapsed, "disconnect", None, None))
                         break
                     answer = json.loads(line)
                     if "error" in answer:
-                        rows.append((i, elapsed, "error:" + answer["error"]["code"], None))
-                    elif answer.get("generation") != WIRE["manifest"] or \
-                            canonical(answer["page"]["hits"]) != WIRE["expected"][i]:
-                        rows.append((i, elapsed, "mismatch", answer["page"]["stats"]["bytes"]))
-                    else:
-                        rows.append((i, elapsed, "ok", answer["page"]["stats"]["bytes"]))
+                        rows.append((i, elapsed, "error:" + answer["error"]["code"], None, None))
+                        continue
+                    page = answer["page"]
+                    matches = (answer.get("generation") == WIRE["manifest"]
+                               and canonical(page["hits"]) == WIRE["expected"][i])
+                    rows.append((i, elapsed, "ok" if matches else "mismatch",
+                                 page["stats"]["bytes"], page["stats"]["reads"]))
                 ended = time.monotonic()
         conn.send({"rows": rows, "started": started, "ended": ended})
     except Exception as e:  # reported, never averaged away
@@ -165,13 +168,13 @@ def client(sock, plan, barrier, timeout, conn):
         conn.close()
 
 
-def wave(service, plans, timeout):
+def wave(service, plans, timeout, think_s):
     ctx = multiprocessing.get_context("fork")
     barrier = ctx.Barrier(len(plans) + 1)
     procs, pipes = [], []
     for plan in plans:
         mine, theirs = ctx.Pipe(duplex=False)
-        p = ctx.Process(target=client, args=(str(service.sock), plan, barrier, timeout, theirs))
+        p = ctx.Process(target=client, args=(str(service.sock), plan, barrier, timeout, think_s, theirs))
         p.start()
         theirs.close()
         procs.append(p)
@@ -194,35 +197,39 @@ def summarize(results, names):
     ends = [r["ended"] for r in results if "ended" in r]
     wall = max(ends) - min(starts) if starts and ends and not failures else None
     statuses = {}
-    for _, _, status, _ in rows:
+    for _, _, status, _, _ in rows:
         statuses[status] = statuses.get(status, 0) + 1
-    times = sorted(t for _, t, _, _ in rows)
+    times = sorted(t for _, t, _, _, _ in rows)
     out = {"requests": len(rows), "statuses": statuses, "client_failures": failures,
            "wall_s": round(wall, 3) if wall else None,
            "throughput_rps": round(len(rows) / wall, 1) if wall else None}
     if times:
         out.update({f"p{p}_ms": round(percentile(times, p), 3) for p in (50, 95, 99)})
         out.update(max_ms=round(times[-1], 3), mean_ms=round(statistics.fmean(times), 3))
-    ok = sorted(t for _, t, status, _ in rows if status == "ok")
+    ok = sorted(t for _, t, status, _, _ in rows if status == "ok")
     if ok:
         out.update({f"ok_p{p}_ms": round(percentile(ok, p), 3) for p in (50, 95, 99)})
-    logical = [b for _, _, _, b in rows if b is not None]
+    logical = [b for _, _, _, b, _ in rows if b is not None]
     if logical:
         out.update(logical_bytes_total=sum(logical), logical_bytes_median=statistics.median(logical))
     classes = {}
-    for i, t, status, b in rows:
-        classes.setdefault(names[i], []).append((t, status, b))
+    for i, t, status, b, reads in rows:
+        classes.setdefault(names[i], []).append((t, status, b, reads))
     out["by_class"] = {}
     for name, v in classes.items():
-        ms = sorted(t for t, _, _ in v)
-        known = [b for _, _, b in v if b is not None]
+        ms = sorted(t for t, _, _, _ in v)
+        known = [b for _, _, b, _ in v if b is not None]
+        read_counts = [r for _, _, _, r in v if r is not None]
         out["by_class"][name] = {
-            "n": len(v), "ok": sum(s == "ok" for _, s, _ in v),
+            "n": len(v), "ok": sum(s == "ok" for _, s, _, _ in v),
             **{f"p{p}_ms": round(percentile(ms, p), 3) for p in (50, 95, 99)},
             "max_ms": round(ms[-1], 3),
+            "median_logical_bytes": statistics.median(known) if known else None,
+            "median_logical_reads": statistics.median(read_counts) if read_counts else None,
+            "max_logical_reads": max(read_counts) if read_counts else None,
             "max_logical_bytes": max(known) if known else None}
     out["bad"] = [{"query": i, "class": names[i], "status": s, "ms": round(t, 3)}
-                  for i, t, s, _ in rows if s != "ok"][:50]
+                  for i, t, s, _, _ in rows if s != "ok"][:50]
     return out
 
 
@@ -234,7 +241,7 @@ def measure(root, state, sock, cache, clients, order, names, args):
         n = len(order)
         plans = [[order[(i * n // clients + j) % n] for j in range(n * args.passes)]
                  for i in range(clients)]
-    service = Service(root, state, sock)
+    service = Service(root, state, sock, args.binary)
     try:
         pid = service.process.pid
         io0 = proc_fields(pid, "io")
@@ -244,12 +251,12 @@ def measure(root, state, sock, cache, clients, order, names, args):
         if health.get("status") != "ready" or health.get("generation") != WIRE["manifest"]:
             raise RuntimeError(f"service not ready: {health}")
         if cache == "warm":
-            warmup, _ = wave(service, plans, args.timeout)
+            warmup, _ = wave(service, plans, args.timeout, args.think_ms / 1000)
             warm_summary = summarize(warmup, names)
         Path(f"/proc/{pid}/clear_refs").write_text("5")  # reset VmHWM to current RSS
         io1, cpu1, host1 = proc_fields(pid, "io"), cpu_seconds(pid), host_cpu()
         metrics1 = service.call("metrics")
-        results, _ = wave(service, plans, args.timeout)
+        results, _ = wave(service, plans, args.timeout, args.think_ms / 1000)
         io2, cpu2, host2 = proc_fields(pid, "io"), cpu_seconds(pid), host_cpu()
         status = proc_fields(pid, "status")
         metrics2 = service.call("metrics")
@@ -289,7 +296,12 @@ def main():
     parser.add_argument("--timeout", type=float, default=120, help="per-request seconds")
     parser.add_argument("--scopes", default="scope-0,scope-1,scope-2,scope-3,scope-4")
     parser.add_argument("--seed", type=int, default=676)
+    parser.add_argument("--query-class", choices=tuple(queries()))
+    parser.add_argument("--think-ms", type=float, default=0, help="delay between requests per client")
+    parser.add_argument("--binary", type=Path, default=EXE)
     args = parser.parse_args()
+    if not math.isfinite(args.think_ms) or args.think_ms < 0:
+        parser.error("--think-ms must be finite and nonnegative")
     root, work = args.root.resolve(), args.work.resolve()
     work.mkdir()
     state, sock = work / "state", work / "socket"
@@ -306,12 +318,13 @@ def main():
         "expires_unix": int(time.time()) + 7 * 86400}))
     (state / "current").write_text(args.manifest)
 
-    mix = [(name, q) for name, group in queries().items() for q in group]
+    mix = [(name, q) for name, group in queries().items() for q in group
+           if args.query_class is None or name == args.query_class]
     names = [name for name, _ in mix]
     query_file = work / "queries.jsonl"
     query_file.write_text("".join(json.dumps(q) + "\n" for _, q in mix))
     started = time.perf_counter()
-    reference = subprocess.check_output([EXE, "query", "--root", root, "--manifest", args.manifest,
+    reference = subprocess.check_output([args.binary, "query", "--root", root, "--manifest", args.manifest,
                                          "--queries", query_file])
     reference_s = time.perf_counter() - started
     hits = [json.loads(line)["hits"] for line in reference.splitlines()]
@@ -325,8 +338,9 @@ def main():
     index_bytes = manifest_path.stat().st_size + sum(p["bytes"] for p in manifest["packs"])
     result = {
         "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip(),
-        "binary_sha256": digest(EXE), "manifest": args.manifest, "index_bytes": index_bytes,
+        "binary_sha256": digest(args.binary), "manifest": args.manifest, "index_bytes": index_bytes,
         "pack_count": len(manifest["packs"]), "live_messages": manifest["counts"]["live_messages"],
+        "query_class": args.query_class, "think_ms": args.think_ms,
         "queries": len(mix), "seed": args.seed, "passes": args.passes, "timeout_s": args.timeout,
         "reference_hits_sha256": hashlib.sha256(json.dumps(hits, sort_keys=True).encode()).hexdigest(),
         "reference_query_s": round(reference_s, 3),
