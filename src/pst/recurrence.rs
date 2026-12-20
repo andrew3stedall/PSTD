@@ -1,0 +1,804 @@
+//! Appointment recurrence blobs ([MS-OXOCAL] 2.2.1.44) and the time-zone
+//! rule in `PidLidTimeZoneStruct` ([MS-OXOCAL] 2.2.1.39).
+//!
+//! Recurrence dates are minutes since 1601-01-01 in the appointment's local
+//! time. They are kept as source values; UTC instants and an RFC 5545 RRULE
+//! are derived from them and the time-zone rule, never from guesses.
+
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Weekday};
+
+const RECUR_READER_VERSION: u16 = 0x3004;
+const RECUR_WRITER_VERSION: u16 = 0x3004;
+const APPT_READER_VERSION: u32 = 0x3006;
+/// Writer versions from this one on store a ChangeHighlight per exception.
+const APPT_WRITER_CHANGE_HIGHLIGHT: u32 = 0x3009;
+/// Bounds that no Outlook-written blob reaches; larger counts are malformed.
+const MAX_INSTANCES: usize = 0x10000;
+const MAX_TEXT_BYTES: usize = 0x10000;
+
+const ARO_SUBJECT: u16 = 0x0001;
+const ARO_MEETINGTYPE: u16 = 0x0002;
+const ARO_REMINDERDELTA: u16 = 0x0004;
+const ARO_REMINDER: u16 = 0x0008;
+const ARO_LOCATION: u16 = 0x0010;
+const ARO_BUSYSTATUS: u16 = 0x0020;
+const ARO_ATTACHMENT: u16 = 0x0040;
+const ARO_SUBTYPE: u16 = 0x0080;
+const ARO_APPTCOLOR: u16 = 0x0100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Frequency {
+    Daily,
+    Weekly,
+    Monthly,
+    Yearly,
+}
+
+/// `PatternType` and its type-specific fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Pattern {
+    Day,
+    Week {
+        days: u32,
+    },
+    Month {
+        day: u32,
+    },
+    MonthEnd {
+        day: u32,
+    },
+    MonthNth {
+        days: u32,
+        nth: u32,
+    },
+    /// A Hijri pattern (0x000A to 0x000C); kept, never turned into a rule.
+    Hijri {
+        pattern_type: u16,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum RecurrenceEnd {
+    /// Ends on the local date in `end_date`.
+    AfterDate,
+    AfterOccurrences(u32),
+    Never,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RecurrencePattern {
+    pub frequency: Frequency,
+    pub pattern: Pattern,
+    pub calendar_type: u16,
+    pub first_date_time: u32,
+    pub period: u32,
+    pub sliding: bool,
+    pub end: RecurrenceEnd,
+    pub occurrence_count: u32,
+    pub first_day_of_week: u32,
+    /// Original local dates of every removed or modified occurrence.
+    pub deleted_instance_dates: Vec<u32>,
+    /// Local dates of every modified occurrence, as moved.
+    pub modified_instance_dates: Vec<u32>,
+    pub start_date: u32,
+    pub end_date: u32,
+}
+
+/// One modified occurrence ([MS-OXOCAL] 2.2.1.44.2 and 2.2.1.44.3). Only
+/// fields whose override flag is set are present.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ExceptionInfo {
+    pub start: u32,
+    pub end: u32,
+    pub original_start: u32,
+    pub override_flags: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meeting_type: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reminder_delta: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reminder_set: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_status: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_attachment: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_day: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AppointmentRecurrence {
+    pub pattern: RecurrencePattern,
+    pub writer_version: u32,
+    /// Minutes after local midnight.
+    pub start_time_offset: u32,
+    pub end_time_offset: u32,
+    pub exceptions: Vec<ExceptionInfo>,
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], &'static str> {
+        let end = self.at.checked_add(n).ok_or("length_overflow")?;
+        let slice = self.bytes.get(self.at..end).ok_or("truncated")?;
+        self.at = end;
+        Ok(slice)
+    }
+    fn u16(&mut self) -> Result<u16, &'static str> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2")))
+    }
+    fn u32(&mut self) -> Result<u32, &'static str> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4")))
+    }
+    fn dates(&mut self) -> Result<Vec<u32>, &'static str> {
+        let count = self.u32()? as usize;
+        if count > MAX_INSTANCES {
+            return Err("instance_count_too_large");
+        }
+        (0..count).map(|_| self.u32()).collect()
+    }
+    /// A reserved block: a 4-byte size, then that many bytes.
+    fn skip_block(&mut self) -> Result<(), &'static str> {
+        let size = self.u32()? as usize;
+        self.take(size).map(|_| ())
+    }
+}
+
+fn parse_pattern(cursor: &mut Cursor<'_>) -> Result<RecurrencePattern, &'static str> {
+    if cursor.u16()? != RECUR_READER_VERSION || cursor.u16()? != RECUR_WRITER_VERSION {
+        return Err("pattern_version");
+    }
+    let frequency = match cursor.u16()? {
+        0x200a => Frequency::Daily,
+        0x200b => Frequency::Weekly,
+        0x200c => Frequency::Monthly,
+        0x200d => Frequency::Yearly,
+        _ => return Err("recur_frequency"),
+    };
+    let pattern_type = cursor.u16()?;
+    let calendar_type = cursor.u16()?;
+    let first_date_time = cursor.u32()?;
+    let period = cursor.u32()?;
+    let sliding = cursor.u32()? != 0;
+    let pattern = match pattern_type {
+        0x0000 => Pattern::Day,
+        0x0001 => Pattern::Week {
+            days: cursor.u32()?,
+        },
+        0x0002 => Pattern::Month { day: cursor.u32()? },
+        0x0004 => Pattern::MonthEnd { day: cursor.u32()? },
+        0x0003 => Pattern::MonthNth {
+            days: cursor.u32()?,
+            nth: cursor.u32()?,
+        },
+        0x000a | 0x000c => {
+            cursor.u32()?;
+            Pattern::Hijri { pattern_type }
+        }
+        0x000b => {
+            cursor.u32()?;
+            cursor.u32()?;
+            Pattern::Hijri { pattern_type }
+        }
+        _ => return Err("pattern_type"),
+    };
+    let end = match cursor.u32()? {
+        0x2021 => RecurrenceEnd::AfterDate,
+        0x2022 => RecurrenceEnd::AfterOccurrences(0),
+        0x2023 | 0xffff_ffff => RecurrenceEnd::Never,
+        _ => return Err("end_type"),
+    };
+    let occurrence_count = cursor.u32()?;
+    let end = match end {
+        RecurrenceEnd::AfterOccurrences(_) => RecurrenceEnd::AfterOccurrences(occurrence_count),
+        other => other,
+    };
+    let first_day_of_week = cursor.u32()?;
+    if first_day_of_week > 6 {
+        return Err("first_day_of_week");
+    }
+    let deleted_instance_dates = cursor.dates()?;
+    let modified_instance_dates = cursor.dates()?;
+    Ok(RecurrencePattern {
+        frequency,
+        pattern,
+        calendar_type,
+        first_date_time,
+        period,
+        sliding,
+        end,
+        occurrence_count,
+        first_day_of_week,
+        deleted_instance_dates,
+        modified_instance_dates,
+        start_date: cursor.u32()?,
+        end_date: cursor.u32()?,
+    })
+}
+
+/// An 8-bit string with a repeated 16-bit length ([MS-OXOCAL] 2.2.1.44.2).
+fn ansi_text(cursor: &mut Cursor<'_>) -> Result<(), &'static str> {
+    let length = cursor.u16()?;
+    let length2 = cursor.u16()?;
+    if length != length2.wrapping_add(1) {
+        return Err("exception_text_length");
+    }
+    cursor.take(usize::from(length2)).map(|_| ())
+}
+
+fn wide_text(cursor: &mut Cursor<'_>) -> Result<String, &'static str> {
+    let chars = usize::from(cursor.u16()?);
+    if chars * 2 > MAX_TEXT_BYTES {
+        return Err("exception_text_too_large");
+    }
+    let units: Vec<u16> = cursor
+        .take(chars * 2)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .collect();
+    String::from_utf16(&units).map_err(|_| "exception_text_utf16")
+}
+
+/// Parse `PidLidAppointmentRecur`. The whole blob must be consumed; any
+/// disagreement is an error so no partial recurrence is reported.
+pub fn parse_appointment_recurrence(bytes: &[u8]) -> Result<AppointmentRecurrence, &'static str> {
+    let mut cursor = Cursor { bytes, at: 0 };
+    let pattern = parse_pattern(&mut cursor)?;
+    if cursor.u32()? != APPT_READER_VERSION {
+        return Err("appointment_reader_version");
+    }
+    let writer_version = cursor.u32()?;
+    let start_time_offset = cursor.u32()?;
+    let end_time_offset = cursor.u32()?;
+    let exception_count = usize::from(cursor.u16()?);
+    if exception_count != pattern.modified_instance_dates.len() {
+        return Err("exception_count_mismatch");
+    }
+    let mut exceptions = Vec::with_capacity(exception_count);
+    for _ in 0..exception_count {
+        let mut exception = ExceptionInfo {
+            start: cursor.u32()?,
+            end: cursor.u32()?,
+            original_start: cursor.u32()?,
+            override_flags: cursor.u16()?,
+            ..ExceptionInfo::default()
+        };
+        let flags = exception.override_flags;
+        // The 8-bit subject and location repeat the wide ones read below.
+        if flags & ARO_SUBJECT != 0 {
+            ansi_text(&mut cursor)?;
+        }
+        if flags & ARO_MEETINGTYPE != 0 {
+            exception.meeting_type = Some(cursor.u32()?);
+        }
+        if flags & ARO_REMINDERDELTA != 0 {
+            exception.reminder_delta = Some(cursor.u32()?);
+        }
+        if flags & ARO_REMINDER != 0 {
+            exception.reminder_set = Some(cursor.u32()? != 0);
+        }
+        if flags & ARO_LOCATION != 0 {
+            ansi_text(&mut cursor)?;
+        }
+        if flags & ARO_BUSYSTATUS != 0 {
+            exception.busy_status = Some(cursor.u32()?);
+        }
+        if flags & ARO_ATTACHMENT != 0 {
+            exception.has_attachment = Some(cursor.u32()? != 0);
+        }
+        if flags & ARO_SUBTYPE != 0 {
+            exception.all_day = Some(cursor.u32()? != 0);
+        }
+        if flags & ARO_APPTCOLOR != 0 {
+            exception.color = Some(cursor.u32()?);
+        }
+        exceptions.push(exception);
+    }
+    cursor.skip_block()?; // ReservedBlock1
+    for exception in &mut exceptions {
+        if writer_version >= APPT_WRITER_CHANGE_HIGHLIGHT {
+            cursor.skip_block()?; // ChangeHighlight
+        }
+        cursor.skip_block()?; // ReservedBlockEE1
+        let flags = exception.override_flags;
+        if flags & (ARO_SUBJECT | ARO_LOCATION) != 0 {
+            let start = cursor.u32()?;
+            let end = cursor.u32()?;
+            let original_start = cursor.u32()?;
+            if (start, end, original_start)
+                != (exception.start, exception.end, exception.original_start)
+            {
+                return Err("extended_exception_mismatch");
+            }
+            if flags & ARO_SUBJECT != 0 {
+                exception.subject = Some(wide_text(&mut cursor)?);
+            }
+            if flags & ARO_LOCATION != 0 {
+                exception.location = Some(wide_text(&mut cursor)?);
+            }
+            cursor.skip_block()?; // ReservedBlockEE2
+        }
+    }
+    cursor.skip_block()?; // ReservedBlock2
+    if cursor.at != bytes.len() {
+        return Err("trailing_bytes");
+    }
+    Ok(AppointmentRecurrence {
+        pattern,
+        writer_version,
+        start_time_offset,
+        end_time_offset,
+        exceptions,
+    })
+}
+
+/// A local wall time from minutes since 1601-01-01.
+pub fn local_from_minutes(minutes: u32) -> Option<NaiveDateTime> {
+    NaiveDate::from_ymd_opt(1601, 1, 1)?
+        .and_hms_opt(0, 0, 0)?
+        .checked_add_signed(Duration::minutes(i64::from(minutes)))
+}
+
+/// A `SYSTEMTIME`-style transition rule: month, weekday, week of month (5 is
+/// the last), and the local time it happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct TransitionRule {
+    pub month: u16,
+    pub day_of_week: u16,
+    pub week: u16,
+    pub hour: u16,
+    pub minute: u16,
+}
+
+/// `PidLidTimeZoneStruct` ([MS-OXOCAL] 2.2.1.39). Biases are minutes to add
+/// to local time to get UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct TimeZoneRule {
+    pub bias: i32,
+    pub standard_bias: i32,
+    pub daylight_bias: i32,
+    pub standard: Option<TransitionRule>,
+    pub daylight: Option<TransitionRule>,
+}
+
+fn transition(bytes: &[u8]) -> Result<Option<TransitionRule>, &'static str> {
+    let word = |i: usize| u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+    // wYear, wMonth, wDayOfWeek, wDay (week), wHour, wMinute, ...
+    let (year, month, day_of_week, week, hour, minute) =
+        (word(0), word(1), word(2), word(3), word(4), word(5));
+    if month == 0 {
+        return Ok(None);
+    }
+    if year != 0 {
+        return Err("time_zone_absolute_transition");
+    }
+    if month > 12 || day_of_week > 6 || !(1..=5).contains(&week) || hour > 23 || minute > 59 {
+        return Err("time_zone_transition");
+    }
+    Ok(Some(TransitionRule {
+        month,
+        day_of_week,
+        week,
+        hour,
+        minute,
+    }))
+}
+
+pub fn parse_time_zone_struct(bytes: &[u8]) -> Result<TimeZoneRule, &'static str> {
+    if bytes.len() != 48 {
+        return Err("time_zone_length");
+    }
+    let i32_at = |i: usize| i32::from_le_bytes(bytes[i..i + 4].try_into().expect("4"));
+    // lBias, lStandardBias, lDaylightBias, wStandardYear, stStandardDate,
+    // wDaylightYear, stDaylightDate.
+    let standard = transition(&bytes[14..30])?;
+    let daylight = transition(&bytes[32..48])?;
+    if standard.is_some() != daylight.is_some() {
+        return Err("time_zone_half_rule");
+    }
+    Ok(TimeZoneRule {
+        bias: i32_at(0),
+        standard_bias: i32_at(4),
+        daylight_bias: i32_at(8),
+        standard,
+        daylight,
+    })
+}
+
+fn transition_in(year: i32, rule: TransitionRule) -> Option<NaiveDateTime> {
+    let weekday = Weekday::try_from(((rule.day_of_week + 6) % 7) as u8).ok()?;
+    let first = NaiveDate::from_ymd_opt(year, u32::from(rule.month), 1)?;
+    let offset = (7 + weekday.num_days_from_monday() as i64
+        - first.weekday().num_days_from_monday() as i64)
+        % 7;
+    let mut day = first + Duration::days(offset + 7 * (i64::from(rule.week) - 1));
+    while day.month() != u32::from(rule.month) {
+        day -= Duration::days(7); // week 5 means the last one
+    }
+    day.and_hms_opt(u32::from(rule.hour), u32::from(rule.minute), 0)
+}
+
+impl TimeZoneRule {
+    /// UTC for a local wall time. A time in the skipped or repeated hour at a
+    /// transition resolves by the standard-time rule, deterministically.
+    pub fn to_utc(&self, local: NaiveDateTime) -> Option<NaiveDateTime> {
+        let mut bias = self.bias + self.standard_bias;
+        if let (Some(standard), Some(daylight)) = (self.standard, self.daylight) {
+            let year = local.year();
+            let to_daylight = transition_in(year, daylight)?;
+            let to_standard = transition_in(year, standard)?;
+            let in_daylight = if to_daylight < to_standard {
+                local >= to_daylight && local < to_standard
+            } else {
+                local >= to_daylight || local < to_standard
+            };
+            if in_daylight {
+                bias = self.bias + self.daylight_bias;
+            }
+        }
+        local.checked_add_signed(Duration::minutes(i64::from(bias)))
+    }
+}
+
+const BYDAY: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+
+fn by_day(mask: u32) -> Option<String> {
+    if mask == 0 || mask > 0x7f {
+        return None;
+    }
+    Some(
+        BYDAY
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| mask & (1 << bit) != 0)
+            .map(|(_, day)| *day)
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+/// An RFC 5545 RRULE for a Gregorian pattern, or why none is derived. An
+/// end date becomes `UNTIL` at the last occurrence's start in UTC.
+pub fn rrule(
+    recurrence: &AppointmentRecurrence,
+    zone: Option<&TimeZoneRule>,
+) -> Result<String, &'static str> {
+    let pattern = &recurrence.pattern;
+    if pattern.calendar_type != 0 && pattern.calendar_type != 1 {
+        return Err("non_gregorian_calendar");
+    }
+    let mut parts = Vec::new();
+    match (pattern.frequency, pattern.pattern) {
+        (_, Pattern::Hijri { .. }) => return Err("hijri_pattern"),
+        (Frequency::Daily, Pattern::Day) => {
+            if pattern.period == 0 || !pattern.period.is_multiple_of(1440) {
+                return Err("daily_period");
+            }
+            parts.push("FREQ=DAILY".to_string());
+            parts.push(format!("INTERVAL={}", pattern.period / 1440));
+        }
+        (Frequency::Daily | Frequency::Weekly, Pattern::Week { days }) => {
+            parts.push("FREQ=WEEKLY".to_string());
+            parts.push(format!("INTERVAL={}", pattern.period.max(1)));
+            parts.push(format!("BYDAY={}", by_day(days).ok_or("week_days")?));
+            parts.push(format!(
+                "WKST={}",
+                BYDAY[pattern.first_day_of_week as usize]
+            ));
+        }
+        (Frequency::Monthly | Frequency::Yearly, month_pattern) => {
+            let yearly = pattern.frequency == Frequency::Yearly;
+            if pattern.period == 0 || (yearly && !pattern.period.is_multiple_of(12)) {
+                return Err("month_period");
+            }
+            if yearly {
+                parts.push("FREQ=YEARLY".to_string());
+                parts.push(format!("INTERVAL={}", pattern.period / 12));
+                // StartDate is the date of the first occurrence, so its
+                // month is the yearly month (FirstDateTime is an offset).
+                let month = local_from_minutes(pattern.start_date)
+                    .ok_or("start_date")?
+                    .month();
+                parts.push(format!("BYMONTH={month}"));
+            } else {
+                parts.push("FREQ=MONTHLY".to_string());
+                parts.push(format!("INTERVAL={}", pattern.period));
+            }
+            match month_pattern {
+                // Day 31 is the month's last day when the month is shorter.
+                Pattern::Month { day: 31 } | Pattern::MonthEnd { .. } => {
+                    parts.push("BYMONTHDAY=-1".to_string())
+                }
+                Pattern::Month { day } if (1..=30).contains(&day) => {
+                    parts.push(format!("BYMONTHDAY={day}"))
+                }
+                Pattern::MonthNth { days, nth } if (1..=5).contains(&nth) => {
+                    parts.push(format!("BYDAY={}", by_day(days).ok_or("nth_days")?));
+                    parts.push(format!(
+                        "BYSETPOS={}",
+                        if nth == 5 { -1 } else { nth as i32 }
+                    ));
+                }
+                _ => return Err("month_pattern"),
+            }
+        }
+        _ => return Err("frequency_pattern"),
+    }
+    match pattern.end {
+        RecurrenceEnd::Never => {}
+        RecurrenceEnd::AfterOccurrences(count) => parts.push(format!("COUNT={count}")),
+        RecurrenceEnd::AfterDate => {
+            let zone = zone.ok_or("until_needs_time_zone")?;
+            let local = local_from_minutes(pattern.end_date)
+                .ok_or("end_date")?
+                .checked_add_signed(Duration::minutes(i64::from(recurrence.start_time_offset)))
+                .ok_or("end_date")?;
+            let utc = zone.to_utc(local).ok_or("end_date")?;
+            parts.push(format!("UNTIL={}", utc.format("%Y%m%dT%H%M%SZ")));
+        }
+    }
+    Ok(parts.join(";"))
+}
+
+/// Occurrences that were removed, not moved: deleted dates with no
+/// modified occurrence whose original start falls on that date.
+pub fn cancelled_instance_dates(recurrence: &AppointmentRecurrence) -> Vec<u32> {
+    recurrence
+        .pattern
+        .deleted_instance_dates
+        .iter()
+        .copied()
+        .filter(|date| {
+            !recurrence
+                .exceptions
+                .iter()
+                .any(|exception| exception.original_start / 1440 * 1440 == *date)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `PidLidAppointmentRecur` of java-libpst-dist-list's "Test appointment":
+    /// weekly on Tuesday 08:00-08:30 local, no end, one occurrence deleted
+    /// and two moved.
+    const FIXTURE_RECUR: &str = "043004300b2001000000c0210000010000000000000004000000232000000a0000000000000003000000805c070d40ab070da0d2070d0200000040ab070da0d2070d2035070ddf80e95a0630000009300000e0010000fe01000002005cad070d7aad070d20ad070d0002f8d4070d16d5070d80d4070d00020000000004000000000000000000000004000000000000000000000000000000";
+    /// Its `PidLidTimeZoneStruct`: Pacific time.
+    const FIXTURE_ZONE: &str = "e001000000000000c4ffffff000000000b00000001000200000000000000000000000300000002000200000000000000";
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn at(text: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    #[test]
+    fn decodes_the_fixture_weekly_series_and_its_exceptions() {
+        let recurrence = parse_appointment_recurrence(&hex(FIXTURE_RECUR)).unwrap();
+        let pattern = &recurrence.pattern;
+        assert_eq!(pattern.frequency, Frequency::Weekly);
+        assert_eq!(pattern.pattern, Pattern::Week { days: 0x04 });
+        assert_eq!(pattern.end, RecurrenceEnd::Never);
+        assert_eq!(pattern.period, 1);
+        assert_eq!(
+            local_from_minutes(pattern.start_date),
+            Some(at("2016-08-02 00:00"))
+        );
+        assert_eq!(
+            (recurrence.start_time_offset, recurrence.end_time_offset),
+            (480, 510)
+        );
+        assert_eq!(recurrence.writer_version, 0x3009);
+        assert_eq!(recurrence.exceptions.len(), 2);
+        let moved = &recurrence.exceptions[0];
+        assert_eq!(
+            local_from_minutes(moved.original_start),
+            Some(at("2016-08-23 08:00"))
+        );
+        assert_eq!(
+            local_from_minutes(moved.start),
+            Some(at("2016-08-23 09:00"))
+        );
+        assert_eq!(local_from_minutes(moved.end), Some(at("2016-08-23 09:30")));
+        assert_eq!(moved.subject, None);
+        let cancelled = cancelled_instance_dates(&recurrence);
+        assert_eq!(
+            cancelled
+                .iter()
+                .map(|date| local_from_minutes(*date).unwrap())
+                .collect::<Vec<_>>(),
+            [at("2016-08-09 00:00")]
+        );
+        assert_eq!(
+            rrule(&recurrence, None).unwrap(),
+            "FREQ=WEEKLY;INTERVAL=1;BYDAY=TU;WKST=SU"
+        );
+    }
+
+    #[test]
+    fn converts_local_times_by_the_fixture_time_zone_rule() {
+        let zone = parse_time_zone_struct(&hex(FIXTURE_ZONE)).unwrap();
+        assert_eq!(zone.bias, 480);
+        assert_eq!(zone.daylight_bias, -60);
+        // Pacific daylight time in August, standard time in January.
+        assert_eq!(
+            zone.to_utc(at("2016-08-02 08:00")),
+            Some(at("2016-08-02 15:00"))
+        );
+        assert_eq!(
+            zone.to_utc(at("2016-01-05 08:00")),
+            Some(at("2016-01-05 16:00"))
+        );
+        // Second Sunday of March 2016 is the 13th; first Sunday of November the 6th.
+        assert_eq!(
+            zone.to_utc(at("2016-03-13 03:00")),
+            Some(at("2016-03-13 10:00"))
+        );
+        assert_eq!(
+            zone.to_utc(at("2016-11-06 02:00")),
+            Some(at("2016-11-06 10:00"))
+        );
+    }
+
+    #[test]
+    fn any_disagreement_in_the_blob_is_an_error() {
+        let good = hex(FIXTURE_RECUR);
+        for cut in [0, 10, 60, good.len() - 1] {
+            assert!(
+                parse_appointment_recurrence(&good[..cut]).is_err(),
+                "cut {cut}"
+            );
+        }
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert_eq!(
+            parse_appointment_recurrence(&trailing),
+            Err("trailing_bytes")
+        );
+        let mut version = good.clone();
+        version[0] = 0x05;
+        assert_eq!(
+            parse_appointment_recurrence(&version),
+            Err("pattern_version")
+        );
+        let mut frequency = good;
+        frequency[4] = 0x0f;
+        assert_eq!(
+            parse_appointment_recurrence(&frequency),
+            Err("recur_frequency")
+        );
+    }
+
+    fn series(
+        frequency: Frequency,
+        pattern: Pattern,
+        period: u32,
+        end: RecurrenceEnd,
+    ) -> AppointmentRecurrence {
+        let mut recurrence = parse_appointment_recurrence(&hex(FIXTURE_RECUR)).unwrap();
+        recurrence.pattern.frequency = frequency;
+        recurrence.pattern.pattern = pattern;
+        recurrence.pattern.period = period;
+        recurrence.pattern.end = end;
+        recurrence
+    }
+
+    #[test]
+    fn derives_rules_for_each_gregorian_pattern() {
+        let rule = |r: &AppointmentRecurrence| rrule(r, None);
+        assert_eq!(
+            rule(&series(
+                Frequency::Daily,
+                Pattern::Day,
+                2880,
+                RecurrenceEnd::AfterOccurrences(5)
+            )),
+            Ok("FREQ=DAILY;INTERVAL=2;COUNT=5".to_string())
+        );
+        assert_eq!(
+            rule(&series(
+                Frequency::Daily,
+                Pattern::Week { days: 0x3e },
+                1,
+                RecurrenceEnd::Never
+            )),
+            Ok("FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR;WKST=SU".to_string())
+        );
+        assert_eq!(
+            rule(&series(
+                Frequency::Monthly,
+                Pattern::Month { day: 15 },
+                2,
+                RecurrenceEnd::Never
+            )),
+            Ok("FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=15".to_string())
+        );
+        assert_eq!(
+            rule(&series(
+                Frequency::Monthly,
+                Pattern::MonthNth { days: 0x02, nth: 5 },
+                1,
+                RecurrenceEnd::Never
+            )),
+            Ok("FREQ=MONTHLY;INTERVAL=1;BYDAY=MO;BYSETPOS=-1".to_string())
+        );
+        // StartDate of the fixture is 2016-08-02.
+        assert_eq!(
+            rule(&series(
+                Frequency::Yearly,
+                Pattern::Month { day: 31 },
+                12,
+                RecurrenceEnd::Never
+            )),
+            Ok("FREQ=YEARLY;INTERVAL=1;BYMONTH=8;BYMONTHDAY=-1".to_string())
+        );
+        assert_eq!(
+            rule(&series(
+                Frequency::Monthly,
+                Pattern::Hijri { pattern_type: 0x0a },
+                1,
+                RecurrenceEnd::Never
+            )),
+            Err("hijri_pattern")
+        );
+        assert_eq!(
+            rule(&series(
+                Frequency::Weekly,
+                Pattern::Week { days: 0x04 },
+                1,
+                RecurrenceEnd::AfterDate
+            )),
+            Err("until_needs_time_zone")
+        );
+        let zone = parse_time_zone_struct(&hex(FIXTURE_ZONE)).unwrap();
+        let mut until = series(
+            Frequency::Weekly,
+            Pattern::Week { days: 0x04 },
+            1,
+            RecurrenceEnd::AfterDate,
+        );
+        until.pattern.end_date = until.pattern.start_date + 28 * 1440;
+        assert_eq!(
+            rrule(&until, Some(&zone)),
+            Ok("FREQ=WEEKLY;INTERVAL=1;BYDAY=TU;WKST=SU;UNTIL=20160830T150000Z".to_string())
+        );
+    }
+
+    #[test]
+    fn time_zone_structs_must_be_whole_relative_rules() {
+        let good = hex(FIXTURE_ZONE);
+        assert_eq!(parse_time_zone_struct(&good[..47]), Err("time_zone_length"));
+        let mut half = good.clone();
+        half[34] = 0; // daylight month 0 while standard has a rule
+        half[35] = 0;
+        assert_eq!(parse_time_zone_struct(&half), Err("time_zone_half_rule"));
+        let mut absolute = good;
+        absolute[14] = 0xe0; // a stStandardDate year makes it an absolute date
+        assert_eq!(
+            parse_time_zone_struct(&absolute),
+            Err("time_zone_absolute_transition")
+        );
+    }
+}
