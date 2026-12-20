@@ -265,7 +265,21 @@ mod tests {
         let rows = rows_for(vec![
             (0x1000_001f, large_text),
             (0x8001_0102, vec![0; super::MAX_RAW_EVIDENCE_BYTES + 1]),
+            (0x8002_0003, vec![0; super::MAX_RAW_EVIDENCE_BYTES + 1]),
+            (0x8003_1003, vec![0; super::MAX_RAW_EVIDENCE_BYTES + 4]),
+            (0x8004_00fd, vec![0; super::MAX_RAW_EVIDENCE_BYTES + 1]),
         ]);
+        // Only strings and multi-values are held back; other types keep their
+        // own status at any size.
+        assert_eq!(row(&rows, 0x8002_0003)["decode_status"], "malformed_length");
+        assert_eq!(
+            row(&rows, 0x8003_1003)["decode_status"],
+            "exceeds_evidence_limit"
+        );
+        assert_eq!(
+            row(&rows, 0x8004_00fd)["decode_status"],
+            "opaque_type_raw_only"
+        );
         let body = row(&rows, 0x1000_001f);
         assert_eq!(body["decode_status"], "exceeds_evidence_limit");
         assert!(body.get("decoded_value").is_none());
