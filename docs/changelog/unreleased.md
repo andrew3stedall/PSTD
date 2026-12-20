@@ -2,6 +2,15 @@
 
 _Last reviewed: 15 December 2026._
 
+## The search-index export runs in Snowflake
+
+`search-index/export.sql` has been run against a Snowflake account for the first time. Its
+1M-message export builds an index that matches a local build of the same corpus in listing
+and in all 380 seeded query results. Snowflake 10.44 wrote `NUMBER` columns as Parquet
+decimals that the builder rejects, so the export now casts each integer through its range
+type to `BIGINT`. A plain `INT` cast would have wrapped values silently. See
+[search index export from Snowflake](../operations/search-index-snowflake-export.md).
+
 ## Named properties keep their identity across PSTs (#602)
 
 Named properties use IDs from `0x8000` up that each PST assigns differently. `pstd
