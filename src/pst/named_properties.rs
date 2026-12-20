@@ -429,7 +429,12 @@ fn is_property_context_heap(block: &[u8]) -> bool {
     let Ok(heap) = crate::pst::heap::HeapOnNode::parse(block, 0) else {
         return false;
     };
-    if heap.header.client_signature != HEAP_CLIENT_PROPERTY_CONTEXT {
+    // Every reference must be a heap ID: hidType 0 ([MS-PST] 2.3.1.1). The
+    // shared reader ignores those bits, so 0x42 would read allocation 2.
+    let is_hid = |hid: u32| hid & 0x1f == 0;
+    if heap.header.client_signature != HEAP_CLIENT_PROPERTY_CONTEXT
+        || !is_hid(heap.header.user_root)
+    {
         return false;
     }
     let Ok(header) = heap.allocation_by_hid(block, heap.header.user_root, 0) else {
@@ -445,7 +450,7 @@ fn is_property_context_heap(block: &[u8]) -> bool {
         if hid == 0 && level == levels {
             continue; // an empty BTH has no root
         }
-        let Some(rest) = budget.checked_sub(1) else {
+        let Some(rest) = budget.checked_sub(1).filter(|_| is_hid(hid)) else {
             return false;
         };
         budget = rest;
@@ -964,6 +969,10 @@ pub(crate) mod tests {
         assert!(!is_property_context_heap(&heap(0xb5, 2, 6)));
         assert!(!is_property_context_heap(&heap(0xbc, 4, 6)));
         assert!(!is_property_context_heap(&[0; 8]));
+        // A root reference with non-zero type bits is not a heap ID.
+        let mut typed = partial.clone();
+        typed[16..20].copy_from_slice(&0x42u32.to_le_bytes());
+        assert!(!is_property_context_heap(&typed));
     }
 
     fn context(values: &[(u32, &[u8], &str)]) -> PropertyContext {
