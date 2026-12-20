@@ -642,6 +642,7 @@ fn extract_metadata_with_limits(
                             entry.node_id,
                             entry.data_block_id,
                             &properties.context,
+                            selected_charset,
                         ));
                     }
                     let loaded_body_payloads =

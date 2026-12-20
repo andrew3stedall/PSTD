@@ -409,7 +409,7 @@ pub struct ItemRoutingCountRecord {
     pub failed_count: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EvidenceRecord {
     pub evidence_key: String,
     pub owner_key: String,
@@ -420,6 +420,21 @@ pub struct EvidenceRecord {
     pub raw_sha256: Option<String>,
     pub raw_bytes_hex: Option<String>,
     pub status: String,
+    /// Property evidence only: the property ID, e.g. `0x8005`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_id: Option<String>,
+    /// Property evidence only: the [MS-OXCDATA] type named by the tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_type: Option<String>,
+    /// Property evidence only: the semantic name, when PSTD knows one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_name: Option<String>,
+    /// Property evidence only: the typed value decoded from the tag's type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_value: Option<crate::pst::mapi_types::TypedValue>,
+    /// Property evidence only: why `decoded_value` is present or absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_status: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

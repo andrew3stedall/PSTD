@@ -2,17 +2,24 @@ use sha2::{Digest, Sha256};
 
 use crate::output::ids;
 use crate::output::metadata::EvidenceRecord;
+use crate::pst::mapi::property_def;
+use crate::pst::mapi_types::{decode_typed, DecodeStatus, PropertyType};
 use crate::pst::primitives::{BlockId, NodeId};
-use crate::pst::property_context::PropertyContext;
+use crate::pst::property_context::{PropertyContext, PropertyValue};
 use crate::pst::subnodes::SubnodeReference;
 
 const MAX_RAW_EVIDENCE_BYTES: usize = 64 * 1024;
 
+/// One record per property, ordered by tag. Each carries its raw bytes and a
+/// typed decoding chosen by the tag's datatype alone, so properties outside
+/// PSTD's selected registry are as consumable as selected ones.
+/// `string8_charset` is the code page resolved for this property context.
 pub fn property_records(
     owner_key: &str,
     node_id: NodeId,
     data_block_id: BlockId,
     properties: &PropertyContext,
+    string8_charset: Option<&str>,
 ) -> Vec<EvidenceRecord> {
     let mut values = properties.values.values().collect::<Vec<_>>();
     values.sort_by_key(|value| value.tag);
@@ -38,9 +45,32 @@ pub fn property_records(
                 raw_sha256,
                 raw_bytes_hex,
                 status: value.status.clone(),
+                ..typed_fields(value, string8_charset)
             }
         })
         .collect()
+}
+
+/// The PQ10 traversal marker is a synthetic status row, not a source property.
+const SYNTHETIC_STATUS_TAG: u32 = 0xffff_fffe;
+const UNRESOLVED_STATUS: &str = "property_value_reference_unresolved";
+
+fn typed_fields(value: &PropertyValue, string8_charset: Option<&str>) -> EvidenceRecord {
+    let mut record = EvidenceRecord::default();
+    if value.tag == SYNTHETIC_STATUS_TAG {
+        return record;
+    }
+    record.property_id = Some(format!("0x{:04x}", value.tag >> 16));
+    record.property_type = Some(PropertyType::from_tag(value.tag).name());
+    record.property_name = property_def(value.tag).map(|def| def.name.to_string());
+    let (decoded, status) = if value.status == UNRESOLVED_STATUS {
+        (None, DecodeStatus::HnidUnresolved)
+    } else {
+        decode_typed(value.tag, &value.raw, string8_charset)
+    };
+    record.decoded_value = decoded;
+    record.decode_status = Some(status.as_str().to_string());
+    record
 }
 
 pub fn property_failure_record(
@@ -107,6 +137,7 @@ fn evidence_record(
         raw_sha256,
         raw_bytes_hex,
         status: status.to_string(),
+        ..EvidenceRecord::default()
     }
 }
 
@@ -149,6 +180,7 @@ mod tests {
             NodeId(0x24),
             BlockId(0x80),
             &PropertyContext::from_values(values),
+            None,
         );
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].raw_size_bytes, 2);

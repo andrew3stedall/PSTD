@@ -75,6 +75,7 @@ data/
   attachment_text.jsonl (when `--attachment-text office-pdf` is enabled)
   cid_references.jsonl
   selected_mapi_properties.jsonl
+  evidence.jsonl
 
 bodies/
   <message-key>.txt
@@ -143,6 +144,27 @@ attachment references so a consumer can retrieve or materialize them independent
 
 The public `pstd::output::reconstruction::reconstruct_email` helper accepts one row
 and separately retrieved attachment payloads and returns deterministic EML bytes.
+
+### Property evidence
+
+`data/evidence.jsonl` keeps one `evidence_kind=property` row per source property of
+each message, ordered by tag, with `raw_size_bytes`, `raw_sha256` and up to 64 KiB of
+`raw_bytes_hex`. Each property row also carries:
+
+```text
+property_id      0x8005
+property_type    PtypString | PtypMultipleTime | ... (from the tag's low 16 bits)
+property_name    PSTD's semantic name; absent when PSTD has none
+decoded_value    {"kind": "<type>", "value": ...}; absent when not decodable
+decode_status    decoded | decoded_lossy | hnid_unresolved | malformed_length |
+                 malformed_multi_value | non_finite_float | opaque_type_raw_only |
+                 unsupported_type_raw_only
+```
+
+Decoding depends only on the datatype, never on whether PSTD knows the property.
+Times give the raw FILETIME and its UTC form, GUIDs use registry form, currency is
+an exact four-decimal string, and binary values give only their size because the raw
+bytes are already in the row. Multi-valued binary values list each element in hex.
 
 ### Attachments
 

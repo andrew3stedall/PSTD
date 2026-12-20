@@ -2,6 +2,19 @@
 
 _Last reviewed: 15 December 2026._
 
+## Every MAPI property is decoded by its type (#601)
+
+`pstd extract` property rows in `data/evidence.jsonl` now carry `property_id`,
+`property_type` (the [MS-OXCDATA] type name, such as `PtypMultipleString`), a typed
+`decoded_value` and a `decode_status`. The type comes from the property tag, not from
+PSTD's list of known properties, so properties PSTD has no name for (`property_name`
+is absent) are decoded too. All scalar and multi-valued MAPI types are covered.
+String8 values use the message's code page. Binary values are given by size; the
+existing `raw_bytes_hex` stays the exact source. A value that cannot be decoded keeps
+its raw bytes and says why: `hnid_unresolved`, `malformed_length`,
+`malformed_multi_value`, `non_finite_float`, `opaque_type_raw_only` or
+`unsupported_type_raw_only`. Existing fields are unchanged.
+
 ## Incomplete runs warn and invalid input fails (#660)
 
 When some pages of a PST's node or block index are damaged, `pstd export-files` and
