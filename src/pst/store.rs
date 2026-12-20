@@ -17,6 +17,7 @@ pub const NID_MESSAGE_STORE: u64 = 0x21;
 const NID_ROOT_FOLDER: u64 = 0x122;
 const PID_TAG_RECORD_KEY: u32 = 0x0ff9_0102;
 const PID_TAG_IPM_WASTEBASKET_ENTRY_ID: u32 = 0x35e3_0102;
+const PID_TAG_IPM_SUBTREE_ENTRY_ID: u32 = 0x35e0_0102;
 /// rgbFlags (4), the provider UID (16) and the NID (4) ([MS-PST] 2.4.3.2).
 const ENTRY_ID_LEN: usize = 24;
 
@@ -75,6 +76,14 @@ pub fn wastebasket_from_store(store: &PropertyContext) -> Wastebasket {
             .value(tag)
             .map(|value| (value.status != UNRESOLVED_REFERENCE_STATUS).then_some(&value.raw[..]))
     };
+    // The property under any other type is not an EntryID, but it is not
+    // evidence that the store has no wastebasket either.
+    if store.values.keys().any(|tag| {
+        tag >> 16 == PID_TAG_IPM_WASTEBASKET_ENTRY_ID >> 16
+            && *tag != PID_TAG_IPM_WASTEBASKET_ENTRY_ID
+    }) {
+        return Wastebasket::Rejected("entry_id_type");
+    }
     let entry_id = match raw(PID_TAG_IPM_WASTEBASKET_ENTRY_ID) {
         None => return Wastebasket::Absent("entry_id_absent"),
         Some(None) => return Wastebasket::Rejected("entry_id_unresolved"),
@@ -103,6 +112,12 @@ pub fn wastebasket_from_store(store: &PropertyContext) -> Wastebasket {
     // whole store deleted.
     if node.0 == NID_ROOT_FOLDER {
         return Wastebasket::Rejected("entry_id_root_folder");
+    }
+    // Naming the top of the mailbox would hide all of its mail.
+    if let Some(Some(subtree)) = raw(PID_TAG_IPM_SUBTREE_ENTRY_ID) {
+        if subtree.len() == ENTRY_ID_LEN && subtree[20..24] == entry_id[20..24] {
+            return Wastebasket::Rejected("entry_id_ipm_subtree");
+        }
     }
     Wastebasket::Folder(node)
 }
@@ -168,6 +183,13 @@ mod tests {
         );
         assert_eq!(with(vec![0; 23]), Wastebasket::Rejected("entry_id_length"));
         assert_eq!(
+            wastebasket_from_store(&store(&[
+                key.clone(),
+                (0x35e3_0003, vec![0x62, 0x80, 0, 0], "ok"),
+            ])),
+            Wastebasket::Rejected("entry_id_type")
+        );
+        assert_eq!(
             with(entry_id([1, 0, 0, 0], UID, 0x8062)),
             Wastebasket::Rejected("entry_id_flags")
         );
@@ -186,6 +208,22 @@ mod tests {
         assert_eq!(
             with(entry_id([0; 4], UID, 0x122)),
             Wastebasket::Rejected("entry_id_root_folder")
+        );
+        assert_eq!(
+            wastebasket_from_store(&store(&[
+                key.clone(),
+                (
+                    PID_TAG_IPM_SUBTREE_ENTRY_ID,
+                    entry_id([0; 4], UID, 0x8022),
+                    "ok"
+                ),
+                (
+                    PID_TAG_IPM_WASTEBASKET_ENTRY_ID,
+                    entry_id([0; 4], UID, 0x8022),
+                    "ok"
+                ),
+            ])),
+            Wastebasket::Rejected("entry_id_ipm_subtree")
         );
         assert_eq!(
             wastebasket_from_store(&store(&[(

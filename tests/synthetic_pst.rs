@@ -8,7 +8,7 @@
 #[path = "../tools/synthetic_pst.rs"]
 mod synthetic_pst;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -63,6 +63,10 @@ fn generate_sized(dir: &Path, name: &str, messages: usize) -> (std::path::PathBu
 }
 
 fn extract(input: &Path, output: &Path) -> Extraction {
+    extract_with(input, output, Default::default())
+}
+
+fn extract_with(input: &Path, output: &Path, readpst: pstd::config::ReadpstPolicy) -> Extraction {
     let config = pstd::config::ExtractConfig {
         input: input.to_path_buf(),
         output: output.to_path_buf(),
@@ -74,7 +78,7 @@ fn extract(input: &Path, output: &Path) -> Extraction {
         progress: "none".to_string(),
         log_level: "info".to_string(),
         profile: "balanced".to_string(),
-        readpst: Default::default(),
+        readpst,
     };
     pstd::engine::runner::run_extract(config).expect("extraction of a damaged mailbox succeeds");
 
@@ -637,4 +641,44 @@ fn deleted_items_come_from_the_store_wastebasket_end_to_end() {
         .collect();
     assert_eq!(wastebasket.len(), 1);
     assert_eq!(deleted_rows[0]["folder_key"], wastebasket[0]["folder_key"]);
+
+    // Named profiles leave deleted mail out unless --include-deleted; the
+    // canonical records are kept either way.
+    let messages = top_level_messages(&extraction);
+    let keys = |deleted: bool| -> HashSet<String> {
+        manifest
+            .messages
+            .iter()
+            .filter(|expected: &&ManifestMessage| expected.deleted == deleted)
+            .map(|expected| {
+                text(
+                    &messages[&format!("node_{:x}", expected.node_id)],
+                    "message_key",
+                )
+            })
+            .collect()
+    };
+    let (deleted_keys, kept_keys) = (keys(true), keys(false));
+    for include_deleted in [false, true] {
+        let readpst = pstd::config::ReadpstPolicy {
+            output_profile: pstd::config::OutputProfile::Eml,
+            include_deleted,
+            ..Default::default()
+        };
+        let out = dir.path().join(format!("eml_{include_deleted}"));
+        let named = extract_with(&input, &out, readpst);
+        let written: HashSet<String> = named
+            .rows("mailbox_adapter_manifest")
+            .iter()
+            .filter_map(|row| row["message_key"].as_str().map(str::to_string))
+            .collect();
+        assert!(
+            kept_keys.iter().any(|key| written.contains(key)),
+            "{include_deleted}"
+        );
+        for key in &deleted_keys {
+            assert_eq!(written.contains(key), include_deleted, "{key}");
+        }
+        assert_eq!(top_level_messages(&named).len(), messages.len());
+    }
 }

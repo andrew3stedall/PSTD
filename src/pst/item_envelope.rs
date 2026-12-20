@@ -231,7 +231,11 @@ pub fn build_item_envelopes_with_policy(
             .or_else(|| message_class_from_item_type(&message.item_type));
         let classification = classify_message_class(class.as_deref());
         let item_kind = classification.kind.unwrap_or(ItemKind::Other);
-        let visibility = ItemVisibility::Visible;
+        let visibility = if deleted_folders.contains(message.folder_key.as_str()) {
+            ItemVisibility::Deleted
+        } else {
+            ItemVisibility::Visible
+        };
         let routing = route_item(visibility, &classification, policy);
         let envelope = ItemEnvelope {
             envelope_key,
@@ -356,13 +360,26 @@ fn count_status(folder: Option<&FolderRecord>, normal: usize, associated: usize)
     }
     let (content_ok, content) = compare_count(folder.item_count_total, normal);
     let (associated_ok, associated) = compare_count(folder.item_count_associated, associated);
-    let verdict = match (content_ok, associated_ok) {
-        (Some(false), _) | (_, Some(false)) => "counts_differ",
-        (Some(true), Some(true)) => "counts_reconciled",
-        (None, None) => "counts_unavailable",
-        _ => "counts_partially_reconciled",
+    let (subfolders_ok, subfolders) = match (folder.has_subfolders, folder.child_folder_count) {
+        (Some(source), Some(decoded)) if source == (decoded > 0) => {
+            (Some(true), "matched".to_string())
+        }
+        (Some(source), Some(decoded)) => {
+            (Some(false), format!("source_{source}_decoded_{decoded}"))
+        }
+        _ => (None, "source_unavailable".to_string()),
     };
-    format!("{verdict}; content={content}; associated={associated}")
+    let checks = [content_ok, associated_ok, subfolders_ok];
+    let verdict = if checks.contains(&Some(false)) {
+        "counts_differ"
+    } else if checks.iter().all(|check| *check == Some(true)) {
+        "counts_reconciled"
+    } else if checks.iter().all(Option::is_none) {
+        "counts_unavailable"
+    } else {
+        "counts_partially_reconciled"
+    };
+    format!("{verdict}; content={content}; associated={associated}; subfolders={subfolders}")
 }
 
 pub fn build_item_routing_counts(
@@ -375,13 +392,17 @@ pub fn build_item_routing_counts(
     // is not counted twice against the folder's own counts.
     let mut normal_nodes: Vec<HashSet<String>> = Vec::new();
     let mut associated_nodes: Vec<HashSet<String>> = Vec::new();
+    // One bucket per folder key. A key recorded by more than one folder has
+    // no single set of source counts to reconcile against.
+    let mut duplicated_keys = HashSet::new();
     for folder in folders {
-        let index = counts.len();
-        indexes.insert(Some(folder.folder_key.clone()), index);
-        counts.push(empty_count(
-            Some(folder.folder_key.clone()),
-            folder.folder_path.clone(),
-        ));
+        let key = Some(folder.folder_key.clone());
+        if indexes.contains_key(&key) {
+            duplicated_keys.insert(folder.folder_key.as_str());
+            continue;
+        }
+        indexes.insert(key.clone(), counts.len());
+        counts.push(empty_count(key, folder.folder_path.clone()));
     }
 
     for item in items {
@@ -441,6 +462,14 @@ pub fn build_item_routing_counts(
         .map(|folder| (folder.folder_key.as_str(), folder))
         .collect();
     for (index, count) in counts.iter_mut().enumerate() {
+        if count
+            .folder_key
+            .as_deref()
+            .is_some_and(|key| duplicated_keys.contains(key))
+        {
+            count.count_status = "not_reconciled_duplicate_folder".to_string();
+            continue;
+        }
         let folder = count
             .folder_key
             .as_deref()
@@ -486,6 +515,48 @@ pub fn filtered_deleted_keys(items: &[ItemEnvelope]) -> BTreeSet<String> {
         })
         .map(|item| item.envelope_key.clone())
         .collect()
+}
+
+/// An embedded message is carried by its parent, so a message embedded in a
+/// deleted message is deleted too, at any depth. `edges` are
+/// (parent message key, child message key) pairs; a cycle cannot loop.
+pub fn mark_embedded_deleted<'a>(
+    items: &mut [ItemEnvelope],
+    edges: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
+    let edges: Vec<_> = edges.into_iter().collect();
+    let mut deleted: HashSet<String> = items
+        .iter()
+        .filter(|item| item.visibility == ItemVisibility::Deleted)
+        .map(|item| item.envelope_key.clone())
+        .collect();
+    loop {
+        let reached: Vec<&str> = edges
+            .iter()
+            .filter(|(parent, child)| deleted.contains(*parent) && !deleted.contains(*child))
+            .map(|(_, child)| *child)
+            .collect();
+        if reached.is_empty() {
+            break;
+        }
+        deleted.extend(reached.into_iter().map(str::to_string));
+    }
+    for item in items {
+        if item.record_kind == EnvelopeRecordKind::Item
+            && item.visibility == ItemVisibility::Visible
+            && deleted.contains(&item.envelope_key)
+        {
+            item.visibility = ItemVisibility::Deleted;
+            let classification = classify_message_class(item.message_class.as_deref());
+            item.routing_status = route_item(
+                item.visibility,
+                &classification,
+                ItemRoutingPolicy::default(),
+            )
+            .status
+            .to_string();
+        }
+    }
 }
 
 pub fn apply_item_routing_policy(items: &mut [ItemEnvelope], policy: ItemRoutingPolicy) {
@@ -595,7 +666,7 @@ mod tests {
 
     use super::{
         apply_item_routing_policy, build_item_envelopes, build_item_routing_counts,
-        routed_message_keys,
+        filtered_deleted_keys, mark_embedded_deleted, routed_message_keys,
     };
     use crate::output::metadata::{
         EnvelopeRecordKind, FolderRecord, ItemEnvelope, ItemEnvelopeSource, ItemKind,
@@ -778,11 +849,15 @@ mod tests {
         wastebasket.folder_role = Some(super::FOLDER_ROLE_DELETED_ITEMS.to_string());
         wastebasket.item_count_total = Some(1);
         wastebasket.item_count_associated = Some(1);
+        wastebasket.has_subfolders = Some(true);
+        wastebasket.child_folder_count = Some(1);
         let mut nested = folder("old", "trash-old", Some("node_8102"));
         nested.parent_folder_key = Some("trash".to_string());
         nested.item_count_total = Some(1);
         let mut inbox = folder("Inbox", "inbox", Some("node_8082"));
         inbox.item_count_total = Some(2);
+        inbox.has_subfolders = Some(true);
+        inbox.child_folder_count = Some(0);
         // A parent cycle that never reaches the wastebasket marks nothing.
         let mut loop_a = folder("a", "loop-a", Some("node_8122"));
         loop_a.parent_folder_key = Some("loop-b".to_string());
@@ -866,16 +941,76 @@ mod tests {
         assert_eq!(trash.associated_item_count, 1);
         assert_eq!(
             trash.count_status,
-            "counts_reconciled; content=matched; associated=matched"
+            "counts_reconciled; content=matched; associated=matched; subfolders=matched"
         );
         assert_eq!(
             count("trash-old").count_status,
-            "counts_partially_reconciled; content=matched; associated=source_unavailable"
+            "counts_partially_reconciled; content=matched; associated=source_unavailable; subfolders=source_unavailable"
         );
         assert_eq!(
             count("inbox").count_status,
-            "counts_differ; content=source_2_decoded_1; associated=source_unavailable"
+            "counts_differ; content=source_2_decoded_1; associated=source_unavailable; subfolders=source_true_decoded_0"
         );
+    }
+
+    #[test]
+    fn messages_embedded_in_deleted_mail_are_deleted_at_any_depth() {
+        let mut trash = folder("Deleted Items", "trash", Some("node_8062"));
+        trash.folder_role = Some(super::FOLDER_ROLE_DELETED_ITEMS.to_string());
+        let inbox = folder("Inbox", "inbox", Some("node_8082"));
+        let candidates = vec![entry(0x200004), entry(0x200024)];
+        let mut ownership = HashMap::new();
+        ownership.insert(NodeId(0x200004), owned("trash"));
+        ownership.insert(NodeId(0x200024), owned("inbox"));
+        let mut items = build_item_envelopes(
+            "pst-test",
+            &[trash, inbox],
+            &[],
+            &candidates,
+            &ownership,
+            &[],
+        );
+        let key = |node: &str| {
+            items
+                .iter()
+                .find(|item| item.source.node_id.as_deref() == Some(node))
+                .unwrap()
+                .envelope_key
+                .clone()
+        };
+        let (deleted, kept) = (key("node_200004"), key("node_200024"));
+        // Embedded children sit on the root, so they are found by key.
+        let template = items
+            .iter()
+            .find(|item| item.envelope_key == kept)
+            .unwrap()
+            .clone();
+        for child in ["child", "grandchild", "other"] {
+            let mut item = template.clone();
+            item.envelope_key = child.to_string();
+            item.source.node_id = Some(child.to_string());
+            item.parent_envelope_key = None;
+            item.visibility = ItemVisibility::Visible;
+            items.push(item);
+        }
+        let edges = [
+            (deleted.as_str(), "child"),
+            ("child", "grandchild"),
+            ("grandchild", "child"),
+            (kept.as_str(), "other"),
+        ];
+        mark_embedded_deleted(&mut items, edges);
+        let visibility = |key: &str| {
+            items
+                .iter()
+                .find(|item| item.envelope_key == key)
+                .unwrap()
+                .visibility
+        };
+        assert_eq!(visibility("child"), ItemVisibility::Deleted);
+        assert_eq!(visibility("grandchild"), ItemVisibility::Deleted);
+        assert_eq!(visibility("other"), ItemVisibility::Visible);
+        assert!(filtered_deleted_keys(&items).contains("grandchild"));
     }
 
     #[test]
@@ -883,7 +1018,10 @@ mod tests {
         let mut search = folder("All Mail", "search", Some("node_8063"));
         search.item_count_total = Some(3);
         let unknown = folder("Lost", "lost", Some("node_8102"));
-        let counts = build_item_routing_counts(&[search, unknown], &[]);
+        // One folder key recorded twice gets one bucket that is not reconciled.
+        let twice = folder("Twice", "twice", Some("node_8122"));
+        let counts = build_item_routing_counts(&[search, unknown, twice.clone(), twice], &[]);
+        assert_eq!(counts.len(), 3);
         let status = |key: &str| {
             counts
                 .iter()
@@ -895,8 +1033,9 @@ mod tests {
         assert_eq!(status("search"), "not_applicable_search_folder");
         assert_eq!(
             status("lost"),
-            "counts_unavailable; content=source_unavailable; associated=source_unavailable"
+            "counts_unavailable; content=source_unavailable; associated=source_unavailable; subfolders=source_unavailable"
         );
+        assert_eq!(status("twice"), "not_reconciled_duplicate_folder");
     }
 
     #[test]

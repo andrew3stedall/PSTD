@@ -144,6 +144,6 @@ fn a_source_count_that_decoding_cannot_explain_is_reported() {
         .expect("inbox counts");
     assert_eq!(
         inbox["count_status"],
-        "counts_differ; content=matched; associated=source_228_decoded_0"
+        "counts_differ; content=matched; associated=source_228_decoded_0; subfolders=matched"
     );
 }

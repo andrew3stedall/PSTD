@@ -141,8 +141,16 @@ pub fn load_structured_property_context(
         Some("heap_bth_property_context") if is_property_context_heap(&loaded.payload.bytes) => {}
         _ => return Err("property_context_traversal_unstructured"),
     }
+    // A PC key is the 16-bit property ID; the type lives in the record. Two
+    // records for one ID with different types would both survive under
+    // their full tags, and either could answer a lookup.
+    let context = loaded.property_report.context;
+    let ids: std::collections::HashSet<u32> = context.values.keys().map(|tag| tag >> 16).collect();
+    if ids.len() != context.values.len() {
+        return Err("property_context_keys_not_unique");
+    }
     // The parsed context, without the synthetic traversal row.
-    Ok(Some(loaded.property_report.context))
+    Ok(Some(context))
 }
 
 const HEAP_CLIENT_PROPERTY_CONTEXT: u8 = 0xbc;
