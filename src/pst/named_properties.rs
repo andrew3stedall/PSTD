@@ -198,13 +198,15 @@ impl NameToIdMap {
             return Self::malformed("entry_stream_too_large");
         }
         let guid_list: Vec<String> = guids
-            .chunks_exact(16)
-            .map(|chunk| guid_string(chunk.try_into().expect("16 bytes")))
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|chunk| guid_string(*chunk))
             .collect();
         let mut claims: HashMap<u16, Vec<NamedPropertyKey>> = HashMap::new();
         let mut skipped = 0usize;
         let mut count = 0usize;
-        for record in entries.chunks_exact(8) {
+        for record in entries.as_chunks::<8>().0 {
             count += 1;
             let property_id = u32::from_le_bytes(record[0..4].try_into().expect("4 bytes"));
             let flags = u16::from_le_bytes([record[4], record[5]]);
@@ -336,8 +338,10 @@ fn string_at(strings: &[u8], offset: usize) -> Option<String> {
     }
     String::from_utf16(
         &bytes
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
             .collect::<Vec<_>>(),
     )
     .ok()
