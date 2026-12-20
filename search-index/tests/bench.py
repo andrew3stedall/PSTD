@@ -65,7 +65,32 @@ def queries():
     out["ordered_common"] = [
         {"body": {"ordered": {"text": f"{pick(0, 30)} {pick(0, 30)}", "max_extra_words": i % 6}}}
         for i in range(30)]
+    out["miss_word"] = absent_words(r)
     return out
+
+
+def short_hash(word):
+    """`hash_bytes` in text.rs for a word of at most 16 bytes."""
+    lo, hi = (int.from_bytes(word.ljust(16, b"\0")[i:i + 8], "little") for i in (0, 8))
+    m = ((lo ^ len(word)) ^ 0x9e3779b97f4a7c15) * (hi ^ 0xd1b54a32d192ed03)
+    return (m ^ (m >> 64)) & (1 << 64) - 1
+
+
+def absent_words(r):
+    """Body words that occur nowhere, ten of each kind. Corpus words use only the letters of
+    `word`, and its numbers are below 2^40."""
+    pick = lambda: word(r.choice((r.randrange(0, 30), r.randrange(30, 2000), r.randrange(2000, 400000))))
+    found = [pick() + r.choice("qxjz") for _ in range(10)]
+    found += [pick()[:-1] + r.choice("qxjz") for _ in range(10)]
+    # Hashes that share their top 16 bits with a frequent word: one routing bucket in mailrt01.
+    for _ in range(10):
+        top, n = short_hash(word(r.randrange(0, 300)).encode()) >> 48, 0
+        while short_hash(b"qqnear%d" % n) >> 48 != top:
+            n += 1
+        found.append(f"qqnear{n}")
+    found += [pick() + "qq" + pick() + "qq" + pick() for _ in range(10)]
+    found += [str((1 << 41) + r.randrange(1 << 40)) for _ in range(10)]
+    return [{"body": {"all": [w]}} for w in found]
 
 
 def run(*args):
