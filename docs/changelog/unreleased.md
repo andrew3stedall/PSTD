@@ -2,6 +2,15 @@
 
 _Last reviewed: 15 December 2026._
 
+## Search measured on Snowpark Container Services
+
+The 1M-message index stored in a Snowflake stage has been served by `mail-index` on Snowpark
+Container Services. Reading packs straight from the stage mount is too slow, at about 36 ms per
+uncached page, so the new `search-index/tests/spcs/hydrate.py` copies and verifies a generation
+onto a block volume or local disk at start (35 s for 4.6 GB). Served that way over the SPCS
+network, the 380-query mix answers at 5 ms p50 and 21 ms p95 with one warm client and reaches
+about 440 requests/s. See [search speed on Snowpark Container Services](../operations/search-index-spcs-speed.md).
+
 ## The search-index export runs in Snowflake
 
 `search-index/export.sql` has been run against a Snowflake account for the first time. Its
