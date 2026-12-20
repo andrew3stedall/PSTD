@@ -1,12 +1,16 @@
 //! Bucket-transposed 64-bit blocked Bloom filters for routing queries and deltas across parts.
 //!
-//! Up to 64 parts share one immutable routing pack (`mailrt01`). For each hash bucket, the
+//! Up to 64 parts share one immutable routing pack (`mailrt02`). For each hash bucket, the
 //! 64-bit filter words of all parts in the group sit contiguously, so checking one word,
 //! facet, or message key against all 64 parts takes a single verified 4 KiB page read.
+//!
+//! Parts share most of their words, so a bucket holds much the same words in every part.
+//! Each part of a group therefore probes its own bits, and each group its own bucket: a
+//! word that passes one part's filter by chance is not more likely to pass the others.
 use crate::{
     bits::Fields,
     pack::{Finished, PAGE},
-    read::{damaged, PackRef, PageCache, Reads},
+    read::{damaged, next_pack_id, PackRef, PageCache, Reads},
     store::Store,
     text::hash_bytes,
     Res,
@@ -16,11 +20,14 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::FileExt,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
-pub const ROUTING_MAGIC: &[u8; 8] = b"mailrt01";
+pub const ROUTING_MAGIC: &[u8; 8] = b"mailrt02";
 pub const ROUTING_GROUP: usize = 64;
+/// Items of the largest part of a group per 64-bit bucket, and bits set per item.
+const LOAD: u32 = 6;
+const PROBES: u32 = 5;
 
 /// Which of the three filters in a routing pack to probe.
 #[derive(Clone, Copy)]
@@ -30,29 +37,29 @@ pub enum FilterKind {
     Key,
 }
 
-impl FilterKind {
-    fn probes(self) -> u32 {
-        match self {
-            Self::Word => 4,
-            Self::Facet | Self::Key => 5,
-        }
-    }
+fn splitmix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
-/// 64-bit hash and probe bitmask for one item in a blocked Bloom filter.
+/// Bucket of an item in the group with seed `seed`.
 #[inline(always)]
-fn bucket_and_mask(hash: u64, buckets: u32, probes: u32) -> (usize, u64) {
-    let bucket = ((u128::from(hash) * u128::from(buckets)) >> 64) as usize;
-    let m = u128::from(hash ^ 0x9e37_79b9_7f4a_7c15) * u128::from(0xd1b5_4a32_d192_ed03u64);
-    let h2 = m as u64 ^ (m >> 64) as u64;
-    let mut mask = (1u64 << (h2 & 63))
-        | (1u64 << ((h2 >> 6) & 63))
-        | (1u64 << ((h2 >> 12) & 63))
-        | (1u64 << ((h2 >> 18) & 63));
-    if probes >= 5 {
-        mask |= 1u64 << ((h2 >> 24) & 63);
-    }
-    (bucket, mask)
+fn bucket(hash: u64, seed: u64, buckets: u32) -> usize {
+    ((u128::from(splitmix(hash ^ seed)) * u128::from(buckets)) >> 64) as usize
+}
+
+/// Bits of an item in the filter of slot `slot` of the group with seed `seed`.
+#[inline(always)]
+fn mask(hash: u64, seed: u64, slot: usize) -> u64 {
+    let salt = (slot as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let h = splitmix(hash ^ seed.rotate_left(32) ^ salt);
+    (0..PROBES).fold(0, |m, i| m | 1 << (h >> (6 * i) & 63))
+}
+
+/// Number of buckets for a filter whose largest part has `items` items.
+fn buckets(items: u32) -> u32 {
+    items.div_ceil(LOAD)
 }
 
 /// Distinct item hashes collected while building one part.
@@ -147,67 +154,33 @@ impl<'a> HashStore<'a> {
         })
     }
 
-    /// Builds a `mailrt01` routing pack for up to 64 parts, building L2-resident per-slot
-    /// filters in parallel before transposing into bucket-major layout.
-    pub fn build_group(&self, saved: &[SavedHashes], threads: usize) -> Res<Finished> {
+    /// Builds a `mailrt02` routing pack for up to 64 parts, building L2-resident per-slot
+    /// filters in parallel before transposing into bucket-major layout. `seed` sets the
+    /// buckets and bits of the group, and is kept in its footer.
+    pub fn build_group(&self, saved: &[SavedHashes], seed: u64, threads: usize) -> Res<Finished> {
         let p = saved.len();
         assert!((1..=ROUTING_GROUP).contains(&p));
         let max_c = |k: usize| saved.iter().map(|s| s.counts[k]).max().unwrap_or(0);
-        let word_buckets = if max_c(0) == 0 {
-            0
-        } else {
-            max_c(0).div_ceil(11).max(1)
-        };
-        let facet_buckets = if max_c(1) == 0 {
-            0
-        } else {
-            max_c(1).div_ceil(6).max(1)
-        };
-        let key_buckets = if max_c(2) == 0 {
-            0
-        } else {
-            max_c(2).div_ceil(6).max(1)
-        };
+        let word_buckets = buckets(max_c(0));
+        let facet_buckets = buckets(max_c(1));
+        let key_buckets = buckets(max_c(2));
         let total_buckets = word_buckets as usize + facet_buckets as usize + key_buckets as usize;
         let word_off = 0usize;
         let facet_off = word_buckets as usize;
         let key_off = facet_off + facet_buckets as usize;
 
-        let build_slot = |hashes: &PartHashes| -> Vec<u64> {
+        let build_slot = |slot: usize, hashes: &PartHashes| -> Vec<u64> {
             let mut buf = vec![0u64; total_buckets];
-            let apply =
-                |buf: &mut [u64], list: &[u64], base: usize, buckets: u32, kind: FilterKind| {
-                    if buckets == 0 {
-                        return;
-                    }
-                    let probes = kind.probes();
-                    let dst = &mut buf[base..base + buckets as usize];
-                    for &h in list {
-                        let (b, mask) = bucket_and_mask(h, buckets, probes);
-                        dst[b] |= mask;
-                    }
-                };
-            apply(
-                &mut buf,
-                &hashes.words,
-                word_off,
-                word_buckets,
-                FilterKind::Word,
-            );
-            apply(
-                &mut buf,
-                &hashes.facets,
-                facet_off,
-                facet_buckets,
-                FilterKind::Facet,
-            );
-            apply(
-                &mut buf,
-                &hashes.keys,
-                key_off,
-                key_buckets,
-                FilterKind::Key,
-            );
+            for (list, base, n) in [
+                (&hashes.words, word_off, word_buckets),
+                (&hashes.facets, facet_off, facet_buckets),
+                (&hashes.keys, key_off, key_buckets),
+            ] {
+                let dst = &mut buf[base..base + n as usize];
+                for &h in list {
+                    dst[bucket(h, seed, n)] |= mask(h, seed, slot);
+                }
+            }
             buf
         };
 
@@ -221,7 +194,7 @@ impl<'a> HashStore<'a> {
             crate::flow::parallel(threads, mem_slots.len(), |mi| {
                 let slot = mem_slots[mi];
                 if let Storage::Memory(h) = &saved[slot].storage {
-                    let buf = build_slot(h);
+                    let buf = build_slot(slot, h);
                     crate::flow::lock(&slot_bufs)[slot] = buf;
                 }
                 Ok(())
@@ -257,7 +230,7 @@ impl<'a> HashStore<'a> {
                     facets: take_list(s.counts[1]),
                     keys: take_list(s.counts[2]),
                 };
-                slot_bufs[slot] = build_slot(&h);
+                slot_bufs[slot] = build_slot(slot, &h);
             }
         }
         drop(inner);
@@ -304,6 +277,7 @@ impl<'a> HashStore<'a> {
         for n in [p as u32, word_buckets, facet_buckets, key_buckets] {
             out.extend_from_slice(&n.to_le_bytes());
         }
+        out.extend_from_slice(&seed.to_le_bytes());
         out.extend(
             table
                 .chunks(PAGE)
@@ -317,19 +291,28 @@ impl<'a> HashStore<'a> {
     }
 }
 
-/// An open `mailrt01` routing pack with per-page CRC-32 verification and optional page cache.
+/// An open `mailrt02` routing pack. Every page is checked against the footer before use.
 pub struct RoutingPack {
     file: File,
     pub parts: usize,
     word_buckets: u32,
     facet_buckets: u32,
     key_buckets: u32,
+    seed: u64,
     data_len: u64,
-    crcs: Vec<u8>,
+    /// Where the checksum table starts, the checksums of its pages, and its 4096-byte
+    /// pages once read and checked.
+    table_at: u64,
+    table_crcs: Vec<u32>,
+    table: Vec<OnceLock<Box<[u8]>>>,
+    /// Distinct for each pack opened by the process.
+    id: u64,
     cache: Option<(u64, Arc<PageCache>)>,
 }
 
 impl RoutingPack {
+    /// Opens a pack by reading its magic and footer. Pages of its checksum table are read
+    /// when a filter page they cover is first needed.
     pub fn open(
         path: &Path,
         want: PackRef,
@@ -340,14 +323,18 @@ impl RoutingPack {
         if file.metadata()?.len() != want.bytes || u64::from(want.footer_len) > want.bytes {
             return Err(damaged());
         }
+        let mut magic = [0; ROUTING_MAGIC.len()];
+        file.read_exact_at(&mut magic, 0)?;
+        reads.add(1, magic.len() as u64);
+        if magic != *ROUTING_MAGIC {
+            return Err("a routing pack has another format; build the index again".into());
+        }
         let rest = want.bytes - u64::from(want.footer_len);
         let pages = rest.div_ceil(PAGE as u64 + 4);
-        let table = pages * 4;
-        let data_len = rest.checked_sub(table).ok_or_else(damaged)?;
-        let mut buf = vec![0; (want.bytes - data_len) as usize];
-        file.read_exact_at(&mut buf, data_len)?;
-        reads.add(1, buf.len() as u64);
-        let footer = buf.split_off(table as usize);
+        let data_len = rest.checked_sub(pages * 4).ok_or_else(damaged)?;
+        let mut footer = vec![0; want.footer_len as usize];
+        file.read_exact_at(&mut footer, rest)?;
+        reads.add(1, footer.len() as u64);
         if crc32fast::hash(&footer) != want.footer_crc {
             return Err(damaged());
         }
@@ -356,6 +343,7 @@ impl RoutingPack {
         let word_buckets = f.u32().ok_or_else(damaged)?;
         let facet_buckets = f.u32().ok_or_else(damaged)?;
         let key_buckets = f.u32().ok_or_else(damaged)?;
+        let seed = f.u64().ok_or_else(damaged)?;
         if parts == 0 || parts > ROUTING_GROUP {
             return Err(damaged());
         }
@@ -366,34 +354,83 @@ impl RoutingPack {
                 .checked_mul(parts as u64)
                 .and_then(|v| v.checked_mul(8))
                 .ok_or_else(damaged)?;
-        if expected_len != data_len {
+        if expected_len != data_len || data_len.div_ceil(PAGE as u64) != pages {
             return Err(damaged());
         }
-        let table_pages = table.div_ceil(PAGE as u64) as usize;
+        let table_pages = (pages * 4).div_ceil(PAGE as u64) as usize;
         let crc_bytes = f
             .take(table_pages.checked_mul(4).ok_or_else(damaged)?)
             .ok_or_else(damaged)?;
         if !f.0.is_empty() {
             return Err(damaged());
         }
-        let table_ok = buf.chunks(PAGE).map(crc32fast::hash).eq(crc_bytes
+        let table_crcs = crc_bytes
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|b| u32::from_le_bytes(*b)));
-        if !table_ok {
-            return Err(damaged());
-        }
+            .map(|b| u32::from_le_bytes(*b))
+            .collect();
         Ok(Self {
             file,
             parts,
             word_buckets,
             facet_buckets,
             key_buckets,
+            seed,
             data_len,
-            crcs: buf,
+            table_at: data_len,
+            table_crcs,
+            table: (0..table_pages).map(|_| OnceLock::new()).collect(),
+            id: next_pack_id(),
             cache,
         })
+    }
+
+    /// The checksum of page `page`, reading and checking its part of the table if needed.
+    fn crc(&self, page: u32) -> Res<u32> {
+        let per = PAGE / 4;
+        let t = page as usize / per;
+        let lock = self.table.get(t).ok_or_else(damaged)?;
+        let table = match lock.get() {
+            Some(v) => v,
+            None => {
+                let pages = self.data_len.div_ceil(PAGE as u64) as usize;
+                let mut buf = vec![0; (pages - t * per).min(per) * 4];
+                self.file
+                    .read_exact_at(&mut buf, self.table_at + (t * PAGE) as u64)?;
+                if crc32fast::hash(&buf) != self.table_crcs[t] {
+                    return Err(damaged());
+                }
+                lock.get_or_init(|| buf.into())
+            }
+        };
+        let at = page as usize % per * 4;
+        let b = table.get(at..at + 4).ok_or_else(damaged)?;
+        Ok(u32::from_le_bytes(b.try_into()?))
+    }
+
+    /// Page `page` of the filters, checked.
+    fn page(&self, page: u32) -> Res<Arc<[u8]>> {
+        let start = u64::from(page) * PAGE as u64;
+        let len = (self.data_len - start).min(PAGE as u64) as usize;
+        if let Some((pack_id, cache)) = &self.cache {
+            if let Some(hit) = cache.get(*pack_id, page) {
+                if hit.len() != len {
+                    return Err(damaged());
+                }
+                return Ok(hit);
+            }
+        }
+        let mut buf = vec![0; len];
+        self.file.read_exact_at(&mut buf, start)?;
+        if crc32fast::hash(&buf) != self.crc(page)? {
+            return Err(damaged());
+        }
+        let buf: Arc<[u8]> = buf.into();
+        if let Some((pack_id, cache)) = &self.cache {
+            cache.insert(*pack_id, page, buf.clone());
+        }
+        Ok(buf)
     }
 
     /// Returns a bitmask of the parts in this group (`0..self.parts`) that may contain `item`.
@@ -414,109 +451,38 @@ impl RoutingPack {
         if buckets == 0 {
             return Ok(0);
         }
-        let (bucket, mask) = bucket_and_mask(hash_bytes(item), buckets, kind.probes());
-        let start = base + bucket as u64 * self.parts as u64 * 8;
+        let hash = hash_bytes(item);
+        let b = bucket(hash, self.seed, buckets);
+        let start = base + b as u64 * self.parts as u64 * 8;
         let end = start + self.parts as u64 * 8;
         if end > self.data_len {
             return Err(damaged());
         }
         let page = PAGE as u64;
-        let first = start / page * page;
-        let last = end.next_multiple_of(page).min(self.data_len);
-        let first_page = (first / page) as u32;
-        let num_pages = (last - first).div_ceil(page) as usize;
-        reads.add(1, last - first);
-        let crcs = self.crcs.as_chunks::<4>().0;
-        let slice_start = (start - first) as usize;
-        let slice_end = (end - first) as usize;
-
-        if let Some((pack_id, cache)) = &self.cache {
-            if num_pages == 1 {
-                let page_buf = if let Some(hit) = cache.get(*pack_id, first_page) {
-                    if hit.len() != (last - first) as usize {
-                        return Err(damaged());
-                    }
-                    hit
-                } else {
-                    let mut buf = vec![0u8; (last - first) as usize];
-                    self.file.read_exact_at(&mut buf, first)?;
-                    let expected = u32::from_le_bytes(crcs[first_page as usize]);
-                    if crc32fast::hash(&buf) != expected {
-                        return Err(damaged());
-                    }
-                    let shared: Arc<[u8]> = Arc::from(buf);
-                    cache.insert(*pack_id, first_page, shared.clone());
-                    shared
-                };
-                let slice = &page_buf[slice_start..slice_end];
-                let mut hits = 0u64;
-                for (i, chunk) in slice.as_chunks::<8>().0.iter().enumerate() {
-                    if (u64::from_le_bytes(*chunk) & mask) == mask {
-                        hits |= 1u64 << i;
-                    }
-                }
-                return Ok(hits);
-            }
-            let mut buf = vec![0u8; (last - first) as usize];
-            let mut miss_start: Option<usize> = None;
-            let flush = |from: usize, to: usize, buf: &mut [u8]| -> Res<()> {
-                let off = first + from as u64 * page;
-                let b0 = from * PAGE;
-                let b1 = (to * PAGE).min(buf.len());
-                self.file.read_exact_at(&mut buf[b0..b1], off)?;
-                for p in from..to {
-                    let s0 = p * PAGE;
-                    let s1 = ((p + 1) * PAGE).min(buf.len());
-                    let slice = &buf[s0..s1];
-                    let expected = u32::from_le_bytes(crcs[first_page as usize + p]);
-                    if crc32fast::hash(slice) != expected {
-                        return Err(damaged());
-                    }
-                    cache.insert(*pack_id, first_page + p as u32, Arc::from(slice));
-                }
-                Ok(())
-            };
-            for p in 0..num_pages {
-                if let Some(hit) = cache.get(*pack_id, first_page + p as u32) {
-                    if let Some(from) = miss_start.take() {
-                        flush(from, p, &mut buf)?;
-                    }
-                    let s0 = p * PAGE;
-                    let s1 = ((p + 1) * PAGE).min(buf.len());
-                    if hit.len() != s1 - s0 {
-                        return Err(damaged());
-                    }
-                    buf[s0..s1].copy_from_slice(&hit);
-                } else if miss_start.is_none() {
-                    miss_start = Some(p);
-                }
-            }
-            if let Some(from) = miss_start {
-                flush(from, num_pages, &mut buf)?;
-            }
-            let slice = &buf[slice_start..slice_end];
-            let mut hits = 0u64;
-            for (i, chunk) in slice.as_chunks::<8>().0.iter().enumerate() {
-                if (u64::from_le_bytes(*chunk) & mask) == mask {
-                    hits |= 1u64 << i;
-                }
-            }
-            return Ok(hits);
+        let first = (start / page) as u32;
+        let last = end.div_ceil(page) as u32;
+        reads.add(
+            1,
+            (u64::from(last) * page).min(self.data_len) - u64::from(first) * page,
+        );
+        let per = (PAGE / 4) as u32;
+        let pages = self.data_len.div_ceil(page) as u32;
+        for t in first / per..=(last - 1) / per {
+            let len = (pages - t * per).min(per) * 4;
+            reads.table_page(self.id, t as usize, len.into());
         }
-        let mut buf = vec![0u8; (last - first) as usize];
-        self.file.read_exact_at(&mut buf, first)?;
-        for (data, crc) in buf.chunks(PAGE).zip(&crcs[first_page as usize..]) {
-            if crc32fast::hash(data) != u32::from_le_bytes(*crc) {
-                return Err(damaged());
-            }
+        let mut row = Vec::with_capacity(self.parts * 8);
+        for p in first..last {
+            let data = self.page(p)?;
+            let from = start.saturating_sub(u64::from(p) * page) as usize;
+            let to = ((end - u64::from(p) * page) as usize).min(data.len());
+            row.extend_from_slice(&data[from..to]);
         }
-
-        let slice = &buf[slice_start..slice_end];
         let mut hits = 0u64;
-        for (i, chunk) in slice.as_chunks::<8>().0.iter().enumerate() {
-            let word = u64::from_le_bytes(*chunk);
-            if (word & mask) == mask {
-                hits |= 1u64 << i;
+        for (slot, chunk) in row.as_chunks::<8>().0.iter().enumerate() {
+            let m = mask(hash, self.seed, slot);
+            if u64::from_le_bytes(*chunk) & m == m {
+                hits |= 1u64 << slot;
             }
         }
         Ok(hits)
@@ -562,7 +528,7 @@ mod tests {
             ph.keys.push(hash_bytes(format!("key-{slot}").as_bytes()));
             saved.push(hs.save(ph).unwrap());
         }
-        let finished = hs.build_group(&saved, 2).unwrap();
+        let finished = hs.build_group(&saved, 7, 2).unwrap();
         let pack_path = dir.0.join("rt.pack");
         std::fs::write(&pack_path, &finished.bytes).unwrap();
         let want = PackRef {
@@ -618,5 +584,52 @@ mod tests {
         *bad_footer.last_mut().unwrap() ^= 1;
         std::fs::write(&bad_path, &bad_footer).unwrap();
         assert!(RoutingPack::open(&bad_path, want, None, &Reads::default()).is_err());
+    }
+
+    #[test]
+    fn parts_with_the_same_words_do_not_share_false_positives() {
+        let dir = TempDir::new("routing-fp");
+        let store = Store::open(&dir.0).unwrap();
+        let hs = HashStore::new(&store, 1 << 30);
+        let words: Vec<u64> = (0..3000)
+            .map(|i| hash_bytes(format!("word{i}").as_bytes()))
+            .collect();
+        let saved: Vec<_> = (0..ROUTING_GROUP)
+            .map(|_| {
+                hs.save(PartHashes {
+                    words: words.clone(),
+                    ..Default::default()
+                })
+                .unwrap()
+            })
+            .collect();
+        let finished = hs.build_group(&saved, 3, 1).unwrap();
+        let path = dir.0.join("rt.pack");
+        std::fs::write(&path, &finished.bytes).unwrap();
+        let want = PackRef {
+            bytes: finished.bytes.len() as u64,
+            footer_len: finished.footer_len,
+            footer_crc: finished.footer_crc,
+        };
+        let reads = Reads::default();
+        let rp = RoutingPack::open(&path, want, None, &reads).unwrap();
+        // The magic and the footer; the checksum table is read when needed.
+        assert_eq!(reads.count.get(), 2);
+        assert!(reads.bytes.get() < 64);
+        let all = rp.may_have(FilterKind::Word, b"word17", &reads).unwrap();
+        assert_eq!(all, u64::MAX);
+        let (mut passed, mut most) = (0, 0);
+        for i in 0..4000 {
+            let n = rp
+                .may_have(FilterKind::Word, format!("absent{i}").as_bytes(), &reads)
+                .unwrap()
+                .count_ones();
+            passed += n;
+            most = most.max(n);
+        }
+        // With one mask for all parts, an absent word passed in all 64 parts or in none.
+        let rate = f64::from(passed) / (4000.0 * 64.0);
+        assert!(rate < 0.025, "false positive rate {rate}");
+        assert!(most < 40, "an absent word passed in {most} of 64 parts");
     }
 }
