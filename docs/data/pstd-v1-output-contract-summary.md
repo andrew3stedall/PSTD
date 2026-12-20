@@ -230,7 +230,7 @@ A parsed table then has one `evidence_kind=table_cell` row per cell that the row
 cell-existence bitmap marks as set, in row then column order. A cell that is not set
 has no row, so a missing value is never shown as zero or empty. The `source_ref` ends
 `:row_<index>:row_id_0x<id>:column_0x<tag>`, where `<index>` is the row's position in
-row-index order. Cell rows carry the same identity, typed value and `named_property`
+row-matrix (`dwRowIndex`) order. Cell rows carry the same identity, typed value and `named_property`
 fields as property rows. Fixed-width types are read from the row. Strings, binary,
 GUIDs and multi-valued types are 4-byte HNIDs resolved through the heap or the
 table's subnodes; a set cell whose HNID is 0 is an empty value. A `PtypObject` cell
