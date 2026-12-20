@@ -538,7 +538,7 @@ fn extract_metadata_with_limits(
                     folder.folder_role = Some(FOLDER_ROLE_DELETED_ITEMS.to_string());
                     folder.status = format!("{}; {}", folder.status, wastebasket.status());
                 }
-                None => issues.push(warning(
+                None => issues.push(StatusRecord::info(
                     run_id,
                     "wastebasket_folder_not_decoded",
                     format!(
@@ -549,7 +549,7 @@ fn extract_metadata_with_limits(
         }
         None => {
             if let Wastebasket::Rejected(_) = wastebasket {
-                issues.push(warning(
+                issues.push(StatusRecord::info(
                     run_id,
                     "wastebasket_unverified",
                     format!(

@@ -726,8 +726,135 @@ mod tests {
                 skipped_count: 1,
                 unavailable_count: 1,
                 failed_count: 1,
+                associated_item_count: 0,
+                deleted_item_count: 0,
+                // A root-like folder without a node has nothing to reconcile.
+                count_status: "not_applicable_root".to_string(),
             }]
         );
+    }
+
+    fn owned(folder_key: &str) -> MessageOwnershipResolution {
+        MessageOwnershipResolution::Resolved(crate::pst::message_ownership::ResolvedMessageOwner {
+            folder_key: folder_key.to_string(),
+            folder_path: format!("/{folder_key}"),
+            status: "message_table_membership_exact".to_string(),
+        })
+    }
+
+    #[test]
+    fn items_under_the_store_wastebasket_are_deleted_and_filtered_by_default() {
+        let mut wastebasket = folder("Éléments supprimés", "trash", Some("node_8062"));
+        wastebasket.folder_role = Some(super::FOLDER_ROLE_DELETED_ITEMS.to_string());
+        wastebasket.item_count_total = Some(1);
+        wastebasket.item_count_associated = Some(1);
+        let mut nested = folder("old", "trash-old", Some("node_8102"));
+        nested.parent_folder_key = Some("trash".to_string());
+        nested.item_count_total = Some(1);
+        let mut inbox = folder("Inbox", "inbox", Some("node_8082"));
+        inbox.item_count_total = Some(2);
+        // A parent cycle that never reaches the wastebasket marks nothing.
+        let mut loop_a = folder("a", "loop-a", Some("node_8122"));
+        loop_a.parent_folder_key = Some("loop-b".to_string());
+        let mut loop_b = folder("b", "loop-b", Some("node_8142"));
+        loop_b.parent_folder_key = Some("loop-a".to_string());
+        let folders = vec![wastebasket, nested, inbox, loop_a, loop_b];
+        // 0x..04 is a normal message node, 0x..08 an associated one.
+        let candidates = vec![
+            entry(0x200004),
+            entry(0x200008),
+            entry(0x200024),
+            entry(0x200044),
+        ];
+        let mut ownership = HashMap::new();
+        ownership.insert(NodeId(0x200004), owned("trash"));
+        ownership.insert(NodeId(0x200008), owned("trash"));
+        ownership.insert(NodeId(0x200024), owned("trash-old"));
+        ownership.insert(NodeId(0x200044), owned("inbox"));
+        let mut items =
+            build_item_envelopes("pst-test", &folders, &[], &candidates, &ownership, &[]);
+        let visibility = |items: &[ItemEnvelope], key: &str| {
+            items
+                .iter()
+                .find(|item| {
+                    item.source.node_id.as_deref() == Some(key) || item.envelope_key == key
+                })
+                .unwrap()
+                .visibility
+        };
+        assert_eq!(visibility(&items, "trash"), ItemVisibility::Deleted);
+        assert_eq!(visibility(&items, "trash-old"), ItemVisibility::Deleted);
+        assert_eq!(visibility(&items, "inbox"), ItemVisibility::Visible);
+        assert_eq!(visibility(&items, "loop-a"), ItemVisibility::Visible);
+        assert_eq!(visibility(&items, "node_200004"), ItemVisibility::Deleted);
+        assert_eq!(visibility(&items, "node_200024"), ItemVisibility::Deleted);
+        assert_eq!(
+            visibility(&items, "node_200008"),
+            ItemVisibility::Associated
+        );
+        assert_eq!(visibility(&items, "node_200044"), ItemVisibility::Visible);
+
+        let status = |items: &[ItemEnvelope], node: &str| {
+            items
+                .iter()
+                .find(|item| item.source.node_id.as_deref() == Some(node))
+                .unwrap()
+                .routing_status
+                .clone()
+        };
+        let email = ItemRoutingPolicy {
+            item_type_filter: ItemTypeFilter::Email,
+            ..ItemRoutingPolicy::default()
+        };
+        apply_item_routing_policy(&mut items, email);
+        assert_eq!(status(&items, "node_200004"), "filtered_deleted");
+        assert_eq!(
+            routed_message_keys(&items).len(),
+            0,
+            "unclassified items are not routed either"
+        );
+        apply_item_routing_policy(
+            &mut items,
+            ItemRoutingPolicy {
+                include_deleted: true,
+                ..email
+            },
+        );
+        assert_ne!(status(&items, "node_200004"), "filtered_deleted");
+
+        let counts = build_item_routing_counts(&folders, &items);
+        let count = |key: &str| {
+            counts
+                .iter()
+                .find(|count| count.folder_key.as_deref() == Some(key))
+                .unwrap()
+                .clone()
+        };
+        let trash = count("trash");
+        assert_eq!(trash.item_count, 2);
+        assert_eq!(trash.deleted_item_count, 1);
+        assert_eq!(trash.associated_item_count, 1);
+        assert_eq!(
+            trash.count_status,
+            "counts_reconciled; content=matched; associated=matched"
+        );
+        assert_eq!(
+            count("trash-old").count_status,
+            "counts_partially_reconciled; content=matched; associated=source_unavailable"
+        );
+        assert_eq!(
+            count("inbox").count_status,
+            "counts_differ; content=source_2_decoded_1; associated=source_unavailable"
+        );
+    }
+
+    #[test]
+    fn search_folders_are_not_reconciled_against_owned_items() {
+        let mut search = folder("All Mail", "search", Some("node_8063"));
+        search.status = "folder_candidate_from_nbt; node_type=search_folder".to_string();
+        search.item_count_total = Some(3);
+        let counts = build_item_routing_counts(&[search], &[]);
+        assert_eq!(counts[0].count_status, "not_applicable_search_folder");
     }
 
     #[test]

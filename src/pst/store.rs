@@ -161,7 +161,7 @@ mod tests {
             ]))
         };
         assert_eq!(
-            wastebasket_from_store(&store(&[key.clone()])),
+            wastebasket_from_store(&store(std::slice::from_ref(&key))),
             Wastebasket::Absent("entry_id_absent")
         );
         assert_eq!(with(vec![0; 23]), Wastebasket::Rejected("entry_id_length"));
