@@ -249,13 +249,22 @@ a shorter month, as in Outlook. Status fields say what was decoded:
 - `recurrence_status`: `not_recurring`, `recurrence_decoded`,
   `recurrence_rule_not_derived; reason=…` (for example `rule_needs_time_zone`,
   with `; time_zone=unavailable|malformed`, `series_start_mismatch` or Hijri
-  patterns), `recurrence_malformed; reason=…` or `recurrence_unavailable; reason=…`;
+  patterns), `recurrence_malformed; reason=…` or `recurrence_unavailable; reason=…`
+  (`name_to_id_map_unavailable` when the PST's map cannot be read, so no named
+  property is readable; `pattern_without_recurring_flag` when `PidLidRecurring` is
+  false but a pattern is stored, which is then kept raw only);
 - `exception_status`: `not_applicable`, `no_exceptions`,
   `exceptions_decoded; cancelled=…; modified=…`,
   `exceptions_not_converted; reason=recurrence_rule_not_derived; …`,
   `exceptions_malformed; reason=…` or `exceptions_unavailable`;
 - `alarm_status`: `alarm_decoded`, `alarm_not_set`, `alarm_set_delta_unavailable`
-  or `alarm_unavailable`.
+  or `alarm_unavailable` (with `; reason=name_to_id_map_unavailable` without the map).
+
+A pattern is rejected as malformed when a value is outside its [MS-OXOCAL] range:
+a zero occurrence count, an instance date that is not a midnight, a start offset
+past the day or an end before the start, or an exception ending before it starts.
+A time-zone struct needs biases within a day and its repeated years to agree.
+An empty global object ID is absent.
 
 A malformed recurrence blob never drops the item: its times and raw bytes remain.
 The iCalendar profile writes these fields as `DTSTART`, `DTEND`, `LOCATION`,

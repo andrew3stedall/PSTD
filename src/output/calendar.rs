@@ -329,6 +329,7 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
             output.push_str("BEGIN:VEVENT\r\n");
             output.push_str(&format!("UID:{}\r\n", escape_ical(&record.uid)));
             output.push_str("DTSTAMP:19700101T000000Z\r\n");
+            output.push_str("X-PSTD-DTSTAMP-SYNTHETIC:TRUE\r\n");
             output.push_str(&zoned("RECURRENCE-ID", &occurrence.original_start, zone));
             if let Some(summary) = occurrence.summary.as_deref().or(record.summary.as_deref()) {
                 output.push_str(&format!("SUMMARY:{}\r\n", escape_ical(summary)));

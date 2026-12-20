@@ -210,16 +210,24 @@ pub fn appointment_fields(
     if busy_status.is_some() {
         source("busy_status", from(BUSY_STATUS));
     }
-    let goid = raw(context, names, GLOBAL_OBJECT_ID, PTYP_BINARY).map(hex);
+    let goid = raw(context, names, GLOBAL_OBJECT_ID, PTYP_BINARY)
+        .filter(|bytes| !bytes.is_empty())
+        .map(hex);
     if goid.is_some() {
         source("global_object_id", from(GLOBAL_OBJECT_ID));
     }
-    let clean_goid = raw(context, names, CLEAN_GLOBAL_OBJECT_ID, PTYP_BINARY).map(hex);
+    let clean_goid = raw(context, names, CLEAN_GLOBAL_OBJECT_ID, PTYP_BINARY)
+        .filter(|bytes| !bytes.is_empty())
+        .map(hex);
     if clean_goid.is_some() {
         source("clean_global_object_id", from(CLEAN_GLOBAL_OBJECT_ID));
     }
 
     let (alarm_minutes_before, alarm_status) = match boolean(context, names, REMINDER_SET) {
+        None if !names.is_loaded() => (
+            None,
+            "alarm_unavailable; reason=name_to_id_map_unavailable".to_string(),
+        ),
         None => (None, "alarm_unavailable".to_string()),
         Some(false) => (None, "alarm_not_set".to_string()),
         Some(true) => match integer(context, names, REMINDER_DELTA) {
@@ -244,6 +252,17 @@ pub fn appointment_fields(
         source("recurrence_raw", from(RECUR));
     }
     let (recurrence_status, exception_status) = match (recur_bytes, recurring) {
+        // Without the PST's own map no named property is readable, which
+        // says nothing about whether the item recurs.
+        _ if !names.is_loaded() => (
+            "recurrence_unavailable; reason=name_to_id_map_unavailable".to_string(),
+            "exceptions_unavailable".to_string(),
+        ),
+        // The flag and the pattern disagree: keep the raw pattern only.
+        (Some(_), Some(false)) => (
+            "recurrence_unavailable; reason=pattern_without_recurring_flag".to_string(),
+            "exceptions_unavailable".to_string(),
+        ),
         (None, Some(true)) => (
             "recurrence_unavailable; reason=recurring_without_pattern".to_string(),
             "exceptions_unavailable".to_string(),
@@ -576,12 +595,39 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_without_the_recurring_flag_is_kept_raw_only() {
+        let (context, names) = context(&[
+            (START_WHOLE, PTYP_TIME, filetime(1_470_150_000)),
+            (RECURRING, PTYP_BOOLEAN, vec![0, 0, 0, 0]),
+            (RECUR, PTYP_BINARY, hex(FIXTURE_RECUR)),
+            (ZONE, PTYP_BINARY, hex(FIXTURE_ZONE)),
+            (CLEAN_GLOBAL_OBJECT_ID, PTYP_BINARY, Vec::new()),
+        ]);
+        let fields = appointment_fields(&context, &names, None);
+        assert_eq!(
+            fields.recurrence_status,
+            "recurrence_unavailable; reason=pattern_without_recurring_flag"
+        );
+        assert_eq!(fields.recurrence_rule, None);
+        assert!(fields.recurrence_raw.is_some());
+        // An empty series identity is no identity.
+        assert_eq!(fields.clean_global_object_id, None);
+    }
+
+    #[test]
     fn nothing_is_read_without_the_psts_own_map() {
         let (context, _) = context(&[(START_WHOLE, PTYP_TIME, filetime(1_470_150_000))]);
         let fields = appointment_fields(&context, &NameToIdMap::absent(), None);
         assert_eq!(fields.dtstart, None);
-        assert_eq!(fields.recurrence_status, "not_recurring");
-        assert_eq!(fields.alarm_status, "alarm_unavailable");
+        assert_eq!(
+            fields.recurrence_status,
+            "recurrence_unavailable; reason=name_to_id_map_unavailable"
+        );
+        assert_eq!(fields.exception_status, "exceptions_unavailable");
+        assert_eq!(
+            fields.alarm_status,
+            "alarm_unavailable; reason=name_to_id_map_unavailable"
+        );
         assert!(fields.field_sources.is_empty());
     }
 

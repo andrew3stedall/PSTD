@@ -203,6 +203,9 @@ fn parse_pattern(cursor: &mut Cursor<'_>) -> Result<RecurrencePattern, &'static 
     };
     let occurrence_count = cursor.u32()?;
     let end = match end {
+        RecurrenceEnd::AfterOccurrences(_) if occurrence_count == 0 => {
+            return Err("occurrence_count")
+        }
         RecurrenceEnd::AfterOccurrences(_) => RecurrenceEnd::AfterOccurrences(occurrence_count),
         other => other,
     };
@@ -212,6 +215,14 @@ fn parse_pattern(cursor: &mut Cursor<'_>) -> Result<RecurrencePattern, &'static 
     }
     let deleted_instance_dates = cursor.dates()?;
     let modified_instance_dates = cursor.dates()?;
+    // Instance dates are midnights ([MS-OXOCAL] 2.2.1.44.1).
+    if deleted_instance_dates
+        .iter()
+        .chain(&modified_instance_dates)
+        .any(|date| !date.is_multiple_of(1440))
+    {
+        return Err("instance_date_not_midnight");
+    }
     Ok(RecurrencePattern {
         frequency,
         pattern,
@@ -233,7 +244,7 @@ fn parse_pattern(cursor: &mut Cursor<'_>) -> Result<RecurrencePattern, &'static 
 fn ansi_text(cursor: &mut Cursor<'_>) -> Result<(), &'static str> {
     let length = cursor.u16()?;
     let length2 = cursor.u16()?;
-    if length != length2.wrapping_add(1) {
+    if length2.checked_add(1) != Some(length) {
         return Err("exception_text_length");
     }
     cursor.take(usize::from(length2)).map(|_| ())
@@ -265,6 +276,10 @@ pub fn parse_appointment_recurrence(bytes: &[u8]) -> Result<AppointmentRecurrenc
     let writer_version = cursor.u32()?;
     let start_time_offset = cursor.u32()?;
     let end_time_offset = cursor.u32()?;
+    // StartTimeOffset is minutes after midnight; the end is not before it.
+    if start_time_offset >= 1440 || end_time_offset < start_time_offset {
+        return Err("time_offset");
+    }
     let exception_count = usize::from(cursor.u16()?);
     if exception_count != pattern.modified_instance_dates.len() {
         return Err("exception_count_mismatch");
@@ -278,6 +293,9 @@ pub fn parse_appointment_recurrence(bytes: &[u8]) -> Result<AppointmentRecurrenc
             override_flags: cursor.u16()?,
             ..ExceptionInfo::default()
         };
+        if exception.end < exception.start {
+            return Err("exception_end_before_start");
+        }
         let flags = exception.override_flags;
         // The 8-bit subject and location repeat the wide ones read below.
         if flags & ARO_SUBJECT != 0 {
@@ -378,9 +396,13 @@ pub struct TimeZoneRule {
 
 fn transition(bytes: &[u8]) -> Result<Option<TransitionRule>, &'static str> {
     let word = |i: usize| u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
-    // wYear, wMonth, wDayOfWeek, wDay (week), wHour, wMinute, ...
+    // wYear, wMonth, wDayOfWeek, wDay (week), wHour, wMinute, wSecond,
+    // wMilliseconds.
     let (year, month, day_of_week, week, hour, minute) =
         (word(0), word(1), word(2), word(3), word(4), word(5));
+    if word(6) > 59 || word(7) > 999 {
+        return Err("time_zone_transition");
+    }
     if month == 0 {
         return Ok(None);
     }
@@ -399,11 +421,24 @@ fn transition(bytes: &[u8]) -> Result<Option<TransitionRule>, &'static str> {
     }))
 }
 
+/// The largest bias magnitude accepted, in minutes: a day.
+const MAX_BIAS_MINUTES: i32 = 24 * 60;
+
 pub fn parse_time_zone_struct(bytes: &[u8]) -> Result<TimeZoneRule, &'static str> {
     if bytes.len() != 48 {
         return Err("time_zone_length");
     }
     let i32_at = |i: usize| i32::from_le_bytes(bytes[i..i + 4].try_into().expect("4"));
+    let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+    // wStandardYear and wDaylightYear repeat their SYSTEMTIME's wYear.
+    if u16_at(12) != u16_at(14) || u16_at(30) != u16_at(32) {
+        return Err("time_zone_year_mismatch");
+    }
+    let (bias, standard_bias, daylight_bias) = (i32_at(0), i32_at(4), i32_at(8));
+    let in_range = |minutes: i32| (-MAX_BIAS_MINUTES..=MAX_BIAS_MINUTES).contains(&minutes);
+    if !(in_range(bias) && in_range(standard_bias) && in_range(daylight_bias)) {
+        return Err("time_zone_bias");
+    }
     // lBias, lStandardBias, lDaylightBias, wStandardYear, stStandardDate,
     // wDaylightYear, stDaylightDate.
     let standard = transition(&bytes[14..30])?;
@@ -412,9 +447,9 @@ pub fn parse_time_zone_struct(bytes: &[u8]) -> Result<TimeZoneRule, &'static str
         return Err("time_zone_half_rule");
     }
     Ok(TimeZoneRule {
-        bias: i32_at(0),
-        standard_bias: i32_at(4),
-        daylight_bias: i32_at(8),
+        bias,
+        standard_bias,
+        daylight_bias,
         standard,
         daylight,
     })
@@ -715,6 +750,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn values_outside_their_spec_ranges_are_errors() {
+        let good = hex(FIXTURE_RECUR);
+        let with = |offset: usize, value: u32| {
+            let mut bytes = good.clone();
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            parse_appointment_recurrence(&bytes).err()
+        };
+        // An end after a count of zero occurrences.
+        let mut zero_count = good.clone();
+        zero_count[26..30].copy_from_slice(&0x2022u32.to_le_bytes());
+        zero_count[30..34].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            parse_appointment_recurrence(&zero_count).err(),
+            Some("occurrence_count")
+        );
+        // A deleted instance date that is not a midnight.
+        let first_deleted = u32::from_le_bytes(good[42..46].try_into().unwrap());
+        assert_eq!(
+            with(42, first_deleted + 1),
+            Some("instance_date_not_midnight")
+        );
+        // StartTimeOffset past the day, and an end before the start.
+        assert_eq!(with(82, 1440), Some("time_offset"));
+        assert_eq!(with(86, 0), Some("time_offset"));
+    }
+
+    #[test]
     fn any_disagreement_in_the_blob_is_an_error() {
         let good = hex(FIXTURE_RECUR);
         for cut in [0, 10, 60, good.len() - 1] {
@@ -856,11 +918,76 @@ pub(crate) mod tests {
         half[34] = 0; // daylight month 0 while standard has a rule
         half[35] = 0;
         assert_eq!(parse_time_zone_struct(&half), Err("time_zone_half_rule"));
-        let mut absolute = good;
-        absolute[14] = 0xe0; // a stStandardDate year makes it an absolute date
+        let mut absolute = good.clone();
+        // A stStandardDate year, repeated in wStandardYear, is an absolute date.
+        absolute[12] = 0xe0;
+        absolute[14] = 0xe0;
         assert_eq!(
             parse_time_zone_struct(&absolute),
             Err("time_zone_absolute_transition")
+        );
+        let mut unrepeated = good.clone();
+        unrepeated[14] = 0xe0;
+        assert_eq!(
+            parse_time_zone_struct(&unrepeated),
+            Err("time_zone_year_mismatch")
+        );
+        let mut huge = good.clone();
+        huge[0..4].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert_eq!(parse_time_zone_struct(&huge), Err("time_zone_bias"));
+        let mut seconds = good;
+        seconds[26] = 60; // stStandardDate.wSecond
+        assert_eq!(
+            parse_time_zone_struct(&seconds),
+            Err("time_zone_transition")
+        );
+    }
+
+    #[test]
+    fn converts_southern_and_fixed_offset_zones() {
+        let rule = |month, week, hour| TransitionRule {
+            month,
+            day_of_week: 0,
+            week,
+            hour,
+            minute: 0,
+        };
+        // Sydney: daylight from October into April of the next year.
+        let sydney = TimeZoneRule {
+            bias: -600,
+            standard_bias: 0,
+            daylight_bias: -60,
+            standard: Some(rule(4, 1, 3)),
+            daylight: Some(rule(10, 1, 2)),
+        };
+        assert_eq!(
+            sydney.to_utc(at("2016-01-05 08:00")),
+            Some(at("2016-01-04 21:00"))
+        );
+        assert_eq!(
+            sydney.to_utc(at("2016-07-05 08:00")),
+            Some(at("2016-07-04 22:00"))
+        );
+        for local in ["2016-01-05 08:00", "2016-07-05 08:00", "2016-12-25 23:30"] {
+            assert_eq!(
+                sydney.to_local(sydney.to_utc(at(local)).unwrap()),
+                Some(at(local))
+            );
+        }
+        let fixed = TimeZoneRule {
+            bias: -330,
+            standard_bias: 0,
+            daylight_bias: 0,
+            standard: None,
+            daylight: None,
+        };
+        assert_eq!(
+            fixed.to_utc(at("2016-07-05 08:00")),
+            Some(at("2016-07-05 02:30"))
+        );
+        assert_eq!(
+            fixed.to_local(at("2016-07-05 02:30")),
+            Some(at("2016-07-05 08:00"))
         );
     }
 }
