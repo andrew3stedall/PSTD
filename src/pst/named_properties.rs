@@ -28,6 +28,22 @@ const PID_TAG_NAMEID_STREAM_GUID: u32 = 0x0002_0102;
 const PID_TAG_NAMEID_STREAM_ENTRY: u32 = 0x0003_0102;
 const PID_TAG_NAMEID_STREAM_STRING: u32 = 0x0004_0102;
 const PTYP_BINARY: u32 = 0x0102;
+const PID_TAG_NAMEID_BUCKET_COUNT: u32 = 0x0001_0003;
+const HEAP_CLIENT_PROPERTY_CONTEXT: u8 = 0xbc;
+const BTH_HEADER_TYPE: u8 = 0xb5;
+
+/// A single-block heap at the block start whose client is a property context
+/// and whose BTH has the PC layout: 2-byte keys, 6-byte values ([MS-PST]
+/// 2.3.3). A generic BTH must not be read as the map.
+fn is_property_context_heap(block: &[u8]) -> bool {
+    let Ok(heap) = crate::pst::heap::HeapOnNode::parse(block, 0) else {
+        return false;
+    };
+    heap.header.client_signature == HEAP_CLIENT_PROPERTY_CONTEXT
+        && heap
+            .allocation_by_hid(block, heap.header.user_root, 0)
+            .is_ok_and(|header| header.get(0..3) == Some(&[BTH_HEADER_TYPE, 2, 6][..]))
+}
 const FIRST_NAMED_PROPERTY_ID: u32 = 0x8000;
 /// Local IDs run from 0x8000 to 0xfffe, so no map holds more entries.
 const MAX_ENTRIES: usize = 0x7fff;
@@ -186,12 +202,26 @@ impl NameToIdMap {
             {
                 Self::malformed("property_context_keys_not_unique")
             }
-            // Only a structurally read heap is trusted; an unreadable data
-            // tree yields an empty context that must not look like an empty map.
-            Ok(loaded) if !loaded.report.status.contains("traversal=heap_bth") => {
-                Self::malformed("property_context_traversal_unstructured")
+            // Only a heap read at the block start, or through its data tree,
+            // is trusted. An unreadable data tree yields an empty context that
+            // must not look like an empty map, and a heap found by probing
+            // later offsets is not structural evidence.
+            Ok(loaded) => {
+                match loaded
+                    .report
+                    .status
+                    .split_once("traversal=")
+                    .map(|(_, t)| t)
+                {
+                    // The data-tree reader already requires the PC heap
+                    // signature and the 2-byte key, 6-byte value layout.
+                    Some(t) if t.starts_with("heap_bth_property_context_data_tree") => {}
+                    Some("heap_bth_property_context")
+                        if is_property_context_heap(&loaded.payload.bytes) => {}
+                    _ => return Self::malformed("property_context_traversal_unstructured"),
+                }
+                Self::from_property_context(&loaded.properties)
             }
-            Ok(loaded) => Self::from_property_context(&loaded.properties),
             Err(_) => Self::malformed("property_context_unreadable"),
         }
     }
@@ -213,6 +243,11 @@ impl NameToIdMap {
             .any(|tag| matches!(tag >> 16, 0x0002..=0x0004) && tag & 0xffff != PTYP_BINARY)
         {
             return Self::malformed("stream_type");
+        }
+        // [MS-PST] 2.4.7: every map holds its bucket count, so a context
+        // without one is not a map, even an empty one.
+        if context.value(PID_TAG_NAMEID_BUCKET_COUNT).is_none() {
+            return Self::malformed("bucket_count_missing");
         }
         let tags = [
             PID_TAG_NAMEID_STREAM_GUID,
@@ -830,15 +865,43 @@ pub(crate) mod tests {
         assert!(malformed.status.contains("guid_stream_length"));
         let malformed = NameToIdMap::from_streams(&[], &[0; 7], &[]);
         assert!(malformed.status.contains("entry_stream_length"));
-        // A map with no streams at all is a valid empty map.
-        let empty = NameToIdMap::from_property_context(&PropertyContext::default());
+        // A map with its bucket count and no streams is a valid empty map;
+        // without the bucket count the context is not a map at all.
+        let empty = NameToIdMap::from_property_context(&context(&[]));
         assert!(empty.status.starts_with("name_to_id_map_loaded; entries=0"));
         assert_eq!(empty.resolve(0x8000).status(), "unresolved_local_id");
+        let not_a_map = NameToIdMap::from_property_context(&PropertyContext::default());
+        assert!(not_a_map.status.contains("bucket_count_missing"));
+    }
+
+    #[test]
+    fn only_a_property_context_heap_layout_is_read_as_the_map() {
+        // A heap with one allocation holding a BTH header, then a root.
+        let heap = |client: u8, key: u8, value: u8| {
+            let mut block = vec![0u8; 12];
+            block[2] = 0xec;
+            block[3] = client;
+            block[4..8].copy_from_slice(&0x20u32.to_le_bytes());
+            block.extend([BTH_HEADER_TYPE, key, value, 0, 0, 0, 0, 0]);
+            let map_offset = block.len() as u16;
+            block[0..2].copy_from_slice(&map_offset.to_le_bytes());
+            block.extend(1u16.to_le_bytes()); // one allocation
+            block.extend(0u16.to_le_bytes());
+            block.extend(12u16.to_le_bytes()); // allocation 1 starts at 12
+            block.extend(20u16.to_le_bytes()); // and ends at 20
+            block
+        };
+        assert!(is_property_context_heap(&heap(0xbc, 2, 6)));
+        assert!(!is_property_context_heap(&heap(0xb5, 2, 6)));
+        assert!(!is_property_context_heap(&heap(0xbc, 4, 6)));
+        assert!(!is_property_context_heap(&[0; 8]));
     }
 
     fn context(values: &[(u32, &[u8], &str)]) -> PropertyContext {
         let mut context = PropertyContext::default();
-        for (tag, raw, status) in values {
+        let bucket_count = 251u32.to_le_bytes();
+        let bucket = [(PID_TAG_NAMEID_BUCKET_COUNT, &bucket_count[..], "ok")];
+        for (tag, raw, status) in bucket.iter().chain(values) {
             context.values.insert(
                 *tag,
                 crate::pst::property_context::PropertyValue {
