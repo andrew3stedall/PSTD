@@ -76,6 +76,7 @@ fn a_recurring_appointment_keeps_source_and_derived_fields_apart() {
         event["field_sources"]["exception_dates"],
         "derived:PidLidAppointmentRecur+PidLidTimeZoneStruct"
     );
+    assert_eq!(event["recurrence_time_zone"]["bias"], 480);
     assert_eq!(
         event["field_sources"]["dtstart"],
         "source:PidLidAppointmentStartWhole"
@@ -86,9 +87,25 @@ fn a_recurring_appointment_keeps_source_and_derived_fields_apart() {
 fn icalendar_carries_the_rule_exceptions_and_alarm() {
     let members = extract("icalendar");
     let ics = std::str::from_utf8(&members["outputs/appointments.ics"]).unwrap();
+    // The series is written in its own local time, Pacific, so the weekly
+    // rule expands on local Tuesdays at 08:00 in both daylight and standard time.
+    let tzid = ics
+        .split("\r\nTZID:")
+        .nth(1)
+        .and_then(|rest| rest.split("\r\n").next())
+        .expect("a VTIMEZONE");
+    assert!(ics.contains(
+        "\r\nBEGIN:STANDARD\r\nDTSTART:16011104T020000\r\nTZOFFSETFROM:-0700\r\nTZOFFSETTO:-0800\r\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\n"
+    ));
+    assert!(ics.contains(
+        "\r\nBEGIN:DAYLIGHT\r\nDTSTART:16010311T020000\r\nTZOFFSETFROM:-0800\r\nTZOFFSETTO:-0700\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\n"
+    ));
+    assert!(ics.contains(&format!("\r\nDTSTART;TZID={tzid}:20160802T080000\r\n")));
     assert!(ics.contains("\r\nRRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=TU;WKST=SU\r\n"));
-    assert!(ics.contains("\r\nEXDATE:20160809T150000Z\r\n"));
-    assert!(ics.contains("\r\nRECURRENCE-ID:20160823T150000Z\r\nSUMMARY:Test appointment\r\nDTSTART:20160823T160000Z\r\n"));
+    assert!(ics.contains(&format!("\r\nEXDATE;TZID={tzid}:20160809T080000\r\n")));
+    assert!(ics.contains(&format!("\r\nRECURRENCE-ID;TZID={tzid}:20160823T080000\r\nSUMMARY:Test appointment\r\nDTSTART:20160823T160000Z\r\n")));
+    assert!(ics.contains("\r\nX-MICROSOFT-CDO-BUSYSTATUS:BUSY\r\n"));
+    assert!(ics.split("\r\n").all(|line| line.len() <= 75));
     assert!(ics.contains("\r\nTRIGGER:-PT15M\r\n"));
     assert_eq!(ics.matches("BEGIN:VEVENT").count(), 3);
     assert!(!ics

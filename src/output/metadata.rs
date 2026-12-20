@@ -280,6 +280,10 @@ pub struct CalendarRecord {
     /// Moved or changed occurrences, UTC.
     #[serde(default)]
     pub occurrences: Vec<crate::pst::appointment::CalendarOccurrence>,
+    /// `PidLidTimeZoneStruct`, present exactly when `recurrence_rule` is:
+    /// the rule is evaluated in this zone's local time from `dtstart`.
+    #[serde(default)]
+    pub recurrence_time_zone: Option<crate::pst::recurrence::TimeZoneRule>,
     #[serde(default)]
     pub alarm_minutes_before: Option<u32>,
     /// Field name to `source:<property>` or `derived:<properties>`.

@@ -1,8 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::NaiveDateTime;
 
 use crate::output::ids;
 use crate::output::metadata::{CalendarRecord, MessageRecord};
 use crate::pst::appointment::AppointmentFields;
+use crate::pst::recurrence::{transition_in, TimeZoneRule, TransitionRule};
 
 /// Calendar records for appointment-class messages. `appointments` holds the
 /// fields read from each message's named properties, by message key; a
@@ -11,6 +14,20 @@ pub fn build_calendar_records(
     messages: &[MessageRecord],
     appointments: &HashMap<String, AppointmentFields>,
 ) -> Vec<CalendarRecord> {
+    // A series identity is a UID only when one record in the run carries it:
+    // two masters with one UID would merge or overwrite in a client.
+    let mut goid_counts: HashMap<&str, usize> = HashMap::new();
+    for message in messages
+        .iter()
+        .filter(|message| is_appointment(message.message_class.as_deref()))
+    {
+        if let Some(goid) = appointments
+            .get(&message.message_key)
+            .and_then(|fields| fields.clean_global_object_id.as_deref())
+        {
+            *goid_counts.entry(goid).or_default() += 1;
+        }
+    }
     let mut records = messages
         .iter()
         .filter(|message| is_appointment(message.message_class.as_deref()))
@@ -30,7 +47,10 @@ pub fn build_calendar_records(
                 .map(|fields| fields.field_sources.clone())
                 .unwrap_or_default();
             // The series identity, when the store has one, is the UID.
-            let uid = match fields.and_then(|fields| fields.clean_global_object_id.clone()) {
+            let uid = match fields
+                .and_then(|fields| fields.clean_global_object_id.clone())
+                .filter(|goid| goid_counts.get(goid.as_str()) == Some(&1))
+            {
                 Some(goid) => {
                     field_sources.insert(
                         "uid".to_string(),
@@ -92,6 +112,7 @@ pub fn build_calendar_records(
                 occurrences: fields
                     .map(|fields| fields.occurrences.clone())
                     .unwrap_or_default(),
+                recurrence_time_zone: fields.and_then(|fields| fields.recurrence_time_zone),
                 alarm_minutes_before: fields.and_then(|fields| fields.alarm_minutes_before),
                 field_sources,
             }
@@ -120,11 +141,124 @@ fn derived_properties(record: &CalendarRecord) -> Vec<&'static str> {
     .collect()
 }
 
+/// `PidLidBusyStatus` as [MS-OXCICAL] `X-MICROSOFT-CDO-BUSYSTATUS` values.
+fn cdo_busy_status(status: &str) -> Option<&'static str> {
+    Some(match status {
+        "free" => "FREE",
+        "tentative" => "TENTATIVE",
+        "busy" => "BUSY",
+        "out_of_office" => "OOF",
+        "working_elsewhere" => "WORKINGELSEWHERE",
+        _ => return None,
+    })
+}
+
+/// The TZID of a zone rule: a stable name from its fields.
+fn tzid(zone: &TimeZoneRule) -> String {
+    let fields = serde_json::to_string(zone).unwrap_or_default();
+    ids::stable_id("PSTD-TZ", &[&fields])
+}
+
+/// A UTC offset for a bias in minutes (UTC = local + bias).
+fn utc_offset(bias: i32) -> String {
+    let offset = -bias;
+    let sign = if offset < 0 { '-' } else { '+' };
+    let minutes = offset.unsigned_abs();
+    format!("{sign}{:02}{:02}", minutes / 60, minutes % 60)
+}
+
+/// A VTIMEZONE for a `PidLidTimeZoneStruct` rule.
+fn vtimezone(zone: &TimeZoneRule) -> String {
+    let standard = utc_offset(zone.bias + zone.standard_bias);
+    let daylight = utc_offset(zone.bias + zone.daylight_bias);
+    let mut output = format!("BEGIN:VTIMEZONE\r\nTZID:{}\r\n", tzid(zone));
+    let onset = |name: &str, rule: TransitionRule, from: &str, to: &str| -> Option<String> {
+        let first = transition_in(1601, rule)?;
+        let week = if rule.week == 5 {
+            -1
+        } else {
+            i32::from(rule.week)
+        };
+        let day = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"][usize::from(rule.day_of_week)];
+        Some(format!(
+            "BEGIN:{name}\r\nDTSTART:{}\r\nTZOFFSETFROM:{from}\r\nTZOFFSETTO:{to}\r\nRRULE:FREQ=YEARLY;BYMONTH={};BYDAY={week}{day}\r\nEND:{name}\r\n",
+            first.format("%Y%m%dT%H%M%S"),
+            rule.month
+        ))
+    };
+    let transitions = zone
+        .standard
+        .zip(zone.daylight)
+        .and_then(|(to_standard, to_daylight)| {
+            Some(
+                onset("STANDARD", to_standard, &daylight, &standard)?
+                    + &onset("DAYLIGHT", to_daylight, &standard, &daylight)?,
+            )
+        });
+    match transitions {
+        Some(transitions) => output.push_str(&transitions),
+        None => output.push_str(&format!(
+            "BEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:{standard}\r\nTZOFFSETTO:{standard}\r\nEND:STANDARD\r\n"
+        )),
+    }
+    output.push_str("END:VTIMEZONE\r\n");
+    output
+}
+
+/// A UTC `DATE-TIME` as a property in `zone`'s local time, when the series
+/// has a zone; otherwise unchanged.
+fn zoned(property: &str, utc: &str, zone: Option<&TimeZoneRule>) -> String {
+    let local = zone.and_then(|zone| {
+        let instant = NaiveDateTime::parse_from_str(utc, "%Y%m%dT%H%M%SZ").ok()?;
+        Some((tzid(zone), zone.to_local(instant)?))
+    });
+    match local {
+        Some((tzid, local)) => format!(
+            "{property};TZID={tzid}:{}\r\n",
+            local.format("%Y%m%dT%H%M%S")
+        ),
+        None => format!("{property}:{}\r\n", escape_ical(utc)),
+    }
+}
+
+/// RFC 5545 3.1: lines longer than 75 octets continue after CRLF and a space.
+fn fold(content: &str) -> String {
+    let mut output = String::with_capacity(content.len());
+    for line in content.split_terminator("\r\n") {
+        let mut width = 0;
+        for character in line.chars() {
+            if width + character.len_utf8() > 75 {
+                output.push_str("\r\n ");
+                width = 1;
+            }
+            output.push(character);
+            width += character.len_utf8();
+        }
+        output.push_str("\r\n");
+    }
+    output
+}
+
 pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
     let mut output = String::from(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//PSTD//readpst parity//EN\r\nCALSCALE:GREGORIAN\r\n",
     );
+    // A series is written in its own local time, so its zone comes first.
+    let zones: BTreeMap<String, &TimeZoneRule> = records
+        .iter()
+        .filter(|record| record.recurrence_rule.is_some())
+        .filter_map(|record| record.recurrence_time_zone.as_ref())
+        .map(|zone| (tzid(zone), zone))
+        .collect();
+    for zone in zones.values() {
+        output.push_str(&vtimezone(zone));
+    }
     for record in records {
+        // The rule expands in local time; a record without one keeps UTC.
+        let zone = record
+            .recurrence_rule
+            .as_ref()
+            .and(record.recurrence_time_zone.as_ref());
         output.push_str("BEGIN:VEVENT\r\n");
         output.push_str(&format!("UID:{}\r\n", escape_ical(&record.uid)));
         output.push_str("DTSTAMP:19700101T000000Z\r\n");
@@ -142,10 +276,10 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
             }
         }
         if let Some(start) = record.dtstart.as_deref() {
-            output.push_str(&format!("DTSTART:{}\r\n", escape_ical(start)));
+            output.push_str(&zoned("DTSTART", start, zone));
         }
         if let Some(end) = record.dtend.as_deref() {
-            output.push_str(&format!("DTEND:{}\r\n", escape_ical(end)));
+            output.push_str(&zoned("DTEND", end, zone));
         }
         if record.all_day == Some(true) {
             output.push_str("X-MICROSOFT-CDO-ALLDAYEVENT:TRUE\r\n");
@@ -156,11 +290,8 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
         if let Some(timezone) = record.timezone.as_deref() {
             output.push_str(&format!("X-WR-TIMEZONE:{}\r\n", escape_ical(timezone)));
         }
-        if let Some(busy) = record.busy_status.as_deref() {
-            output.push_str(&format!(
-                "X-MICROSOFT-CDO-BUSYSTATUS:{}\r\n",
-                escape_ical(&busy.to_ascii_uppercase())
-            ));
+        if let Some(busy) = record.busy_status.as_deref().and_then(cdo_busy_status) {
+            output.push_str(&format!("X-MICROSOFT-CDO-BUSYSTATUS:{busy}\r\n"));
         }
         // A RECUR value is not TEXT: its `;` and `,` must not be escaped.
         // PSTD derives it from fixed tokens and numbers only.
@@ -168,7 +299,7 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
             output.push_str(&format!("RRULE:{}\r\n", rule.replace(['\r', '\n'], "")));
         }
         for date in &record.exception_dates {
-            output.push_str(&format!("EXDATE:{}\r\n", escape_ical(date)));
+            output.push_str(&zoned("EXDATE", date, zone));
         }
         for category in &record.categories {
             output.push_str(&format!("CATEGORIES:{}\r\n", escape_ical(category)));
@@ -198,10 +329,7 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
             output.push_str("BEGIN:VEVENT\r\n");
             output.push_str(&format!("UID:{}\r\n", escape_ical(&record.uid)));
             output.push_str("DTSTAMP:19700101T000000Z\r\n");
-            output.push_str(&format!(
-                "RECURRENCE-ID:{}\r\n",
-                escape_ical(&occurrence.original_start)
-            ));
+            output.push_str(&zoned("RECURRENCE-ID", &occurrence.original_start, zone));
             if let Some(summary) = occurrence.summary.as_deref().or(record.summary.as_deref()) {
                 output.push_str(&format!("SUMMARY:{}\r\n", escape_ical(summary)));
             }
@@ -220,7 +348,7 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
         }
     }
     output.push_str("END:VCALENDAR\r\n");
-    output
+    fold(&output)
 }
 
 fn is_appointment(message_class: Option<&str>) -> bool {
@@ -256,6 +384,8 @@ mod tests {
 
     use super::{build_calendar_records, serialize_icalendar};
     use crate::output::metadata::MessageRecord;
+    use crate::pst::appointment::{AppointmentFields, CalendarOccurrence};
+    use crate::pst::recurrence::{TimeZoneRule, TransitionRule};
 
     fn appointment() -> MessageRecord {
         MessageRecord {
@@ -319,6 +449,87 @@ mod tests {
         assert!(ics.contains("DTSTAMP:19700101T000000Z\r\n"));
         assert!(!ics.contains("DTSTART:"));
         assert_eq!(ics, serialize_icalendar(&records));
+    }
+
+    fn pacific() -> TimeZoneRule {
+        let rule = |month, week| TransitionRule {
+            month,
+            day_of_week: 0,
+            week,
+            hour: 2,
+            minute: 0,
+        };
+        TimeZoneRule {
+            bias: 480,
+            standard_bias: 0,
+            daylight_bias: -60,
+            standard: Some(rule(11, 1)),
+            daylight: Some(rule(3, 2)),
+        }
+    }
+
+    /// A Tuesday 17:30 Pacific series: Wednesday in UTC, so a UTC rule would
+    /// expand on the wrong local day, and its winter dates an hour off.
+    fn evening_series() -> AppointmentFields {
+        AppointmentFields {
+            dtstart: Some("20160706T003000Z".to_string()),
+            dtend: Some("20160706T010000Z".to_string()),
+            recurrence_rule: Some("FREQ=WEEKLY;INTERVAL=1;BYDAY=TU;WKST=SU".to_string()),
+            recurrence_time_zone: Some(pacific()),
+            exception_dates: vec!["20161214T013000Z".to_string()],
+            occurrences: vec![CalendarOccurrence {
+                original_start: "20161108T013000Z".to_string(),
+                start: "20161108T023000Z".to_string(),
+                end: "20161108T030000Z".to_string(),
+                summary: None,
+                location: None,
+            }],
+            clean_global_object_id: Some("0400AB".to_string()),
+            busy_status: Some("out_of_office".to_string()),
+            location: Some("x".repeat(100)),
+            ..AppointmentFields::default()
+        }
+    }
+
+    #[test]
+    fn a_series_is_written_in_its_own_local_time() {
+        let fields = HashMap::from([("msg-appointment".to_string(), evening_series())]);
+        let records = build_calendar_records(&[appointment()], &fields);
+        let ics = serialize_icalendar(&records);
+        let tzid = ics
+            .split("\r\nTZID:")
+            .nth(1)
+            .and_then(|rest| rest.split("\r\n").next())
+            .unwrap();
+        assert!(ics.contains(
+            "TZOFFSETFROM:-0700\r\nTZOFFSETTO:-0800\r\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\n"
+        ));
+        assert!(ics.contains(&format!("\r\nDTSTART;TZID={tzid}:20160705T173000\r\n")));
+        assert!(ics.contains(&format!("\r\nDTEND;TZID={tzid}:20160705T180000\r\n")));
+        // A winter date keeps the series' local time, not the summer UTC time.
+        assert!(ics.contains(&format!("\r\nEXDATE;TZID={tzid}:20161213T173000\r\n")));
+        assert!(ics.contains(&format!(
+            "\r\nRECURRENCE-ID;TZID={tzid}:20161107T173000\r\n"
+        )));
+        assert!(ics.contains("\r\nX-MICROSOFT-CDO-BUSYSTATUS:OOF\r\n"));
+        assert!(ics.split("\r\n").all(|line| line.len() <= 75));
+        assert!(ics.contains("\r\n x"));
+        assert_eq!(records[0].uid, "0400AB");
+    }
+
+    #[test]
+    fn a_shared_series_identity_is_not_a_uid() {
+        let mut copy = appointment();
+        copy.message_key = "msg-copy".to_string();
+        let fields = HashMap::from([
+            ("msg-appointment".to_string(), evening_series()),
+            ("msg-copy".to_string(), evening_series()),
+        ]);
+        let records = build_calendar_records(&[appointment(), copy], &fields);
+        assert_ne!(records[0].uid, records[1].uid);
+        assert!(records.iter().all(|record| record.uid != "0400AB"
+            && record.clean_global_object_id.as_deref() == Some("0400AB")
+            && !record.field_sources.contains_key("uid")));
     }
 
     #[test]

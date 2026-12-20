@@ -229,33 +229,42 @@ one property, or `derived:<properties>`, a value computed from them:
 | `location` | `PidLidLocation` |
 | `timezone` | `PidLidTimeZoneDescription` |
 | `busy_status` | `PidLidBusyStatus`: free, tentative, busy, out_of_office or working_elsewhere |
-| `alarm_minutes_before` | `PidLidReminderDelta`, when `PidLidReminderSet` is true |
+| `alarm_minutes_before` | derived: `PidLidReminderDelta`, when `PidLidReminderSet` is true |
 | `global_object_id`, `clean_global_object_id` | `PidLidGlobalObjectId`, `PidLidCleanGlobalObjectId`, uppercase hex |
-| `uid` | `PidLidCleanGlobalObjectId` when present, else a stable PSTD ID |
+| `uid` | `PidLidCleanGlobalObjectId` when exactly one appointment in the run has it, else a stable PSTD ID |
 | `recurrence_raw` | `PidLidAppointmentRecur`, uppercase hex |
-| `recurrence_rule` | derived RFC 5545 RRULE from the recurrence blob, and the time zone when the series ends on a date |
+| `recurrence_rule` | derived RFC 5545 RRULE from the recurrence blob, the time zone and the start |
+| `recurrence_time_zone` | `PidLidTimeZoneStruct` (biases in minutes, UTC = local + bias, and the yearly transition rules), present exactly when `recurrence_rule` is |
 | `exception_dates` | derived UTC starts of cancelled occurrences |
 | `occurrences` | derived UTC original start, start and end of moved or changed occurrences |
 
-Recurrence dates are local times, so cancelled and moved occurrences are converted
-to UTC only with `PidLidTimeZoneStruct`. Status fields say what was decoded:
+A recurrence pattern is in the appointment's local time, so `recurrence_rule` is
+evaluated in `recurrence_time_zone` from `dtstart` converted to that zone's local
+time, never in UTC. A rule is derived only with a readable `PidLidTimeZoneStruct`
+and only when the pattern's first occurrence is `dtstart`; otherwise no rule,
+cancelled dates or occurrences are written, and the counts stay in
+`exception_status`. A monthly or yearly day 29, 30 or 31 falls on the last day of
+a shorter month, as in Outlook. Status fields say what was decoded:
 
-- `recurrence_status`: `not_recurring`, `recurrence_decoded` (with
-  `; time_zone=unavailable|malformed` when the zone is missing),
-  `recurrence_rule_not_derived; reason=…` (for example Hijri patterns),
-  `recurrence_malformed; reason=…` or `recurrence_unavailable; reason=…`;
+- `recurrence_status`: `not_recurring`, `recurrence_decoded`,
+  `recurrence_rule_not_derived; reason=…` (for example `rule_needs_time_zone`,
+  with `; time_zone=unavailable|malformed`, `series_start_mismatch` or Hijri
+  patterns), `recurrence_malformed; reason=…` or `recurrence_unavailable; reason=…`;
 - `exception_status`: `not_applicable`, `no_exceptions`,
   `exceptions_decoded; cancelled=…; modified=…`,
-  `exceptions_not_converted; reason=time_zone_unavailable; …`,
+  `exceptions_not_converted; reason=recurrence_rule_not_derived; …`,
   `exceptions_malformed; reason=…` or `exceptions_unavailable`;
 - `alarm_status`: `alarm_decoded`, `alarm_not_set`, `alarm_set_delta_unavailable`
   or `alarm_unavailable`.
 
 A malformed recurrence blob never drops the item: its times and raw bytes remain.
 The iCalendar profile writes these fields as `DTSTART`, `DTEND`, `LOCATION`,
-`RRULE`, `EXDATE`, `VALARM`, `X-MICROSOFT-CDO-BUSYSTATUS` and
-`X-MICROSOFT-CDO-ALLDAYEVENT`, one `VEVENT` with `RECURRENCE-ID` per moved
-occurrence, and `X-PSTD-DERIVED` naming the derived properties. Meeting requests,
+`RRULE`, `EXDATE`, `VALARM`, `X-MICROSOFT-CDO-BUSYSTATUS` (`FREE`, `TENTATIVE`,
+`BUSY`, `OOF` or `WORKINGELSEWHERE`) and `X-MICROSOFT-CDO-ALLDAYEVENT`, one
+`VEVENT` with `RECURRENCE-ID` per moved occurrence, and `X-PSTD-DERIVED` naming
+the derived properties. A recurring series has a `VTIMEZONE` built from its
+`PidLidTimeZoneStruct`, and its `DTSTART`, `DTEND`, `EXDATE` and `RECURRENCE-ID`
+carry that `TZID` in local time. Lines are folded at 75 octets. Meeting requests,
 responses and cancellations, attendees, and linking schedule messages to their
 series are not yet decoded.
 

@@ -356,7 +356,7 @@ pub fn local_from_minutes(minutes: u32) -> Option<NaiveDateTime> {
 
 /// A `SYSTEMTIME`-style transition rule: month, weekday, week of month (5 is
 /// the last), and the local time it happens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TransitionRule {
     pub month: u16,
     pub day_of_week: u16,
@@ -367,7 +367,7 @@ pub struct TransitionRule {
 
 /// `PidLidTimeZoneStruct` ([MS-OXOCAL] 2.2.1.39). Biases are minutes to add
 /// to local time to get UTC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TimeZoneRule {
     pub bias: i32,
     pub standard_bias: i32,
@@ -420,7 +420,8 @@ pub fn parse_time_zone_struct(bytes: &[u8]) -> Result<TimeZoneRule, &'static str
     })
 }
 
-fn transition_in(year: i32, rule: TransitionRule) -> Option<NaiveDateTime> {
+/// The local time a transition rule happens in `year`.
+pub fn transition_in(year: i32, rule: TransitionRule) -> Option<NaiveDateTime> {
     let weekday = Weekday::try_from(((rule.day_of_week + 6) % 7) as u8).ok()?;
     let first = NaiveDate::from_ymd_opt(year, u32::from(rule.month), 1)?;
     let offset = (7 + weekday.num_days_from_monday() as i64
@@ -434,24 +435,42 @@ fn transition_in(year: i32, rule: TransitionRule) -> Option<NaiveDateTime> {
 }
 
 impl TimeZoneRule {
-    /// UTC for a local wall time. A time in the skipped or repeated hour at a
-    /// transition resolves by the standard-time rule, deterministically.
+    /// Whether a local wall time is in daylight time. The transitions are
+    /// local times: a time in the repeated hour before the change back to
+    /// standard time, or in the skipped hour, counts as daylight time.
+    fn in_daylight(&self, local: NaiveDateTime) -> Option<bool> {
+        let (Some(standard), Some(daylight)) = (self.standard, self.daylight) else {
+            return Some(false);
+        };
+        let year = local.year();
+        let to_daylight = transition_in(year, daylight)?;
+        let to_standard = transition_in(year, standard)?;
+        Some(if to_daylight < to_standard {
+            local >= to_daylight && local < to_standard
+        } else {
+            local >= to_daylight || local < to_standard
+        })
+    }
+
+    /// UTC for a local wall time.
     pub fn to_utc(&self, local: NaiveDateTime) -> Option<NaiveDateTime> {
-        let mut bias = self.bias + self.standard_bias;
-        if let (Some(standard), Some(daylight)) = (self.standard, self.daylight) {
-            let year = local.year();
-            let to_daylight = transition_in(year, daylight)?;
-            let to_standard = transition_in(year, standard)?;
-            let in_daylight = if to_daylight < to_standard {
-                local >= to_daylight && local < to_standard
-            } else {
-                local >= to_daylight || local < to_standard
-            };
-            if in_daylight {
-                bias = self.bias + self.daylight_bias;
-            }
-        }
+        let bias = if self.in_daylight(local)? {
+            self.bias + self.daylight_bias
+        } else {
+            self.bias + self.standard_bias
+        };
         local.checked_add_signed(Duration::minutes(i64::from(bias)))
+    }
+
+    /// The local wall time of a UTC instant: the daylight reading when that
+    /// reading is in daylight time, otherwise the standard reading.
+    pub fn to_local(&self, utc: NaiveDateTime) -> Option<NaiveDateTime> {
+        let daylight =
+            utc.checked_sub_signed(Duration::minutes(i64::from(self.bias + self.daylight_bias)))?;
+        if self.daylight.is_some() && self.in_daylight(daylight)? {
+            return Some(daylight);
+        }
+        utc.checked_sub_signed(Duration::minutes(i64::from(self.bias + self.standard_bias)))
     }
 }
 
@@ -472,12 +491,15 @@ fn by_day(mask: u32) -> Option<String> {
     )
 }
 
-/// An RFC 5545 RRULE for a Gregorian pattern, or why none is derived. An
-/// end date becomes `UNTIL` at the last occurrence's start in UTC.
+/// An RFC 5545 RRULE for a Gregorian pattern, or why none is derived. The
+/// pattern is in the appointment's local time, so the rule is too: it needs
+/// the time-zone rule, and expands from a `DTSTART` in that zone. An end date
+/// becomes `UNTIL` at the last occurrence's start in UTC.
 pub fn rrule(
     recurrence: &AppointmentRecurrence,
     zone: Option<&TimeZoneRule>,
 ) -> Result<String, &'static str> {
+    let zone = zone.ok_or("rule_needs_time_zone")?;
     let pattern = &recurrence.pattern;
     if pattern.calendar_type != 0 && pattern.calendar_type != 1 {
         return Err("non_gregorian_calendar");
@@ -493,8 +515,11 @@ pub fn rrule(
             parts.push(format!("INTERVAL={}", pattern.period / 1440));
         }
         (Frequency::Daily | Frequency::Weekly, Pattern::Week { days }) => {
+            if pattern.period == 0 {
+                return Err("week_period");
+            }
             parts.push("FREQ=WEEKLY".to_string());
-            parts.push(format!("INTERVAL={}", pattern.period.max(1)));
+            parts.push(format!("INTERVAL={}", pattern.period));
             parts.push(format!("BYDAY={}", by_day(days).ok_or("week_days")?));
             parts.push(format!(
                 "WKST={}",
@@ -520,12 +545,16 @@ pub fn rrule(
                 parts.push(format!("INTERVAL={}", pattern.period));
             }
             match month_pattern {
-                // Day 31 is the month's last day when the month is shorter.
+                // A day past the month's end is the month's last day.
                 Pattern::Month { day: 31 } | Pattern::MonthEnd { .. } => {
                     parts.push("BYMONTHDAY=-1".to_string())
                 }
-                Pattern::Month { day } if (1..=30).contains(&day) => {
+                Pattern::Month { day } if (1..=28).contains(&day) => {
                     parts.push(format!("BYMONTHDAY={day}"))
+                }
+                Pattern::Month { day } if (29..=30).contains(&day) => {
+                    let days: Vec<String> = (28..=day).map(|day| day.to_string()).collect();
+                    parts.push(format!("BYMONTHDAY={};BYSETPOS=-1", days.join(",")));
                 }
                 Pattern::MonthNth { days, nth } if (1..=5).contains(&nth) => {
                     parts.push(format!("BYDAY={}", by_day(days).ok_or("nth_days")?));
@@ -543,7 +572,6 @@ pub fn rrule(
         RecurrenceEnd::Never => {}
         RecurrenceEnd::AfterOccurrences(count) => parts.push(format!("COUNT={count}")),
         RecurrenceEnd::AfterDate => {
-            let zone = zone.ok_or("until_needs_time_zone")?;
             let local = local_from_minutes(pattern.end_date)
                 .ok_or("end_date")?
                 .checked_add_signed(Duration::minutes(i64::from(recurrence.start_time_offset)))
@@ -631,10 +659,13 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             [at("2016-08-09 00:00")]
         );
+        let zone = parse_time_zone_struct(&hex(FIXTURE_ZONE)).unwrap();
         assert_eq!(
-            rrule(&recurrence, None).unwrap(),
+            rrule(&recurrence, Some(&zone)).unwrap(),
             "FREQ=WEEKLY;INTERVAL=1;BYDAY=TU;WKST=SU"
         );
+        // The pattern is local time, so no rule is written without its zone.
+        assert_eq!(rrule(&recurrence, None), Err("rule_needs_time_zone"));
     }
 
     #[test]
@@ -659,6 +690,27 @@ pub(crate) mod tests {
         assert_eq!(
             zone.to_utc(at("2016-11-06 02:00")),
             Some(at("2016-11-06 10:00"))
+        );
+        // The repeated hour reads as daylight time.
+        assert_eq!(
+            zone.to_utc(at("2016-11-06 01:30")),
+            Some(at("2016-11-06 08:30"))
+        );
+        // UTC back to local in both periods, and across the UTC date line.
+        for local in [
+            "2016-08-02 08:00",
+            "2016-11-08 08:00",
+            "2016-12-13 17:00",
+            "2016-07-05 17:30",
+        ] {
+            assert_eq!(
+                zone.to_local(zone.to_utc(at(local)).unwrap()),
+                Some(at(local))
+            );
+        }
+        assert_eq!(
+            zone.to_local(at("2016-07-06 00:30")),
+            Some(at("2016-07-05 17:30"))
         );
     }
 
@@ -707,7 +759,8 @@ pub(crate) mod tests {
 
     #[test]
     fn derives_rules_for_each_gregorian_pattern() {
-        let rule = |r: &AppointmentRecurrence| rrule(r, None);
+        let zone = parse_time_zone_struct(&hex(FIXTURE_ZONE)).unwrap();
+        let rule = |r: &AppointmentRecurrence| rrule(r, Some(&zone));
         assert_eq!(
             rule(&series(
                 Frequency::Daily,
@@ -734,6 +787,25 @@ pub(crate) mod tests {
                 RecurrenceEnd::Never
             )),
             Ok("FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=15".to_string())
+        );
+        // Day 30 falls on the last day of a shorter month, as Outlook does.
+        assert_eq!(
+            rule(&series(
+                Frequency::Monthly,
+                Pattern::Month { day: 30 },
+                1,
+                RecurrenceEnd::Never
+            )),
+            Ok("FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=28,29,30;BYSETPOS=-1".to_string())
+        );
+        assert_eq!(
+            rule(&series(
+                Frequency::Weekly,
+                Pattern::Week { days: 0x04 },
+                0,
+                RecurrenceEnd::Never
+            )),
+            Err("week_period")
         );
         assert_eq!(
             rule(&series(
@@ -763,16 +835,6 @@ pub(crate) mod tests {
             )),
             Err("hijri_pattern")
         );
-        assert_eq!(
-            rule(&series(
-                Frequency::Weekly,
-                Pattern::Week { days: 0x04 },
-                1,
-                RecurrenceEnd::AfterDate
-            )),
-            Err("until_needs_time_zone")
-        );
-        let zone = parse_time_zone_struct(&hex(FIXTURE_ZONE)).unwrap();
         let mut until = series(
             Frequency::Weekly,
             Pattern::Week { days: 0x04 },

@@ -75,6 +75,8 @@ pub struct AppointmentFields {
     pub global_object_id: Option<String>,
     pub clean_global_object_id: Option<String>,
     pub recurrence_rule: Option<String>,
+    /// The zone `recurrence_rule` is evaluated in: set exactly when it is.
+    pub recurrence_time_zone: Option<TimeZoneRule>,
     pub recurrence_raw: Option<String>,
     pub recurrence_status: String,
     pub exception_dates: Vec<String>,
@@ -224,7 +226,7 @@ pub fn appointment_fields(
             Some(delta) if delta >= 0 => {
                 source(
                     "alarm_minutes_before",
-                    format!("source:{}", REMINDER_DELTA.name),
+                    format!("derived:{}+{}", REMINDER_SET.name, REMINDER_DELTA.name),
                 );
                 (Some(delta as u32), "alarm_decoded".to_string())
             }
@@ -260,24 +262,42 @@ pub fn appointment_fields(
                 } else {
                     ""
                 };
-                let rule_status = match rrule(&recurrence, zone.as_ref()) {
-                    Ok(rule) => {
+                // The rule expands from the series start in local time, so
+                // that start must be the appointment's own start.
+                let derived = rrule(&recurrence, zone.as_ref()).and_then(|rule| {
+                    let zone = zone.expect("a rule needs its zone");
+                    let series_start = recurrence
+                        .pattern
+                        .start_date
+                        .checked_add(recurrence.start_time_offset)
+                        .and_then(local_from_minutes)
+                        .and_then(|local| zone.to_utc(local));
+                    match (start, series_start) {
+                        (None, _) => Err("series_start_unavailable"),
+                        (Some(start), Some(series)) if start == series => Ok((rule, zone)),
+                        _ => Err("series_start_mismatch"),
+                    }
+                });
+                match derived {
+                    Ok((rule, zone)) => {
                         fields.recurrence_rule = Some(rule);
-                        let mut origin = format!("derived:{}", RECUR.name);
-                        if zone.is_some() {
-                            origin.push('+');
-                            origin.push_str(ZONE.name);
-                        }
-                        source("recurrence_rule", origin);
-                        format!("recurrence_decoded{zone_note}")
+                        fields.recurrence_time_zone = Some(zone);
+                        source(
+                            "recurrence_rule",
+                            format!("derived:{}+{}+{}", RECUR.name, ZONE.name, START_WHOLE.name),
+                        );
+                        let exception_status = instances(&recurrence, &zone, &mut fields, &mut source);
+                        (format!("recurrence_decoded{zone_note}"), exception_status)
                     }
-                    Err(reason) => {
-                        format!("recurrence_rule_not_derived; reason={reason}{zone_note}")
-                    }
-                };
-                let exception_status =
-                    instances(&recurrence, zone.as_ref(), &mut fields, &mut source);
-                (rule_status, exception_status)
+                    Err(reason) => (
+                        format!("recurrence_rule_not_derived; reason={reason}{zone_note}"),
+                        format!(
+                            "exceptions_not_converted; reason=recurrence_rule_not_derived; deleted={}; modified={}",
+                            recurrence.pattern.deleted_instance_dates.len(),
+                            recurrence.exceptions.len()
+                        ),
+                    ),
+                }
             }
         },
     };
@@ -298,24 +318,18 @@ pub fn appointment_fields(
     fields
 }
 
-/// Cancelled dates and moved occurrences in UTC. Recurrence dates are local
-/// times, so without a time-zone rule they stay in the raw blob only.
+/// Cancelled dates and moved occurrences of a series whose rule was derived,
+/// in UTC. Recurrence dates are local times in `zone`.
 fn instances(
     recurrence: &AppointmentRecurrence,
-    zone: Option<&TimeZoneRule>,
+    zone: &TimeZoneRule,
     fields: &mut AppointmentFields,
     source: &mut dyn FnMut(&str, String),
 ) -> String {
-    let deleted = recurrence.pattern.deleted_instance_dates.len();
     let modified = recurrence.exceptions.len();
-    if deleted == 0 && modified == 0 {
+    if recurrence.pattern.deleted_instance_dates.is_empty() && modified == 0 {
         return "no_exceptions".to_string();
     }
-    let Some(zone) = zone else {
-        return format!(
-            "exceptions_not_converted; reason=time_zone_unavailable; deleted={deleted}; modified={modified}"
-        );
-    };
     let utc = |minutes: u32| -> Option<String> {
         Some(ical_utc(zone.to_utc(local_from_minutes(minutes)?)?))
     };
@@ -481,35 +495,68 @@ mod tests {
         );
         assert_eq!(
             fields.field_sources["recurrence_rule"],
-            "derived:PidLidAppointmentRecur+PidLidTimeZoneStruct"
+            "derived:PidLidAppointmentRecur+PidLidTimeZoneStruct+PidLidAppointmentStartWhole"
+        );
+        assert_eq!(
+            fields.field_sources["alarm_minutes_before"],
+            "derived:PidLidReminderSet+PidLidReminderDelta"
+        );
+        assert_eq!(
+            fields.recurrence_time_zone,
+            Some(parse_time_zone_struct(&hex(FIXTURE_ZONE)).unwrap())
         );
     }
 
     #[test]
-    fn local_recurrence_dates_need_a_time_zone_to_become_instants() {
-        let fields = series(hex(FIXTURE_RECUR), None);
-        // A rule that never ends needs no zone; its exceptions do.
-        assert_eq!(
-            fields.recurrence_rule.as_deref(),
-            Some("FREQ=WEEKLY;INTERVAL=1;BYDAY=TU;WKST=SU")
-        );
-        assert_eq!(
-            fields.field_sources["recurrence_rule"],
-            "derived:PidLidAppointmentRecur"
-        );
+    fn a_rule_needs_a_series_start_that_is_the_appointments_own_start() {
+        let mut values = vec![
+            (START_WHOLE, PTYP_TIME, filetime(1_470_150_000 + 3600)),
+            (RECUR, PTYP_BINARY, hex(FIXTURE_RECUR)),
+            (ZONE, PTYP_BINARY, hex(FIXTURE_ZONE)),
+        ];
+        let (moved, names) = context(&values);
+        let fields = appointment_fields(&moved, &names, None);
         assert_eq!(
             fields.recurrence_status,
-            "recurrence_decoded; time_zone=unavailable"
+            "recurrence_rule_not_derived; reason=series_start_mismatch"
+        );
+        assert_eq!(
+            (fields.recurrence_rule, fields.recurrence_time_zone),
+            (None, None)
+        );
+        // No partial series: exceptions stay counted, not converted.
+        assert!(fields.exception_dates.is_empty() && fields.occurrences.is_empty());
+        assert_eq!(
+            fields.exception_status,
+            "exceptions_not_converted; reason=recurrence_rule_not_derived; deleted=3; modified=2"
+        );
+        values.remove(0);
+        let (startless, names) = context(&values);
+        assert_eq!(
+            appointment_fields(&startless, &names, None).recurrence_status,
+            "recurrence_rule_not_derived; reason=series_start_unavailable"
+        );
+    }
+
+    #[test]
+    fn a_local_time_pattern_needs_its_time_zone() {
+        let fields = series(hex(FIXTURE_RECUR), None);
+        // The pattern is local time: without its zone there is no rule.
+        assert_eq!(fields.recurrence_rule, None);
+        assert!(!fields.field_sources.contains_key("recurrence_rule"));
+        assert_eq!(
+            fields.recurrence_status,
+            "recurrence_rule_not_derived; reason=rule_needs_time_zone; time_zone=unavailable"
         );
         assert!(fields.exception_dates.is_empty() && fields.occurrences.is_empty());
         assert_eq!(
             fields.exception_status,
-            "exceptions_not_converted; reason=time_zone_unavailable; deleted=3; modified=2"
+            "exceptions_not_converted; reason=recurrence_rule_not_derived; deleted=3; modified=2"
         );
         let malformed_zone = series(hex(FIXTURE_RECUR), Some(vec![0; 47]));
         assert_eq!(
             malformed_zone.recurrence_status,
-            "recurrence_decoded; time_zone=malformed"
+            "recurrence_rule_not_derived; reason=rule_needs_time_zone; time_zone=malformed"
         );
     }
 
