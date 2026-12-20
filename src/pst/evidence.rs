@@ -64,11 +64,15 @@ fn typed_fields(value: &PropertyValue, string8_charset: Option<&str>) -> Evidenc
     let (decoded, status) = if value.status == UNRESOLVED_REFERENCE_STATUS {
         (None, DecodeStatus::HnidUnresolved)
     } else if value.raw.len() > MAX_RAW_EVIDENCE_BYTES
-        && PropertyType::from_tag(value.tag) != PropertyType::Binary
+        && matches!(
+            PropertyType::from_tag(value.tag),
+            PropertyType::String | PropertyType::String8 | PropertyType::Multiple(_)
+        )
     {
         // The row carries at most this many raw bytes, so it carries no
-        // decoded value that would restate more of them. A scalar binary
-        // value is only its size, so it stays bounded at any length.
+        // decoded value that would restate more of them. Other types are
+        // bounded already: binary is only a size, fixed widths are tiny,
+        // and opaque types are never decoded.
         (None, DecodeStatus::ExceedsEvidenceLimit)
     } else {
         decode_typed(value.tag, &value.raw, string8_charset)

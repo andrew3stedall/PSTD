@@ -190,7 +190,7 @@ Value shapes by `kind`:
 | `invalid_value` | a Boolean byte other than 0 or 1 |
 | `non_finite_float` | NaN or infinity |
 | `object_descriptor_unresolved` | an object slot holds an unread heap ID |
-| `exceeds_evidence_limit` | a non-binary value over 64 KiB; only the raw prefix is kept |
+| `exceeds_evidence_limit` | a string or multi-valued value over 64 KiB; only the raw prefix is kept |
 | `opaque_type_raw_only` | ServerId, Restriction, RuleAction, Unspecified or Null |
 | `unsupported_type_raw_only` | not a MAPI datatype |
 
