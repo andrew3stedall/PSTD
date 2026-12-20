@@ -337,7 +337,8 @@ def main():
     random.Random(args.seed).shuffle(order)
     index_bytes = manifest_path.stat().st_size + sum(p["bytes"] for p in manifest["packs"])
     result = {
-        "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip(),
+        "revision": os.environ.get("PSTD_REVISION") or subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip(),
         "binary_sha256": digest(args.binary), "manifest": args.manifest, "index_bytes": index_bytes,
         "pack_count": len(manifest["packs"]), "live_messages": manifest["counts"]["live_messages"],
         "query_class": args.query_class, "think_ms": args.think_ms,
