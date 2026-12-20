@@ -451,16 +451,16 @@ fn extract_metadata_with_limits(
     let mut stats = DecodeStats::default();
     let archive = files.is_none();
     // Local named-property IDs differ per PST; translate them through this
-    // PST's own Name-to-ID map.
-    let named_properties = NameToIdMap::load(&reader, &bbt, &nbt, limits);
-    if archive {
+    // PST's own Name-to-ID map. Only archive evidence uses it today.
+    let named_properties = if archive {
+        let map = NameToIdMap::load(&reader, &bbt, &nbt, limits);
         stats
             .evidence
-            .push(crate::pst::evidence::name_to_id_map_record(
-                pst_id,
-                &named_properties,
-            ));
-    }
+            .push(crate::pst::evidence::name_to_id_map_record(pst_id, &map));
+        map
+    } else {
+        NameToIdMap::absent()
+    };
     let subnode_report = subnode_references_from_index(&nbt);
     // First reference per node wins, matching the previous per-message linear search.
     let mut subnode_reference_by_node = HashMap::with_capacity(subnode_report.references.len());

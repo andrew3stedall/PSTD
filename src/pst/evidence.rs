@@ -75,7 +75,7 @@ fn typed_fields(
             ..NamedPropertyEvidence::default()
         };
         if let NamedResolution::Resolved(key) = resolution {
-            named.property_set = Some(key.property_set.clone());
+            named.property_set = key.property_set.clone();
             match &key.kind {
                 NamedKind::Lid(lid) => named.lid = Some(*lid),
                 NamedKind::Name(name) => named.name = Some(name.clone()),

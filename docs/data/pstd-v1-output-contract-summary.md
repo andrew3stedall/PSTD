@@ -190,8 +190,12 @@ named_property   {"status": "resolved", "property_set": "<guid>", "lid": 34064}
 The stable identity is the property set with the LID or name, never the local ID in
 `property_id`. `property_name` gives the [MS-OXPROPS] name, such as
 `PidLidSideEffects`, only for well-known identities; custom properties keep their
-full identity without one. One `evidence_kind=name_to_id_map` row per run records
-whether the map was absent, malformed, or loaded, with entry and skip counts.
+full identity without one. A string name stored without a GUID, which [MS-PST]
+permits, has no `property_set`. A local ID that two entries claim differently, or
+that an unreadable entry also claims, is `ambiguous_local_id`. One
+`evidence_kind=name_to_id_map` row per run records whether the map was absent,
+malformed (for example duplicate map nodes, repeated keys, or a declared stream that
+cannot be read), or loaded, with entry and skip counts.
 
 `decode_status` values:
 

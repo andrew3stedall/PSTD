@@ -20,7 +20,7 @@ use crate::pst::limits::ParserLimits;
 use crate::pst::mapi_types::guid_string;
 use crate::pst::nbt::NbtIndex;
 use crate::pst::primitives::NodeId;
-use crate::pst::property_context::PropertyContext;
+use crate::pst::property_context::{PropertyContext, UNRESOLVED_REFERENCE_STATUS};
 use crate::pst::reader::PstByteReader;
 
 pub const NID_NAME_TO_ID_MAP: u64 = 0x61;
@@ -48,27 +48,30 @@ pub const PS_INTERNET_HEADERS: &str = "00020386-0000-0000-c000-000000000046";
 #[serde(rename_all = "snake_case")]
 pub enum NamedKind {
     Lid(u32),
+    /// Compared exactly. MS-OXPROPS treats `PS_INTERNET_HEADERS` names as
+    /// case-insensitive, so a lookup of such a name must normalise first.
     Name(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub struct NamedPropertyKey {
-    /// Registry-form GUID of the property set.
-    pub property_set: String,
+    /// Registry-form GUID of the property set. `None` only for a string
+    /// name stored without a GUID, which [MS-PST] 2.4.7.1 permits.
+    pub property_set: Option<String>,
     pub kind: NamedKind,
 }
 
 impl NamedPropertyKey {
     pub fn lid(property_set: &str, lid: u32) -> Self {
         Self {
-            property_set: property_set.to_string(),
+            property_set: Some(property_set.to_string()),
             kind: NamedKind::Lid(lid),
         }
     }
 
     pub fn name(property_set: &str, name: &str) -> Self {
         Self {
-            property_set: property_set.to_string(),
+            property_set: Some(property_set.to_string()),
             kind: NamedKind::Name(name.to_string()),
         }
     }
@@ -160,33 +163,65 @@ impl NameToIdMap {
         let Some(entry) = nbt.lookup(NodeId(NID_NAME_TO_ID_MAP)) else {
             return Self::absent();
         };
+        // Two map nodes would leave the choice of map to NBT order.
+        if nbt
+            .entries
+            .iter()
+            .filter(|candidate| candidate.node_id.0 == NID_NAME_TO_ID_MAP)
+            .count()
+            > 1
+        {
+            return Self::malformed("duplicate_map_nodes");
+        }
         match crate::pst::node_payload::load_node_property_context(reader, bbt, entry, limits) {
+            // A repeated or unreadable key would let one declaration of a
+            // stream silently replace another.
+            Ok(loaded)
+                if loaded.property_report.bth_entry_count
+                    != loaded.property_report.parsed_property_count =>
+            {
+                Self::malformed("property_context_keys_not_unique")
+            }
             Ok(loaded) => Self::from_property_context(&loaded.properties),
             Err(_) => Self::malformed("property_context_unreadable"),
         }
     }
 
-    /// Build the map from the map node's property context.
+    /// Build the map from the map node's property context. A map holding only
+    /// its bucket count is a valid empty map; a stream that is declared but
+    /// cannot be read makes the map malformed rather than empty.
     pub fn from_property_context(context: &PropertyContext) -> Self {
-        let stream = |tag| {
+        let tags = [
+            PID_TAG_NAMEID_STREAM_GUID,
+            PID_TAG_NAMEID_STREAM_ENTRY,
+            PID_TAG_NAMEID_STREAM_STRING,
+        ];
+        if tags.iter().any(|tag| {
             context
-                .value(tag)
-                .filter(|value| value.status != "property_value_reference_unresolved")
-                .map(|value| value.raw.as_slice())
-        };
-        let Some(entries) = stream(PID_TAG_NAMEID_STREAM_ENTRY) else {
+                .value(*tag)
+                .is_some_and(|value| value.status == UNRESOLVED_REFERENCE_STATUS)
+        }) {
+            return Self::malformed("stream_reference_unresolved");
+        }
+        let stream = |tag| context.value(tag).map(|value| value.raw.as_slice());
+        let entries = stream(PID_TAG_NAMEID_STREAM_ENTRY);
+        if entries.is_none()
+            && (stream(PID_TAG_NAMEID_STREAM_GUID).is_some()
+                || stream(PID_TAG_NAMEID_STREAM_STRING).is_some())
+        {
             return Self::malformed("entry_stream_missing");
-        };
+        }
         Self::from_streams(
             stream(PID_TAG_NAMEID_STREAM_GUID).unwrap_or_default(),
-            entries,
+            entries.unwrap_or_default(),
             stream(PID_TAG_NAMEID_STREAM_STRING).unwrap_or_default(),
         )
     }
 
     /// Parse the three streams. A stream whose length is not a whole number
-    /// of records makes the map malformed; a single bad entry is skipped and
-    /// counted so it cannot poison the others.
+    /// of records makes the map malformed. A bad entry is skipped and counted;
+    /// if its local ID can still be read, that ID becomes ambiguous, because
+    /// the map disagrees with itself about it.
     pub fn from_streams(guids: &[u8], entries: &[u8], strings: &[u8]) -> Self {
         if !guids.len().is_multiple_of(16) {
             return Self::malformed("guid_stream_length");
@@ -203,7 +238,9 @@ impl NameToIdMap {
             .iter()
             .map(|chunk| guid_string(*chunk))
             .collect();
-        let mut claims: HashMap<u16, Vec<NamedPropertyKey>> = HashMap::new();
+        let names = StringStream::new(strings);
+        // `None` marks a claim by an entry that could not be read.
+        let mut claims: HashMap<u16, Vec<Option<NamedPropertyKey>>> = HashMap::new();
         let mut skipped = 0usize;
         let mut count = 0usize;
         for record in entries.as_chunks::<8>().0 {
@@ -221,35 +258,26 @@ impl NameToIdMap {
                 continue;
             };
             let property_set = match guid_index {
-                1 => PS_MAPI.to_string(),
-                2 => PS_PUBLIC_STRINGS.to_string(),
-                index if index >= 3 => match guid_list.get(usize::from(index - 3)) {
-                    Some(guid) => guid.clone(),
-                    None => {
-                        skipped += 1;
-                        continue;
-                    }
-                },
-                _ => {
-                    skipped += 1;
-                    continue;
-                }
+                // [MS-PST] 2.4.7.1: a string name may carry no GUID.
+                0 if is_string => Some(None),
+                1 => Some(Some(PS_MAPI.to_string())),
+                2 => Some(Some(PS_PUBLIC_STRINGS.to_string())),
+                index if index >= 3 => guid_list.get(usize::from(index - 3)).cloned().map(Some),
+                _ => None,
             };
             let kind = if is_string {
-                match string_at(strings, property_id as usize) {
-                    Some(name) => NamedKind::Name(name),
-                    None => {
-                        skipped += 1;
-                        continue;
-                    }
-                }
+                names.name_at(property_id as usize).map(NamedKind::Name)
             } else {
-                NamedKind::Lid(property_id)
+                Some(NamedKind::Lid(property_id))
             };
-            claims
-                .entry(local)
-                .or_default()
-                .push(NamedPropertyKey { property_set, kind });
+            let claim = match (property_set, kind) {
+                (Some(property_set), Some(kind)) => Some(NamedPropertyKey { property_set, kind }),
+                _ => {
+                    skipped += 1;
+                    None
+                }
+            };
+            claims.entry(local).or_default().push(claim);
         }
 
         let mut by_local = HashMap::with_capacity(claims.len());
@@ -258,20 +286,26 @@ impl NameToIdMap {
         for (local, mut keys) in claims {
             keys.sort();
             keys.dedup();
-            if keys.len() == 1 {
-                let key = keys.pop().expect("one key");
+            for key in keys.iter().flatten() {
                 key_claims.entry(key.clone()).or_default().push(local);
-                by_local.insert(local, key);
-            } else {
-                ambiguous_local.push(local);
+            }
+            match keys.as_slice() {
+                [Some(key)] => {
+                    by_local.insert(local, key.clone());
+                }
+                _ => ambiguous_local.push(local),
             }
         }
         ambiguous_local.sort_unstable();
-        // A stable identity claimed by two local IDs has no unique reverse
-        // mapping. Both local IDs still resolve forwards to it.
+        // An identity has a reverse mapping only if exactly one local ID
+        // claims it and that local ID is itself unambiguous. Every local ID
+        // that resolves unambiguously still resolves forwards.
         let by_key = key_claims
             .into_iter()
-            .filter_map(|(key, locals)| (locals.len() == 1).then(|| (key, locals[0])))
+            .filter_map(|(key, locals)| match locals.as_slice() {
+                [local] if by_local.contains_key(local) => Some((key, *local)),
+                _ => None,
+            })
             .collect();
         let status = format!(
             "name_to_id_map_loaded; entries={count}; resolved_local_ids={}; ambiguous_local_ids={}; skipped_entries={skipped}; property_sets={}",
@@ -323,7 +357,50 @@ impl NameToIdMap {
     }
 }
 
-/// A string-stream entry: a 4-byte byte length, then UTF-16LE text.
+/// The longest name, in UTF-16 bytes, that a NAMEID may carry. MS-OXPROPS
+/// names are far shorter; the cap bounds the memory one string stream can
+/// cost when thousands of entries refer to the same long record.
+const MAX_NAME_BYTES: usize = 1024;
+
+/// The string stream ([MS-PST] 2.4.7.4): records of a 4-byte byte length then
+/// UTF-16LE text, each padded to a 4-byte boundary. A name is read only at the
+/// start of a record, so an offset into the middle of another record cannot
+/// produce a plausible-looking name.
+struct StringStream<'a> {
+    bytes: &'a [u8],
+    starts: std::collections::HashSet<usize>,
+}
+
+impl<'a> StringStream<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        let mut starts = std::collections::HashSet::new();
+        let mut offset = 0usize;
+        while let Some(len) = bytes
+            .get(offset..offset.saturating_add(4))
+            .and_then(|b| b.try_into().ok())
+            .map(|b| u32::from_le_bytes(b) as usize)
+        {
+            let Some(end) = (offset + 4)
+                .checked_add(len)
+                .filter(|end| *end <= bytes.len())
+            else {
+                break;
+            };
+            starts.insert(offset);
+            offset = end.next_multiple_of(4);
+        }
+        Self { bytes, starts }
+    }
+
+    fn name_at(&self, offset: usize) -> Option<String> {
+        if !self.starts.contains(&offset) {
+            return None;
+        }
+        string_at(self.bytes, offset)
+    }
+}
+
+/// A string-stream record at `offset`: a 4-byte byte length, then UTF-16LE.
 fn string_at(strings: &[u8], offset: usize) -> Option<String> {
     let len = u32::from_le_bytes(
         strings
@@ -331,11 +408,11 @@ fn string_at(strings: &[u8], offset: usize) -> Option<String> {
             .try_into()
             .ok()?,
     ) as usize;
-    let start = offset + 4;
-    let bytes = strings.get(start..start.checked_add(len)?)?;
-    if !len.is_multiple_of(2) {
+    if !len.is_multiple_of(2) || len > MAX_NAME_BYTES {
         return None;
     }
+    let start = offset + 4;
+    let bytes = strings.get(start..start.checked_add(len)?)?;
     String::from_utf16(
         &bytes
             .as_chunks::<2>()
@@ -471,11 +548,11 @@ pub fn known_named_property(key: &NamedPropertyKey) -> Option<&'static str> {
     match &key.kind {
         NamedKind::Lid(lid) => KNOWN_LIDS
             .iter()
-            .find(|(set, known, _)| *known == *lid && *set == key.property_set)
+            .find(|(set, known, _)| *known == *lid && key.property_set.as_deref() == Some(*set))
             .map(|entry| entry.2),
         NamedKind::Name(name) => KNOWN_NAMES
             .iter()
-            .find(|(set, known, _)| *known == name && *set == key.property_set)
+            .find(|(set, known, _)| *known == name && key.property_set.as_deref() == Some(*set))
             .map(|entry| entry.2),
     }
 }
@@ -594,13 +671,15 @@ pub(crate) mod tests {
             entry(0x8105, false, 3, 0x04),
             entry(0x9999, false, 9, 0x05),   // GUID index out of range
             entry(0x0040, true, 2, 0x06),    // string offset out of range
-            entry(0x0001, false, 0, 0x07),   // GUID index 0 is invalid
+            entry(0x0001, false, 0, 0x07),   // GUID index 0 needs a name
             entry(0x0001, false, 1, 0x7fff), // local ID 0xffff is reserved
+            entry(0x0003, false, 1, 0x08),   // valid, but 0x8008 is also
+            entry(0x0050, true, 2, 0x08),    // claimed by an unreadable entry
         ]
         .concat();
         let map = NameToIdMap::from_streams(&guids, &entries, &[]);
-        assert_eq!(map.entry_count, 10);
-        assert_eq!(map.skipped_entry_count, 4);
+        assert_eq!(map.entry_count, 12);
+        assert_eq!(map.skipped_entry_count, 5);
         assert_eq!(map.resolve(0x8001), NamedResolution::Ambiguous);
         assert_eq!(map.resolve(0x8001).status(), "ambiguous_local_id");
         assert!(matches!(map.resolve(0x8002), NamedResolution::Resolved(_)));
@@ -611,10 +690,84 @@ pub(crate) mod tests {
             map.local_id(&NamedPropertyKey::lid(PSETID_TASK, 0x8105)),
             None
         );
-        for id in [0x8005, 0x8006, 0x8007] {
-            assert_eq!(map.resolve(id), NamedResolution::Unresolved);
+        // An unreadable claim makes its local ID ambiguous, not unresolved,
+        // and keeps a valid claim on the same ID from being trusted.
+        for id in [0x8005, 0x8006, 0x8007, 0x8008] {
+            assert_eq!(map.resolve(id), NamedResolution::Ambiguous);
         }
-        assert!(map.status.contains("skipped_entries=4"));
+        assert_eq!(map.local_id(&NamedPropertyKey::lid(PS_MAPI, 0x0003)), None);
+        assert!(map.status.contains("skipped_entries=5"));
+    }
+
+    #[test]
+    fn an_identity_claimed_by_an_ambiguous_local_id_has_no_reverse_mapping() {
+        let guids = guid_bytes(PSETID_TASK).to_vec();
+        let entries = [
+            entry(0x8101, false, 3, 0x01), // 0x8001 claims A and B
+            entry(0x8102, false, 3, 0x01),
+            entry(0x8101, false, 3, 0x02), // 0x8002 claims only A
+            entry(0x8103, false, 3, 0x03), // 0x8003 claims only C
+        ]
+        .concat();
+        let map = NameToIdMap::from_streams(&guids, &entries, &[]);
+        assert!(matches!(map.resolve(0x8002), NamedResolution::Resolved(_)));
+        assert_eq!(
+            map.local_id(&NamedPropertyKey::lid(PSETID_TASK, 0x8101)),
+            None
+        );
+        assert_eq!(
+            map.local_id(&NamedPropertyKey::lid(PSETID_TASK, 0x8102)),
+            None
+        );
+        assert_eq!(
+            map.local_id(&NamedPropertyKey::lid(PSETID_TASK, 0x8103)),
+            Some(0x8003)
+        );
+    }
+
+    #[test]
+    fn a_string_name_without_a_guid_keeps_its_name() {
+        let strings = string_entry("x-ms-exchange-organization-authas");
+        let map = NameToIdMap::from_streams(&[], &entry(0, true, 0, 0x01), &strings);
+        let key = NamedPropertyKey {
+            property_set: None,
+            kind: NamedKind::Name("x-ms-exchange-organization-authas".to_string()),
+        };
+        assert_eq!(map.resolve(0x8001), NamedResolution::Resolved(&key));
+        assert_eq!(map.local_id(&key), Some(0x8001));
+        assert_eq!(known_named_property(&key), None);
+    }
+
+    #[test]
+    fn names_are_read_only_at_record_starts_and_within_the_size_cap() {
+        // The first record's text holds bytes that read as a whole record
+        // ("hi") from offset 4.
+        let mut strings = string_entry("\u{4}\u{0}hi");
+        assert_eq!(string_at(&strings, 4).as_deref(), Some("hi"));
+        let second = strings.len() as u32;
+        strings.extend(string_entry("defg"));
+        let long = strings.len() as u32;
+        strings.extend(string_entry(&"n".repeat(MAX_NAME_BYTES / 2 + 1)));
+        let entries = [
+            entry(0, true, 2, 0x01),
+            entry(second, true, 2, 0x02),
+            // Offset 4 is inside the first record, so it must not resolve.
+            entry(4, true, 2, 0x03),
+            entry(long, true, 2, 0x04),
+        ]
+        .concat();
+        let map = NameToIdMap::from_streams(&[], &entries, &strings);
+        assert_eq!(
+            map.resolve(0x8001),
+            NamedResolution::Resolved(&NamedPropertyKey::name(PS_PUBLIC_STRINGS, "\u{4}\u{0}hi"))
+        );
+        assert_eq!(
+            map.resolve(0x8002),
+            NamedResolution::Resolved(&NamedPropertyKey::name(PS_PUBLIC_STRINGS, "defg"))
+        );
+        assert_eq!(map.resolve(0x8003), NamedResolution::Ambiguous);
+        assert_eq!(map.resolve(0x8004), NamedResolution::Ambiguous);
+        assert_eq!(map.skipped_entry_count, 2);
     }
 
     #[test]
@@ -639,8 +792,51 @@ pub(crate) mod tests {
         assert!(malformed.status.contains("guid_stream_length"));
         let malformed = NameToIdMap::from_streams(&[], &[0; 7], &[]);
         assert!(malformed.status.contains("entry_stream_length"));
-        let missing = NameToIdMap::from_property_context(&PropertyContext::default());
-        assert!(missing.status.contains("entry_stream_missing"));
+        // A map with no streams at all is a valid empty map.
+        let empty = NameToIdMap::from_property_context(&PropertyContext::default());
+        assert!(empty.status.starts_with("name_to_id_map_loaded; entries=0"));
+        assert_eq!(empty.resolve(0x8000).status(), "unresolved_local_id");
+    }
+
+    fn context(values: &[(u32, &[u8], &str)]) -> PropertyContext {
+        let mut context = PropertyContext::default();
+        for (tag, raw, status) in values {
+            context.values.insert(
+                *tag,
+                crate::pst::property_context::PropertyValue {
+                    tag: *tag,
+                    name: String::new(),
+                    raw: raw.to_vec(),
+                    decoded: None,
+                    status: (*status).to_string(),
+                },
+            );
+        }
+        context
+    }
+
+    #[test]
+    fn declared_streams_that_cannot_be_read_make_the_map_malformed() {
+        let entries = entry(0x0001, false, 1, 0x00);
+        let unreadable_guids = context(&[
+            (PID_TAG_NAMEID_STREAM_ENTRY, &entries, "ok"),
+            (PID_TAG_NAMEID_STREAM_GUID, &[], UNRESOLVED_REFERENCE_STATUS),
+        ]);
+        let map = NameToIdMap::from_property_context(&unreadable_guids);
+        assert!(map.status.contains("stream_reference_unresolved"));
+        assert_eq!(map.resolve(0x8000).status(), "mapping_malformed");
+        let guids_without_entries = context(&[(PID_TAG_NAMEID_STREAM_GUID, &[0; 16], "ok")]);
+        let map = NameToIdMap::from_property_context(&guids_without_entries);
+        assert!(map.status.contains("entry_stream_missing"));
+        let loaded = NameToIdMap::from_property_context(&context(&[(
+            PID_TAG_NAMEID_STREAM_ENTRY,
+            &entries,
+            "ok",
+        )]));
+        assert_eq!(
+            loaded.resolve(0x8000),
+            NamedResolution::Resolved(&NamedPropertyKey::lid(PS_MAPI, 1))
+        );
     }
 
     #[test]
@@ -650,5 +846,7 @@ pub(crate) mod tests {
         assert_eq!(string_at(&odd, 0), None);
         assert_eq!(string_at(&string_entry("ok"), 0).as_deref(), Some("ok"));
         assert_eq!(string_at(&string_entry("ok"), usize::MAX), None);
+        let long = string_entry(&"n".repeat(MAX_NAME_BYTES / 2 + 1));
+        assert_eq!(string_at(&long, 0), None);
     }
 }

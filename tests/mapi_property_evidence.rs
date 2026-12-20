@@ -155,6 +155,10 @@ fn every_upstream_fixture_property_has_a_type_and_an_explicit_status() {
                 !row["status"].as_str().unwrap().contains("suspicious"),
                 "{fixture}: {row}"
             );
+            // Every named property resolves through the fixture's own map.
+            if let Some(named) = row.get("named_property") {
+                assert_eq!(named["status"], "resolved", "{fixture}: {row}");
+            }
         }
     }
 }
@@ -203,7 +207,10 @@ fn named_properties_resolve_through_each_psts_own_map() {
         }
         let side_effects = named
             .iter()
-            .find(|row| row["named_property"]["lid"] == PID_LID_SIDE_EFFECTS)
+            .find(|row| {
+                row["named_property"]["lid"] == PID_LID_SIDE_EFFECTS
+                    && row["named_property"]["property_set"] == PSETID_COMMON
+            })
             .unwrap();
         assert_eq!(side_effects["property_name"], "PidLidSideEffects");
         // String-named properties keep custom names PSTD has no registry entry for.
