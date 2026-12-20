@@ -124,13 +124,24 @@ class Service:
 WIRE = {}
 
 
+def connect(address, timeout):
+    """A Unix socket path, or `tcp:HOST:PORT` for a service reached over the network."""
+    if address.startswith("tcp:"):
+        host, port = address[4:].rsplit(":", 1)
+        s = socket.create_connection((host, int(port)), timeout=timeout)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return s
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    s.connect(address)
+    return s
+
+
 def client(sock, plan, barrier, timeout, think_s, conn):
     """Run one connection. Sends (index, latency_ms, status, logical_bytes, logical_reads) rows and start/end."""
     rows = []
     try:
-        with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(timeout)
-            s.connect(sock)
+        with connect(sock, timeout) as s:
             with s.makefile("rwb") as wire:
                 barrier.wait()
                 started = time.monotonic()
