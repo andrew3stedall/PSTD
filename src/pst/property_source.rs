@@ -295,6 +295,8 @@ mod tests {
             (0x33f, 0),
             (0x35f, 0x204),
             (0x35f, 0x204),
+            (0x39f, 0x200),
+            (0x39f, 0),
         ]);
         entries[36..40].copy_from_slice(&1u32.to_le_bytes());
         let (file, mut bbt) = fixture(&[
@@ -312,7 +314,7 @@ mod tests {
         };
         let scoped = reader.for_message(&bbt, Some(&reference), limits);
         assert!(scoped.message_blocks().unwrap().root_leaf.is_some());
-        for nid in [0x31f, 0x33f, 0x35f, 0x37f] {
+        for nid in [0x31f, 0x33f, 0x35f, 0x37f, 0x39f] {
             assert_eq!(
                 find_subnode_entry(root, nid, &scoped, &bbt, limits),
                 find_subnode_entry(root, nid, &reader, &bbt, limits)
@@ -324,6 +326,8 @@ mod tests {
             (0x31f, Err("subnode_nid_repeated")),
             (0x33f, Err("subnode_entry_zero_data_block")),
             (0x35f, Err("subnode_nid_repeated")),
+            // A repeated NID with a zero data block reports the zero block.
+            (0x39f, Err("subnode_entry_zero_data_block")),
             (0x37f, Ok(None)),
         ] {
             assert_eq!(

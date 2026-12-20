@@ -121,7 +121,9 @@ pub fn read_table(
     let row_size = tcinfo.data_region_boundaries[3] as usize;
     let bitmap_offset = tcinfo.data_region_boundaries[2] as usize;
     let bitmap_bytes = tcinfo.columns.len().div_ceil(8);
-    if row_size == 0 || bitmap_offset + bitmap_bytes > row_size {
+    // Each row starts with its 4-byte dwRowID, which the cell existence
+    // bitmap must not overlap.
+    if row_size == 0 || bitmap_offset < 4 || bitmap_offset + bitmap_bytes > row_size {
         return Err(parse_error("table row layout cannot hold its bitmap"));
     }
     let mut tags = HashSet::new();
