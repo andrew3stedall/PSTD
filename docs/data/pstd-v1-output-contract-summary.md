@@ -262,7 +262,10 @@ a shorter month, as in Outlook. Status fields say what was decoded:
 
 A pattern is rejected as malformed when a value is outside its [MS-OXOCAL] range:
 a zero occurrence count, an instance date that is not a midnight, a start offset
-past the day or an end before the start, or an exception ending before it starts.
+past the day or an end before the start, an exception ending before it starts,
+or a moved occurrence that does not name a deleted instance at the series' start
+time and start on a modified date (or names the same instance as another). A
+series whose exceptions cannot be placed gets no rule.
 A time-zone struct needs biases within a day and its repeated years to agree.
 An empty global object ID is absent.
 

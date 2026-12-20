@@ -356,6 +356,21 @@ pub fn parse_appointment_recurrence(bytes: &[u8]) -> Result<AppointmentRecurrenc
     if cursor.at != bytes.len() {
         return Err("trailing_bytes");
     }
+    // Each moved occurrence names one deleted original instance, at the
+    // series' start time, and starts on one of the modified dates.
+    let mut originals = std::collections::HashSet::new();
+    for exception in &exceptions {
+        let original_date = exception.original_start / 1440 * 1440;
+        if exception.original_start % 1440 != start_time_offset
+            || !pattern.deleted_instance_dates.contains(&original_date)
+            || !pattern
+                .modified_instance_dates
+                .contains(&(exception.start / 1440 * 1440))
+            || !originals.insert(original_date)
+        {
+            return Err("exception_reference_mismatch");
+        }
+    }
     Ok(AppointmentRecurrence {
         pattern,
         writer_version,
@@ -774,6 +789,17 @@ pub(crate) mod tests {
         // StartTimeOffset past the day, and an end before the start.
         assert_eq!(with(82, 1440), Some("time_offset"));
         assert_eq!(with(86, 0), Some("time_offset"));
+        // A moved occurrence whose original date is not a deleted instance
+        // (one week earlier), or not at the series' start time.
+        let original = u32::from_le_bytes(good[100..104].try_into().unwrap());
+        assert_eq!(
+            with(100, original - 7 * 1440),
+            Some("exception_reference_mismatch")
+        );
+        assert_eq!(
+            with(100, original + 60),
+            Some("exception_reference_mismatch")
+        );
     }
 
     #[test]

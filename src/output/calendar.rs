@@ -125,20 +125,16 @@ pub fn build_calendar_records(
 /// iCalendar names for derived fields, so a reader can tell them from
 /// stored values.
 fn derived_properties(record: &CalendarRecord) -> Vec<&'static str> {
-    [
-        ("recurrence_rule", "RRULE"),
-        ("exception_dates", "EXDATE"),
-        ("occurrences", "RECURRENCE-ID"),
-    ]
-    .into_iter()
-    .filter(|(field, _)| {
-        record
-            .field_sources
-            .get(*field)
-            .is_some_and(|origin| origin.starts_with("derived:"))
-    })
-    .map(|(_, property)| property)
-    .collect()
+    [("recurrence_rule", "RRULE"), ("exception_dates", "EXDATE")]
+        .into_iter()
+        .filter(|(field, _)| {
+            record
+                .field_sources
+                .get(*field)
+                .is_some_and(|origin| origin.starts_with("derived:"))
+        })
+        .map(|(_, property)| property)
+        .collect()
 }
 
 /// `PidLidBusyStatus` as [MS-OXCICAL] `X-MICROSOFT-CDO-BUSYSTATUS` values.

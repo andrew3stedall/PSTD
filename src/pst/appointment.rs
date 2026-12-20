@@ -299,14 +299,24 @@ pub fn appointment_fields(
                 });
                 match derived {
                     Ok((rule, zone)) => {
-                        fields.recurrence_rule = Some(rule);
-                        fields.recurrence_time_zone = Some(zone);
-                        source(
-                            "recurrence_rule",
-                            format!("derived:{}+{}+{}", RECUR.name, ZONE.name, START_WHOLE.name),
-                        );
                         let exception_status = instances(&recurrence, &zone, &mut fields, &mut source);
-                        (format!("recurrence_decoded{zone_note}"), exception_status)
+                        // A series whose exceptions cannot be placed is not
+                        // written at all, rather than without them.
+                        if exception_status.starts_with("exceptions_malformed") {
+                            (
+                                "recurrence_rule_not_derived; reason=exceptions_malformed".to_string(),
+                                exception_status,
+                            )
+                        } else {
+                            fields.recurrence_rule = Some(rule);
+                            fields.recurrence_time_zone = Some(zone);
+                            source(
+                                "recurrence_rule",
+                                format!("derived:{}+{}+{}", RECUR.name, ZONE.name, START_WHOLE.name),
+                            );
+                            source("recurrence_time_zone", from(ZONE));
+                            ("recurrence_decoded".to_string(), exception_status)
+                        }
                     }
                     Err(reason) => (
                         format!("recurrence_rule_not_derived; reason={reason}{zone_note}"),
@@ -361,10 +371,9 @@ fn instances(
     }
     let mut occurrences = Vec::new();
     for exception in &recurrence.exceptions {
-        // The original start is the series' start time on the original date.
-        let original = (exception.original_start / 1440 * 1440)
-            .checked_add(recurrence.start_time_offset)
-            .and_then(utc);
+        // The parser checked that this is the series' start time on a
+        // deleted original date.
+        let original = utc(exception.original_start);
         let (Some(original_start), Some(start), Some(end)) =
             (original, utc(exception.start), utc(exception.end))
         else {
