@@ -36,8 +36,9 @@ fn render_inline(
 ) -> Option<Vec<u8>> {
     let subject = clean_header(message.subject.as_deref()?)?;
     let sender_address = message
-        .sender_email
+        .sender_smtp_address
         .as_deref()
+        .or(message.sender_email.as_deref())
         .or(message.sender_raw_address.as_deref())
         .and_then(clean_header)?;
     let sender_name = message.sender_name.as_deref().and_then(clean_header);

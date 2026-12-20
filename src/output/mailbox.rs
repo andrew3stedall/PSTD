@@ -786,8 +786,9 @@ pub(crate) fn render_eml(
     }
     if !present.from {
         let sender = message
-            .sender_email
+            .sender_smtp_address
             .as_deref()
+            .or(message.sender_email.as_deref())
             .or(message.sender_raw_address.as_deref())
             .and_then(clean_header)
             .unwrap_or_else(|| "MAILER-DAEMON".to_string());
@@ -1108,8 +1109,9 @@ fn filetime_date(value: &str) -> Option<String> {
 
 fn mbox_separator(message: &MessageRecord) -> String {
     let sender = message
-        .sender_email
+        .sender_smtp_address
         .as_deref()
+        .or(message.sender_email.as_deref())
         .or(message.sender_raw_address.as_deref())
         .and_then(clean_header)
         .unwrap_or_else(|| "MAILER-DAEMON".to_string());
@@ -1309,6 +1311,18 @@ pub(crate) mod tests {
             received_by_address_type: None,
             received_representing_email: None,
             received_representing_address_type: None,
+            sender_smtp_address: None,
+            sender_address_resolution: None,
+            sender_address_evidence: None,
+            sent_representing_smtp_address: None,
+            sent_representing_address_resolution: None,
+            sent_representing_address_evidence: None,
+            received_by_smtp_address: None,
+            received_by_address_resolution: None,
+            received_by_address_evidence: None,
+            received_representing_smtp_address: None,
+            received_representing_address_resolution: None,
+            received_representing_address_evidence: None,
             sent_at: None,
             received_at: None,
             created_at: None,

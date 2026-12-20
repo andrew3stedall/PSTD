@@ -125,9 +125,45 @@ raw_address
 address_type
 smtp_address
 resolution_status
+resolution_evidence
 ```
 
 A native `PidTagEmailAddress` value must not be labelled SMTP unless authoritative SMTP evidence exists. Complete records must preserve row alignment and must not combine evidence from separate parser executions.
+
+### Address resolution
+
+Each recipient row, and each message's sender, sent-representing, received-by and
+received-representing identity, gets an SMTP address only from evidence in the PST.
+`raw_address` and `address_type` (and the message's `*_email`, `sender_raw_address`
+and `*_address_type`) stay as stored: an Exchange X.500 address is never replaced.
+The SMTP address is chosen in this order:
+
+1. the stored SMTP property (`PidTagSmtpAddress`, or `PidTagSenderSmtpAddress` and
+   its sent-representing, received-by and received-representing counterparts);
+2. the stored native address when its stored address type is `SMTP`;
+3. a one-off EntryID ([MS-OXCDATA] 2.2.5.1) whose address type is `SMTP`.
+
+The upper-cased SearchKey is not an address source, and an address is never taken
+as SMTP because it contains `@`. The recipient fields are `smtp_address`,
+`resolution_status` and `resolution_evidence`; the message fields are
+`<role>_smtp_address`, `<role>_address_resolution` and `<role>_address_evidence`,
+absent when the message has no such identity. The classification is one of:
+
+| Classification | Meaning |
+|---|---|
+| `smtp_stored_directly` | rule 1 or 2 |
+| `smtp_derived_from_entryid` | rule 3 |
+| `native_exchange_address_only` | an `EX` native address, or an Address Book EntryID ([MS-OXCDATA] 2.2.5.2) X.500 DN, and no SMTP address in the PST: the Exchange directory holds it |
+| `native_address_only` | a native address of another or no stated type |
+| `external_directory_enrichment_required` | only an EntryID from another address-book provider |
+| `unresolved` | a named or referenced identity with no readable address |
+
+The evidence names the properties used, joined by `+`; an EntryID is named with
+its kind (`:one_off`, `:address_book`, `:unsupported_provider`, `:malformed` or
+`:unreadable`). A lower-precedence source naming a different SMTP address is listed
+after `; conflicting=`. An EntryID whose bytes do not match its provider's layout
+is malformed and resolves nothing. The RFC 822 profiles write the resolved SMTP
+sender in `From`, falling back to the stored address.
 
 ### Bodies
 

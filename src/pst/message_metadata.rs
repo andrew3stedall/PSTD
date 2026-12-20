@@ -1,5 +1,9 @@
 use crate::output::ids;
 use crate::output::metadata::MessageRecord;
+use crate::pst::address_resolution::{
+    resolve_message_identity, AddressResolution, MessageIdentity, RECEIVED_BY,
+    RECEIVED_REPRESENTING, SENDER, SENT_REPRESENTING,
+};
 use crate::pst::mapi::{
     PR_CLIENT_SUBMIT_TIME, PR_CONVERSATION_INDEX, PR_CONVERSATION_TOPIC, PR_CONVERSATION_TOPIC_A,
     PR_CREATION_TIME, PR_DELETE_AFTER_SUBMIT, PR_HASATTACH, PR_IMPORTANCE, PR_INTERNET_MESSAGE_ID,
@@ -42,7 +46,15 @@ pub fn message_from_properties(
     })
     .collect::<Vec<_>>();
 
-    let mut message = message_fields(run_id, pst_id, folder_key, folder_path, node_id, properties);
+    let mut message = message_fields(
+        run_id,
+        pst_id,
+        folder_key,
+        folder_path,
+        node_id,
+        properties,
+        None,
+    );
     message.metadata_status = if report_controls.is_empty() {
         "metadata_projected_without_report_controls".to_string()
     } else {
@@ -61,7 +73,25 @@ pub fn message_from_properties(
     message
 }
 
+/// One identity's resolution as its three record fields: SMTP address,
+/// classification and evidence.
+fn identity_fields(
+    properties: &PropertyContext,
+    identity: MessageIdentity,
+    charset: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    match resolve_message_identity(properties, identity, charset) {
+        Some(AddressResolution {
+            smtp_address,
+            status,
+            evidence,
+        }) => (smtp_address, Some(status.to_string()), Some(evidence)),
+        None => (None, None, None),
+    }
+}
+
 /// Extraction fills the final statuses once body and attachment results are known.
+/// `charset` decodes 8-bit strings inside EntryIDs and unselected properties.
 pub(crate) fn message_fields(
     run_id: &str,
     pst_id: &str,
@@ -69,7 +99,22 @@ pub(crate) fn message_fields(
     folder_path: &str,
     node_id: NodeId,
     properties: &PropertyContext,
+    charset: Option<&str>,
 ) -> MessageRecord {
+    let (sender_smtp_address, sender_address_resolution, sender_address_evidence) =
+        identity_fields(properties, SENDER, charset);
+    let (
+        sent_representing_smtp_address,
+        sent_representing_address_resolution,
+        sent_representing_address_evidence,
+    ) = identity_fields(properties, SENT_REPRESENTING, charset);
+    let (received_by_smtp_address, received_by_address_resolution, received_by_address_evidence) =
+        identity_fields(properties, RECEIVED_BY, charset);
+    let (
+        received_representing_smtp_address,
+        received_representing_address_resolution,
+        received_representing_address_evidence,
+    ) = identity_fields(properties, RECEIVED_REPRESENTING, charset);
     let message_identity = format!("node_{:x}", node_id.0);
     let subject = properties.first_string_value(&[PR_SUBJECT, PR_SUBJECT_A]);
     let message_class = properties.first_string_value(&[PR_MESSAGE_CLASS, PR_MESSAGE_CLASS_A]);
@@ -128,6 +173,18 @@ pub(crate) fn message_fields(
             PR_RECEIVED_REPRESENTING_ADDRTYPE,
             PR_RECEIVED_REPRESENTING_ADDRTYPE_A,
         ]),
+        sender_smtp_address,
+        sender_address_resolution,
+        sender_address_evidence,
+        sent_representing_smtp_address,
+        sent_representing_address_resolution,
+        sent_representing_address_evidence,
+        received_by_smtp_address,
+        received_by_address_resolution,
+        received_by_address_evidence,
+        received_representing_smtp_address,
+        received_representing_address_resolution,
+        received_representing_address_evidence,
         sent_at: properties.string_value(PR_CLIENT_SUBMIT_TIME),
         received_at: properties.string_value(PR_MESSAGE_DELIVERY_TIME),
         created_at: properties.string_value(PR_CREATION_TIME),
@@ -186,6 +243,18 @@ pub fn status_row(
         received_by_address_type: None,
         received_representing_email: None,
         received_representing_address_type: None,
+        sender_smtp_address: None,
+        sender_address_resolution: None,
+        sender_address_evidence: None,
+        sent_representing_smtp_address: None,
+        sent_representing_address_resolution: None,
+        sent_representing_address_evidence: None,
+        received_by_smtp_address: None,
+        received_by_address_resolution: None,
+        received_by_address_evidence: None,
+        received_representing_smtp_address: None,
+        received_representing_address_resolution: None,
+        received_representing_address_evidence: None,
         sent_at: None,
         received_at: None,
         created_at: None,

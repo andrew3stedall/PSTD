@@ -23,8 +23,8 @@
 //! - `unresolved`: the identity is named or referenced, but no address is
 //!   readable.
 
-use crate::pst::mapi::{decode_string8_with_status, utf16le_lossy};
-use crate::pst::property_context::{PropertyContext, UNRESOLVED_REFERENCE_STATUS};
+use crate::pst::mapi::{decode_string8_with_status, utf16le_lossy, MapiValue};
+use crate::pst::property_context::{PropertyContext, PropertyValue, UNRESOLVED_REFERENCE_STATUS};
 
 pub const SMTP_STORED_DIRECTLY: &str = "smtp_stored_directly";
 pub const SMTP_DERIVED_FROM_ENTRYID: &str = "smtp_derived_from_entryid";
@@ -316,6 +316,25 @@ pub const RECEIVED_REPRESENTING: MessageIdentity = MessageIdentity {
     entry_id: (0x0043, "PidTagReceivedRepresentingEntryId"),
 };
 
+const IDENTITIES: [MessageIdentity; 4] = [
+    SENDER,
+    SENT_REPRESENTING,
+    RECEIVED_BY,
+    RECEIVED_REPRESENTING,
+];
+
+/// Whether a property tag is identity evidence this module reads, so a
+/// projection that keeps only selected properties keeps it too.
+pub fn is_identity_evidence_tag(tag: u32) -> bool {
+    let id = (tag >> 16) as u16;
+    let kind = tag & 0xffff;
+    IDENTITIES.iter().any(|identity| {
+        ((kind == PT_UNICODE || kind == PT_STRING8)
+            && (id == identity.name || id == identity.smtp_address.0))
+            || (kind == PT_BINARY && id == identity.entry_id.0)
+    })
+}
+
 /// Resolve a message-level identity from the message's Property Context.
 pub fn resolve_message_identity(
     properties: &PropertyContext,
@@ -329,12 +348,10 @@ pub fn resolve_message_identity(
         let (id, name) = identity.entry_id;
         properties
             .value((u32::from(id) << 16) | PT_BINARY)
-            .map(|value| {
-                if value.status == UNRESOLVED_REFERENCE_STATUS {
-                    ParsedEntryId::Unreadable
-                } else {
-                    parse_entry_id(&value.raw, charset)
-                }
+            .map(|value| match (&value.decoded, value.status.as_str()) {
+                (_, UNRESOLVED_REFERENCE_STATUS) => ParsedEntryId::Unreadable,
+                (Some(MapiValue::Binary(bytes)), _) => parse_entry_id(bytes, charset),
+                _ => parse_entry_id(&value.raw, charset),
             })
             .map(|parsed| (parsed, name))
     };
@@ -347,8 +364,9 @@ pub fn resolve_message_identity(
     })
 }
 
-/// A string property read from its stored bytes, Unicode first. Empty, unreadable
-/// or odd-length Unicode values are absent.
+/// A string property, Unicode first: its decoded value when the context has
+/// one, else its stored bytes. Empty, unreadable or odd-length Unicode values
+/// are absent.
 fn context_string(properties: &PropertyContext, id: u16, charset: Option<&str>) -> Option<String> {
     let base = u32::from(id) << 16;
     let readable = |tag| {
@@ -356,13 +374,19 @@ fn context_string(properties: &PropertyContext, id: u16, charset: Option<&str>) 
             .value(tag)
             .filter(|value| value.status != UNRESOLVED_REFERENCE_STATUS)
     };
+    let decoded = |value: &PropertyValue| match &value.decoded {
+        Some(MapiValue::String(text)) => Some(text.clone()),
+        _ => None,
+    };
     let text = if let Some(value) = readable(base | PT_UNICODE) {
-        if value.raw.len() % 2 != 0 {
-            return None;
+        match decoded(value) {
+            Some(text) => text,
+            None if !value.raw.len().is_multiple_of(2) => return None,
+            None => utf16le_lossy(&value.raw, true),
         }
-        utf16le_lossy(&value.raw, true)
     } else {
-        decode_string8_with_status(&readable(base | PT_STRING8)?.raw, charset).0
+        let value = readable(base | PT_STRING8)?;
+        decoded(value).unwrap_or_else(|| decode_string8_with_status(&value.raw, charset).0)
     };
     clean(text)
 }
@@ -485,13 +509,9 @@ mod tests {
         }
     }
 
-    fn resolution(sources: &IdentitySources) -> (Option<&str>, &str, String) {
+    fn resolution(sources: &IdentitySources) -> (Option<String>, &'static str, String) {
         let resolved = resolve(sources).unwrap();
-        (
-            resolved.smtp_address.map(|value| &*value.leak()),
-            resolved.status,
-            resolved.evidence,
-        )
+        (resolved.smtp_address, resolved.status, resolved.evidence)
     }
 
     #[test]
@@ -503,7 +523,7 @@ mod tests {
         assert_eq!(
             resolution(&identity),
             (
-                Some("ann@example.test"),
+                Some("ann@example.test".to_string()),
                 SMTP_STORED_DIRECTLY,
                 "PidTagSmtpAddress".into()
             )
@@ -515,7 +535,7 @@ mod tests {
         assert_eq!(
             resolution(&identity),
             (
-                Some("ann@example.test"),
+                Some("ann@example.test".to_string()),
                 SMTP_STORED_DIRECTLY,
                 "PidTagEmailAddress+PidTagAddressType".into()
             )
@@ -529,7 +549,7 @@ mod tests {
         assert_eq!(
             resolution(&identity),
             (
-                Some("ann@example.test"),
+                Some("ann@example.test".to_string()),
                 SMTP_DERIVED_FROM_ENTRYID,
                 "PidTagEntryId:one_off".into()
             )

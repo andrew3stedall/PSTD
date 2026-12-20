@@ -2,6 +2,22 @@
 
 _Last reviewed: 15 December 2026._
 
+## Addresses say how they were resolved (#606)
+
+`pstd extract` now resolves each recipient's and each message identity's SMTP
+address from evidence in the PST only: a stored SMTP property, a native address
+whose type is `SMTP`, or a one-off EntryID. Recipient rows keep the stored native
+address and type, so an Exchange recipient keeps its X.500 address in
+`raw_address` beside `smtp_address`; before, the SMTP address replaced it.
+Recipients gain `resolution_evidence`, and `resolution_status` uses the new
+classifications (`smtp_stored_directly`, `smtp_derived_from_entryid`,
+`native_exchange_address_only`, `native_address_only`,
+`external_directory_enrichment_required`, `unresolved`). Messages gain
+`<role>_smtp_address`, `<role>_address_resolution` and `<role>_address_evidence`
+for the sender, sent-representing, received-by and received-representing
+identities. EML and mbox `From` use the resolved SMTP sender, so an Exchange
+sender is no longer written as an X.500 DN when the PST stores its SMTP address.
+
 ## Named properties keep their identity across PSTs (#602)
 
 Named properties use IDs from `0x8000` up that each PST assigns differently. `pstd
