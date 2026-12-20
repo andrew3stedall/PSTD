@@ -144,6 +144,12 @@ impl HeapOnNode {
         hnid: u32,
         base_offset: u64,
     ) -> Option<&'a [u8]> {
+        // An HNID whose low five bits are not NID_TYPE_HID is a subnode NID
+        // ([MS-PST] 2.3.3.2). Reading it as a heap index would return an
+        // unrelated allocation instead of leaving it for subnode resolution.
+        if hnid & 0x1f != 0 {
+            return None;
+        }
         self.allocation_by_hid(buf, hnid, base_offset).ok()
     }
 }
@@ -230,6 +236,20 @@ mod tests {
             heap.allocation_by_hid(&heap_bytes, 0x40, 0).unwrap(),
             b"value"
         );
+    }
+
+    #[test]
+    fn a_subnode_nid_is_never_read_as_a_heap_allocation() {
+        let heap_bytes = sample_heap();
+        let heap = HeapOnNode::parse(&heap_bytes, 0).unwrap();
+        assert_eq!(
+            heap.try_allocation_by_hnid(&heap_bytes, 0x40, 0),
+            Some(&b"value"[..])
+        );
+        // 0x3f and 0x5f are subnode NIDs whose index bits equal the HIDs
+        // 0x20 and 0x40; they must stay unresolved here.
+        assert_eq!(heap.try_allocation_by_hnid(&heap_bytes, 0x3f, 0), None);
+        assert_eq!(heap.try_allocation_by_hnid(&heap_bytes, 0x5f, 0), None);
     }
 
     #[test]

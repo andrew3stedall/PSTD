@@ -30,6 +30,8 @@ const PID_TAG_NAMEID_STREAM_STRING: u32 = 0x0004_0102;
 const FIRST_NAMED_PROPERTY_ID: u32 = 0x8000;
 /// Local IDs run from 0x8000 to 0xfffe, so no map holds more entries.
 const MAX_ENTRIES: usize = 0x7fff;
+/// wGuid values 3 to 0x7fff index the GUID stream.
+const MAX_STREAM_GUIDS: usize = 0x7fff - 3 + 1;
 
 pub const PS_MAPI: &str = "00020328-0000-0000-c000-000000000046";
 pub const PS_PUBLIC_STRINGS: &str = "00020329-0000-0000-c000-000000000046";
@@ -64,14 +66,14 @@ pub struct NamedPropertyKey {
 impl NamedPropertyKey {
     pub fn lid(property_set: &str, lid: u32) -> Self {
         Self {
-            property_set: Some(property_set.to_string()),
+            property_set: Some(property_set.to_ascii_lowercase()),
             kind: NamedKind::Lid(lid),
         }
     }
 
     pub fn name(property_set: &str, name: &str) -> Self {
         Self {
-            property_set: Some(property_set.to_string()),
+            property_set: Some(property_set.to_ascii_lowercase()),
             kind: NamedKind::Name(name.to_string()),
         }
     }
@@ -232,10 +234,13 @@ impl NameToIdMap {
         if entries.len() / 8 > MAX_ENTRIES {
             return Self::malformed("entry_stream_too_large");
         }
+        // A 15-bit wGuid addresses at most this many stream GUIDs; the rest
+        // are unreachable and never decoded.
         let guid_list: Vec<String> = guids
             .as_chunks::<16>()
             .0
             .iter()
+            .take(MAX_STREAM_GUIDS)
             .map(|chunk| guid_string(*chunk))
             .collect();
         let names = StringStream::new(strings);

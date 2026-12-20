@@ -67,8 +67,9 @@ fn typed_fields(
     let property_id = (value.tag >> 16) as u16;
     record.property_id = Some(format!("0x{property_id:04x}"));
     record.property_type = Some(PropertyType::from_tag(value.tag).name());
-    record.property_name = property_def(value.tag).map(|def| def.name.to_string());
-    if NameToIdMap::is_named_property_id(property_id) {
+    if !NameToIdMap::is_named_property_id(property_id) {
+        record.property_name = property_def(value.tag).map(|def| def.name.to_string());
+    } else {
         let resolution = names.resolve(property_id);
         let mut named = NamedPropertyEvidence {
             status: resolution.status().to_string(),
