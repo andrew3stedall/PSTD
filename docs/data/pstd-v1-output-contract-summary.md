@@ -173,7 +173,7 @@ Value shapes by `kind`:
 | `string` | text; covers both String8 (decoded with the message's code page) and Unicode |
 | `time` | `{"filetime": <ticks>, "utc": "<RFC 3339>" or null after year 9999}` |
 | `guid` | registry form, e.g. `"00062008-0000-0000-c000-000000000046"` |
-| `binary` | `{"size_bytes": n}`; the bytes are in `raw_bytes_hex` |
+| `binary` | `{"size_bytes": n}`; the bytes are in `raw_bytes_hex`, which holds only the first 64 KiB of a larger value |
 | `object` | `{"nid": n}` plus `size_bytes` when an 8-byte descriptor was read |
 | `multiple_<kind>` | array in source order; `multiple_binary` elements are hex |
 
