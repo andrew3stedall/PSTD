@@ -124,6 +124,14 @@ fn an_exchange_only_identity_is_not_given_an_smtp_address() {
             message["sent_representing_address_resolution"],
             "native_exchange_address_only"
         );
+        // The EntryID's X.500 DN is the only native address stored, so it
+        // is kept as the identity's native address.
+        assert_eq!(message["sent_representing_address_type"], "EX");
+        assert!(message["sent_representing_email"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .starts_with("/o="));
     }
     // A received-by identity whose PST holds only an X.500 address.
     let smtp_senders: Vec<&Value> = messages
@@ -157,5 +165,27 @@ fn rfc822_output_uses_the_resolved_smtp_sender() {
             .expect("a From header");
         assert!(from.contains("tallison@mitre.org"), "{from}");
         assert!(!from.contains("/O=EXCHANGELABS"), "{from}");
+    }
+}
+
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+#[test]
+fn msg_recipients_keep_the_native_address_with_its_own_type() {
+    let members = extract("tika-various-body-types.pst", "msg");
+    let msgs: Vec<&Vec<u8>> = members
+        .iter()
+        .filter(|(path, _)| path.ends_with(".msg"))
+        .map(|(_, bytes)| bytes)
+        .collect();
+    assert!(!msgs.is_empty());
+    let (dn, smtp) = (utf16("/o=ExchangeLabs/"), utf16("tallison@mitre.org"));
+    for msg in msgs {
+        // PidTagEmailAddress holds the recipient's X.500 DN beside its EX
+        // type, and PidTagSmtpAddress holds the SMTP address.
+        assert!(msg.windows(dn.len()).any(|window| window == dn));
+        assert!(msg.windows(smtp.len()).any(|window| window == smtp));
     }
 }

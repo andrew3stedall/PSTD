@@ -88,13 +88,24 @@ pub fn recipients_from_tc(
                 .map(|value| (value, "PidTagAddressType")),
             entry_id: entry_id.map(|value| (value, "PidTagEntryId")),
         });
-        let (smtp_address, resolution_status, resolution_evidence) = match resolution {
+        let (smtp_address, resolution_status, resolution_evidence, named) = match resolution {
             Some(resolution) => (
                 resolution.smtp_address,
                 resolution.status.to_string(),
                 Some(resolution.evidence),
+                resolution.entry_id_native_address,
             ),
-            None => (None, "unresolved".to_string(), Some("none".to_string())),
+            None => (
+                None,
+                "unresolved".to_string(),
+                Some("none".to_string()),
+                None,
+            ),
+        };
+        // With no stored native address, the one the EntryID names is kept.
+        let (raw_address, address_type) = match (raw_address, named) {
+            (None, Some((address, kind))) => (Some(address), address_type.or(Some(kind))),
+            (raw_address, _) => (raw_address, address_type),
         };
         records.push(RecipientRecord {
             message_key: message_key.to_string(),

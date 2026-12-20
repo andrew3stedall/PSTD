@@ -1683,6 +1683,7 @@ fn recover_embedded_message(
         folder_path,
         crate::pst::primitives::NodeId(candidate.data_nid as u64),
         &candidate.property_report.context,
+        selected_charset,
     );
     let header = header_projection::project(
         &candidate.embedded_message_key,

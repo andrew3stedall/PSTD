@@ -493,15 +493,23 @@ fn build_msg(
         {
             add_unicode_property(&mut document, storage, &mut properties, 0x3001, value);
         }
-        if let Some(value) = recipient.address_type.as_deref() {
+        // PidTagAddressType and PidTagEmailAddress are written as a pair: the
+        // stored native address with its type, or else the SMTP address as SMTP.
+        let (address_type, address) = match recipient.raw_address.as_deref() {
+            Some(raw) => (recipient.address_type.as_deref(), Some(raw)),
+            None => (
+                recipient.smtp_address.as_ref().map(|_| "SMTP"),
+                recipient.smtp_address.as_deref(),
+            ),
+        };
+        if let Some(value) = address_type {
             add_unicode_property(&mut document, storage, &mut properties, 0x3002, value);
         }
-        if let Some(value) = recipient
-            .smtp_address
-            .as_deref()
-            .or(recipient.raw_address.as_deref())
-        {
+        if let Some(value) = address {
             add_unicode_property(&mut document, storage, &mut properties, 0x3003, value);
+        }
+        if let Some(value) = recipient.smtp_address.as_deref() {
+            add_unicode_property(&mut document, storage, &mut properties, 0x39FE, value);
         }
         document.add_stream(
             storage,

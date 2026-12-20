@@ -174,6 +174,10 @@ pub struct AddressResolution {
     /// The properties used, joined by `+`. A lower-precedence source that names
     /// a different SMTP address is listed after `; conflicting=`.
     pub evidence: String,
+    /// A native address and its type named only by an EntryID, for an
+    /// identity whose PST stores no native address property: the X.500 DN of
+    /// an Address Book EntryID (`EX`), or a one-off EntryID's own address.
+    pub entry_id_native_address: Option<(String, String)>,
 }
 
 /// Resolve one identity. `None` means the identity is absent: no name and no
@@ -231,6 +235,7 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
             smtp_address: Some(address.clone()),
             status,
             evidence,
+            entry_id_native_address: entry_id_native(sources),
         });
     }
 
@@ -239,6 +244,7 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
             smtp_address: None,
             status,
             evidence,
+            entry_id_native_address: entry_id_native(sources),
         })
     };
     if let Some((_, email)) = &sources.email_address {
@@ -275,6 +281,27 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
         return native(UNRESOLVED, "none".to_string());
     }
     None
+}
+
+/// The native address an EntryID names, when no native address is stored.
+fn entry_id_native(sources: &IdentitySources) -> Option<(String, String)> {
+    if sources.email_address.is_some() {
+        return None;
+    }
+    match &sources.entry_id {
+        Some((ParsedEntryId::AddressBook { x500_dn, .. }, _)) => {
+            Some((x500_dn.clone(), "EX".to_string()))
+        }
+        Some((
+            ParsedEntryId::OneOff {
+                address_type,
+                email_address,
+                ..
+            },
+            _,
+        )) => Some((clean(email_address.clone())?, clean(address_type.clone())?)),
+        _ => None,
+    }
 }
 
 /// The message-level identities and their [MS-OXOMSG] properties.
@@ -594,6 +621,11 @@ mod tests {
                 NATIVE_EXCHANGE_ADDRESS_ONLY,
                 "PidTagEntryId:address_book".into()
             )
+        );
+        // The DN is kept: the EntryID is the only place the PST stores it.
+        assert_eq!(
+            resolve(&identity).unwrap().entry_id_native_address,
+            Some(("/O=ORG/CN=ANN".to_string(), "EX".to_string()))
         );
 
         let mut identity = sources();

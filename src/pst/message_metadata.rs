@@ -31,6 +31,7 @@ pub fn message_from_properties(
     folder_path: &str,
     node_id: NodeId,
     properties: &PropertyContext,
+    charset: Option<&str>,
 ) -> MessageRecord {
     let report_controls = [
         ("read_receipt", PR_READ_RECEIPT_REQUESTED),
@@ -53,7 +54,7 @@ pub fn message_from_properties(
         folder_path,
         node_id,
         properties,
-        None,
+        charset,
     );
     message.metadata_status = if report_controls.is_empty() {
         "metadata_projected_without_report_controls".to_string()
@@ -75,18 +76,46 @@ pub fn message_from_properties(
 
 /// One identity's resolution as its three record fields: SMTP address,
 /// classification and evidence.
+type IdentityFields = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<(String, String)>,
+);
+
 fn identity_fields(
     properties: &PropertyContext,
     identity: MessageIdentity,
     charset: Option<&str>,
-) -> (Option<String>, Option<String>, Option<String>) {
+) -> IdentityFields {
     match resolve_message_identity(properties, identity, charset) {
         Some(AddressResolution {
             smtp_address,
             status,
             evidence,
-        }) => (smtp_address, Some(status.to_string()), Some(evidence)),
-        None => (None, None, None),
+            entry_id_native_address,
+        }) => (
+            smtp_address,
+            Some(status.to_string()),
+            Some(evidence),
+            entry_id_native_address,
+        ),
+        None => (None, None, None, None),
+    }
+}
+
+/// Fill an identity's empty native address and type from the address its
+/// EntryID names. A stored native address is never replaced.
+fn fill_native(
+    address: &mut Option<String>,
+    address_type: &mut Option<String>,
+    named: Option<(String, String)>,
+) {
+    if let (None, Some((value, kind))) = (address.as_ref(), named) {
+        *address = Some(value);
+        if address_type.is_none() {
+            *address_type = Some(kind);
+        }
     }
 }
 
@@ -101,19 +130,25 @@ pub(crate) fn message_fields(
     properties: &PropertyContext,
     charset: Option<&str>,
 ) -> MessageRecord {
-    let (sender_smtp_address, sender_address_resolution, sender_address_evidence) =
+    let (sender_smtp_address, sender_address_resolution, sender_address_evidence, sender_native) =
         identity_fields(properties, SENDER, charset);
     let (
         sent_representing_smtp_address,
         sent_representing_address_resolution,
         sent_representing_address_evidence,
+        sent_representing_native,
     ) = identity_fields(properties, SENT_REPRESENTING, charset);
-    let (received_by_smtp_address, received_by_address_resolution, received_by_address_evidence) =
-        identity_fields(properties, RECEIVED_BY, charset);
+    let (
+        received_by_smtp_address,
+        received_by_address_resolution,
+        received_by_address_evidence,
+        received_by_native,
+    ) = identity_fields(properties, RECEIVED_BY, charset);
     let (
         received_representing_smtp_address,
         received_representing_address_resolution,
         received_representing_address_evidence,
+        received_representing_native,
     ) = identity_fields(properties, RECEIVED_REPRESENTING, charset);
     let message_identity = format!("node_{:x}", node_id.0);
     let subject = properties.first_string_value(&[PR_SUBJECT, PR_SUBJECT_A]);
@@ -138,7 +173,7 @@ pub(crate) fn message_fields(
 
     let sender_email =
         properties.first_string_value(&[PR_SENDER_EMAIL_ADDRESS, PR_SENDER_EMAIL_ADDRESS_A]);
-    MessageRecord {
+    let mut message = MessageRecord {
         run_id: run_id.to_string(),
         pst_id: pst_id.to_string(),
         folder_key: folder_key.to_string(),
@@ -213,7 +248,31 @@ pub(crate) fn message_fields(
         body_status: String::new(),
         attachment_status: String::new(),
         extraction_status: String::new(),
+    };
+    fill_native(
+        &mut message.sender_raw_address,
+        &mut message.sender_address_type,
+        sender_native.clone(),
+    );
+    if message.sender_email.is_none() {
+        message.sender_email = message.sender_raw_address.clone();
     }
+    fill_native(
+        &mut message.sent_representing_email,
+        &mut message.sent_representing_address_type,
+        sent_representing_native,
+    );
+    fill_native(
+        &mut message.received_by_email,
+        &mut message.received_by_address_type,
+        received_by_native,
+    );
+    fill_native(
+        &mut message.received_representing_email,
+        &mut message.received_representing_address_type,
+        received_representing_native,
+    );
+    message
 }
 
 pub fn status_row(
@@ -333,6 +392,7 @@ mod tests {
             "/Inbox",
             NodeId(42),
             &properties,
+            None,
         );
 
         assert_eq!(
@@ -382,6 +442,7 @@ mod tests {
             "/Inbox",
             NodeId(42),
             &properties,
+            None,
         );
 
         assert_eq!(message.subject.as_deref(), Some("Re: Alias"));
@@ -489,6 +550,7 @@ mod tests {
             "/Inbox",
             NodeId(42),
             &PropertyContext::from_values(values),
+            None,
         );
 
         assert_eq!(message.sent_at.as_deref(), Some("filetime:1"));

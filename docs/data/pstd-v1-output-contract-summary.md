@@ -136,6 +136,9 @@ Each recipient row, and each message's sender, sent-representing, received-by an
 received-representing identity, gets an SMTP address only from evidence in the PST.
 `raw_address` and `address_type` (and the message's `*_email`, `sender_raw_address`
 and `*_address_type`) stay as stored: an Exchange X.500 address is never replaced.
+When an identity stores no native address, the one its EntryID names fills them:
+an Address Book EntryID's X.500 DN with type `EX`, or a one-off EntryID's address
+and type; the evidence then names the EntryID.
 The SMTP address is chosen in this order:
 
 1. the stored SMTP property (`PidTagSmtpAddress`, or `PidTagSenderSmtpAddress` and
@@ -163,7 +166,12 @@ its kind (`:one_off`, `:address_book`, `:unsupported_provider`, `:malformed` or
 `:unreadable`). A lower-precedence source naming a different SMTP address is listed
 after `; conflicting=`. An EntryID whose bytes do not match its provider's layout
 is malformed and resolves nothing. The RFC 822 profiles write the resolved SMTP
-sender in `From`, falling back to the stored address.
+sender in `From`, falling back to the stored address. The MSG profile writes a
+recipient's `PidTagAddressType` and `PidTagEmailAddress` as the stored pair (or
+`SMTP` with the SMTP address when no native address exists) and the resolved
+address as `PidTagSmtpAddress`. A recipient row whose address or address-type cell
+cannot be read is not written, like any other unreadable recipient cell; an
+unreadable EntryID cell is recorded as `PidTagEntryId:unreadable` evidence.
 
 ### Bodies
 
