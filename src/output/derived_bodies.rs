@@ -1,0 +1,727 @@
+//! Outlook-style body representations with provenance (#607).
+//!
+//! Outlook exposes a plain-text, HTML and RTF body for a message even when the
+//! PST stores only some of them. For each message and each representation this
+//! module says whether the PST stores it (`source`), whether PSTD can derive it
+//! from a stored body by a named transformation (`derived`), or neither
+//! (`unavailable`). Derived bodies are separate records and payloads: they never
+//! replace a source body, and RFC 822 output keeps using source bodies only.
+//!
+//! Transformations are deterministic and lossy by nature:
+//!
+//! - `html_to_text_v1`: text from HTML;
+//! - `rtf_to_text_v1`: text from RTF that does not encapsulate HTML;
+//! - `rtf_fromhtml_to_html_v1`: the HTML an RTF body encapsulates (`\fromhtml1`);
+//! - `rtf_fromhtml_to_text_v1`: text from that encapsulated HTML.
+//!
+//! Nothing is derived from bytes that do not decode under a supported rule:
+//! HTML without a known charset that is not UTF-8, RTF that fails validation,
+//! or encrypted bodies.
+
+use std::collections::BTreeMap;
+
+use encoding_rs::Encoding;
+
+use crate::output::ids;
+use crate::pst::messages::BodyPayload;
+use crate::pst::rtf;
+
+/// The largest derived body PSTD writes, in bytes.
+const MAX_DERIVED_BYTES: usize = 16 * 1024 * 1024;
+
+pub const SOURCE_BODY_PRESENT: &str = "SOURCE_BODY_PRESENT";
+pub const DERIVED_REPRESENTATION_AVAILABLE: &str = "DERIVED_REPRESENTATION_AVAILABLE";
+pub const SOURCE_BODY_MISS: &str = "SOURCE_BODY_MISS";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BodyRepresentationRecord {
+    pub message_key: String,
+    /// `text`, `html` or `rtf`.
+    pub representation: String,
+    /// `source`, `derived` or `unavailable`.
+    pub origin: String,
+    /// `SOURCE_BODY_PRESENT`, `DERIVED_REPRESENTATION_AVAILABLE` or
+    /// `SOURCE_BODY_MISS`.
+    pub coverage: String,
+    /// The source body's key, or the derived body's own key.
+    pub body_key: Option<String>,
+    /// For a derived body: the source body it was computed from.
+    pub source_body_key: Option<String>,
+    pub source_sha256: Option<String>,
+    pub transformation: Option<String>,
+    pub archive_path: Option<String>,
+    pub encoding: Option<String>,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    /// `source_extracted`, `derived_lossy`, or `not_derived; reason=…`.
+    pub status: String,
+}
+
+/// A derived body payload, written at its record's `archive_path`.
+pub struct DerivedPayload {
+    pub archive_path: String,
+    pub bytes: Vec<u8>,
+}
+
+const REPRESENTATIONS: [&str; 3] = ["text", "html", "rtf"];
+
+/// Representation records for every message, in message then
+/// representation order, and the derived payloads they name.
+pub fn body_representations<'k>(
+    message_keys: impl IntoIterator<Item = &'k str>,
+    payloads: &[BodyPayload],
+) -> (Vec<BodyRepresentationRecord>, Vec<DerivedPayload>) {
+    // The first extracted, non-empty source body of each type, per message.
+    let mut sources: BTreeMap<(&str, &str), &BodyPayload> = BTreeMap::new();
+    let mut encrypted: BTreeMap<&str, bool> = BTreeMap::new();
+    for payload in payloads {
+        let record = &payload.record;
+        if record.body_type.starts_with("encrypted") {
+            encrypted.insert(record.message_key.as_str(), true);
+        }
+        if record.status == "extracted" && !payload.bytes.is_empty() {
+            sources
+                .entry((record.message_key.as_str(), record.body_type.as_str()))
+                .or_insert(payload);
+        }
+    }
+    let mut records = Vec::new();
+    let mut derived_payloads = Vec::new();
+    for key in message_keys {
+        let source = |kind: &str| sources.get(&(key, kind)).copied();
+        let is_encrypted = encrypted.contains_key(key);
+        for representation in REPRESENTATIONS {
+            if let Some(payload) = source(representation) {
+                records.push(source_record(key, representation, payload));
+                continue;
+            }
+            let derived = derive(representation, source("html"), source("rtf"));
+            match derived {
+                Ok((input, transformation, bytes)) => {
+                    let extension = if representation == "html" {
+                        "html"
+                    } else {
+                        "txt"
+                    };
+                    let archive_path = format!("bodies/derived/{key}.{transformation}.{extension}");
+                    let sha256 = crate::sha256::hex(&bytes);
+                    records.push(BodyRepresentationRecord {
+                        message_key: key.to_string(),
+                        representation: representation.to_string(),
+                        origin: "derived".to_string(),
+                        coverage: DERIVED_REPRESENTATION_AVAILABLE.to_string(),
+                        body_key: Some(ids::stable_id(
+                            "derived_body",
+                            &[key, representation, transformation],
+                        )),
+                        source_body_key: Some(input.record.body_key.clone()),
+                        source_sha256: Some(input.record.sha256.clone()),
+                        transformation: Some(transformation.to_string()),
+                        archive_path: Some(archive_path.clone()),
+                        encoding: Some("utf-8".to_string()),
+                        size_bytes: bytes.len() as u64,
+                        sha256: Some(sha256),
+                        status: "derived_lossy".to_string(),
+                    });
+                    derived_payloads.push(DerivedPayload {
+                        archive_path,
+                        bytes,
+                    });
+                }
+                Err(reason) => {
+                    let reason = if is_encrypted && reason == "no_source_body" {
+                        "encrypted_source"
+                    } else {
+                        reason
+                    };
+                    records.push(BodyRepresentationRecord {
+                        message_key: key.to_string(),
+                        representation: representation.to_string(),
+                        origin: "unavailable".to_string(),
+                        coverage: SOURCE_BODY_MISS.to_string(),
+                        body_key: None,
+                        source_body_key: None,
+                        source_sha256: None,
+                        transformation: None,
+                        archive_path: None,
+                        encoding: None,
+                        size_bytes: 0,
+                        sha256: None,
+                        status: format!("not_derived; reason={reason}"),
+                    });
+                }
+            }
+        }
+    }
+    (records, derived_payloads)
+}
+
+fn source_record(
+    key: &str,
+    representation: &str,
+    payload: &BodyPayload,
+) -> BodyRepresentationRecord {
+    let record = &payload.record;
+    BodyRepresentationRecord {
+        message_key: key.to_string(),
+        representation: representation.to_string(),
+        origin: "source".to_string(),
+        coverage: SOURCE_BODY_PRESENT.to_string(),
+        body_key: Some(record.body_key.clone()),
+        source_body_key: None,
+        source_sha256: None,
+        transformation: None,
+        archive_path: Some(record.archive_path.clone()),
+        encoding: record.encoding.clone(),
+        size_bytes: record.size_bytes,
+        sha256: Some(record.sha256.clone()),
+        status: "source_extracted".to_string(),
+    }
+}
+
+type Derivation<'a> = Result<(&'a BodyPayload, &'static str, Vec<u8>), &'static str>;
+
+/// A missing representation from the stored HTML or RTF body.
+fn derive<'a>(
+    representation: &str,
+    html: Option<&'a BodyPayload>,
+    rtf: Option<&'a BodyPayload>,
+) -> Derivation<'a> {
+    let bounded = |text: String| -> Result<Vec<u8>, &'static str> {
+        let bytes = text.into_bytes();
+        if bytes.is_empty() {
+            Err("derived_body_empty")
+        } else if bytes.len() > MAX_DERIVED_BYTES {
+            Err("derived_body_too_large")
+        } else {
+            Ok(bytes)
+        }
+    };
+    match representation {
+        "text" => {
+            if let Some(html) = html {
+                let text = html_to_text(&decode_html(&html.bytes)?);
+                return Ok((html, "html_to_text_v1", bounded(text)?));
+            }
+            let rtf = rtf.ok_or("no_source_body")?;
+            let validation = rtf::validate(&rtf.bytes);
+            let decoded = validation.decoded.ok_or("rtf_invalid")?;
+            match validation.recovered_html {
+                Some(html) => Ok((
+                    rtf,
+                    "rtf_fromhtml_to_text_v1",
+                    bounded(html_to_text(&html))?,
+                )),
+                None => Ok((rtf, "rtf_to_text_v1", bounded(rtf_to_text(&decoded)?)?)),
+            }
+        }
+        "html" => {
+            let rtf = rtf.ok_or("no_source_body")?;
+            let validation = rtf::validate(&rtf.bytes);
+            if validation.decoded.is_none() {
+                return Err("rtf_invalid");
+            }
+            let html = validation
+                .recovered_html
+                .ok_or("rtf_not_html_encapsulated")?;
+            Ok((rtf, "rtf_fromhtml_to_html_v1", bounded(html)?))
+        }
+        _ => Err("rtf_derivation_unsupported"),
+    }
+}
+
+/// HTML bytes as text: by a BOM, else by a declared `charset=`, else as
+/// UTF-8 when the bytes are valid UTF-8. Anything else is not guessed.
+fn decode_html(bytes: &[u8]) -> Result<String, &'static str> {
+    if let Some((encoding, bom)) = Encoding::for_bom(bytes) {
+        let (text, malformed) = encoding.decode_without_bom_handling(&bytes[bom..]);
+        return if malformed {
+            Err("html_undecodable")
+        } else {
+            Ok(text.into_owned())
+        };
+    }
+    let head = &bytes[..bytes.len().min(4096)];
+    let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+    if let Some(label) = head.split("charset=").nth(1).map(|rest| {
+        rest.trim_start_matches(['"', '\''])
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }) {
+        let encoding = Encoding::for_label(label.as_bytes()).ok_or("html_charset_unsupported")?;
+        let (text, malformed) = encoding.decode_without_bom_handling(bytes);
+        return if malformed {
+            Err("html_undecodable")
+        } else {
+            Ok(text.into_owned())
+        };
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| "html_charset_unknown")
+}
+
+const BLOCK_TAGS: [&str; 17] = [
+    "p",
+    "div",
+    "br",
+    "li",
+    "tr",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "table",
+    "ul",
+    "ol",
+    "blockquote",
+    "hr",
+    "pre",
+];
+const SKIPPED_TAGS: [&str; 5] = ["script", "style", "head", "title", "xml"];
+
+/// Text from HTML: tags removed, `script`, `style`, `head`, `title` and
+/// `xml` content dropped, block elements as line breaks, entities decoded,
+/// runs of white space collapsed, and lines joined with CRLF.
+pub fn html_to_text(html: &str) -> String {
+    let mut output = String::with_capacity(html.len() / 2);
+    let mut skipping: Option<String> = None;
+    let mut rest = html;
+    let mut pending_space = false;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("<!--") {
+            rest = after.find("-->").map_or("", |end| &after[end + 3..]);
+            continue;
+        }
+        if rest.starts_with('<') {
+            let end = rest.find('>').unwrap_or(rest.len() - 1);
+            let tag = &rest[1..end];
+            rest = &rest[end + 1..];
+            let closing = tag.starts_with('/');
+            let name: String = tag
+                .trim_start_matches('/')
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == ':')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if let Some(skipped) = &skipping {
+                if closing && name == *skipped {
+                    skipping = None;
+                }
+                continue;
+            }
+            if !closing && SKIPPED_TAGS.contains(&name.as_str()) && !tag.ends_with('/') {
+                skipping = Some(name);
+                continue;
+            }
+            if BLOCK_TAGS.contains(&name.as_str()) {
+                output.push('\n');
+                pending_space = false;
+            } else if matches!(name.as_str(), "td" | "th") && !closing {
+                pending_space = true;
+            }
+            continue;
+        }
+        let end = rest.find('<').unwrap_or(rest.len());
+        let (text, after) = rest.split_at(end);
+        rest = after;
+        if skipping.is_some() {
+            continue;
+        }
+        for character in decode_entities(text).chars() {
+            if character.is_whitespace() && character != '\u{a0}' {
+                pending_space = true;
+                continue;
+            }
+            if pending_space && !output.is_empty() && !output.ends_with('\n') {
+                output.push(' ');
+            }
+            pending_space = false;
+            output.push(if character == '\u{a0}' {
+                ' '
+            } else {
+                character
+            });
+        }
+    }
+    normalize_lines(&output)
+}
+
+fn decode_entities(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        output.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+            output.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{a0}'),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|dec| dec.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(character) => {
+                output.push(character);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                output.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Trim each line, keep at most one blank line between paragraphs, and join
+/// with CRLF.
+fn normalize_lines(text: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in text.split('\n').map(str::trim) {
+        if line.is_empty() && lines.last().is_none_or(|last| last.is_empty()) {
+            continue;
+        }
+        lines.push(line);
+    }
+    while lines.last().is_some_and(|last| last.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\r\n")
+}
+
+/// RTF destinations whose content is not body text.
+const SKIPPED_DESTINATIONS: [&str; 24] = [
+    "fonttbl",
+    "colortbl",
+    "stylesheet",
+    "info",
+    "pict",
+    "object",
+    "header",
+    "headerl",
+    "headerr",
+    "headerf",
+    "footer",
+    "footerl",
+    "footerr",
+    "footerf",
+    "listtable",
+    "listoverridetable",
+    "rsidtbl",
+    "generator",
+    "xmlnstbl",
+    "themedata",
+    "colorschememapping",
+    "latentstyles",
+    "datastore",
+    "fldinst",
+];
+
+#[derive(Clone, Copy)]
+struct Group {
+    skip: bool,
+    unicode_skip: u32,
+}
+
+/// Text from RTF: body text with `\par` and `\line` as line breaks, `\'hh`
+/// bytes in the document's `\ansicpg` code page, `\uN` characters, and
+/// non-text destinations dropped. Malformed RTF is an error.
+pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
+    let mut encoding = encoding_rs::WINDOWS_1252;
+    let mut output = String::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut stack = vec![Group {
+        skip: false,
+        unicode_skip: 1,
+    }];
+    let mut to_skip = 0u32;
+    let mut index = 0;
+    let flush = |pending: &mut Vec<u8>, output: &mut String, encoding: &'static Encoding| {
+        if !pending.is_empty() {
+            output.push_str(&encoding.decode_without_bom_handling(pending).0);
+            pending.clear();
+        }
+    };
+    while index < input.len() {
+        let byte = input[index];
+        match byte {
+            b'{' => {
+                let group = *stack.last().ok_or("rtf_groups")?;
+                stack.push(group);
+                to_skip = 0;
+                index += 1;
+            }
+            b'}' => {
+                stack.pop();
+                if stack.is_empty() {
+                    return Err("rtf_groups");
+                }
+                to_skip = 0;
+                index += 1;
+            }
+            b'\\' => {
+                let (word, number, next) = rtf::read_control(input, index).ok_or("rtf_control")?;
+                index = next;
+                let group = stack.last_mut().ok_or("rtf_groups")?;
+                if word == "hex" {
+                    if to_skip > 0 {
+                        to_skip -= 1;
+                    } else if !group.skip {
+                        pending.push(
+                            u8::try_from(number.ok_or("rtf_control")?)
+                                .map_err(|_| "rtf_control")?,
+                        );
+                    }
+                    continue;
+                }
+                flush(&mut pending, &mut output, encoding);
+                match word.as_str() {
+                    "*" => group.skip = true,
+                    "ansicpg" => {
+                        let page = number.ok_or("rtf_control")?;
+                        encoding = code_page(page).ok_or("rtf_code_page_unsupported")?;
+                    }
+                    "uc" => group.unicode_skip = u32::try_from(number.unwrap_or(1)).unwrap_or(1),
+                    "u" if !group.skip => {
+                        let value = number.ok_or("rtf_control")?;
+                        let unit = if value < 0 { value + 65536 } else { value };
+                        output.push(char::from_u32(unit as u32).unwrap_or('\u{fffd}'));
+                        to_skip = group.unicode_skip;
+                    }
+                    "par" | "line" | "sect" | "page" if !group.skip => output.push('\n'),
+                    "row" if !group.skip => output.push('\n'),
+                    "cell" | "tab" if !group.skip => output.push('\t'),
+                    "~" if !group.skip => output.push(' '),
+                    "_" if !group.skip => output.push('-'),
+                    "{" | "}" | "\\" if !group.skip => output.push_str(&word),
+                    destination if SKIPPED_DESTINATIONS.contains(&destination) => group.skip = true,
+                    _ => {}
+                }
+            }
+            b'\r' | b'\n' => index += 1,
+            _ => {
+                index += 1;
+                if to_skip > 0 {
+                    to_skip -= 1;
+                    continue;
+                }
+                if !stack.last().ok_or("rtf_groups")?.skip {
+                    flush(&mut pending, &mut output, encoding);
+                    output.push(byte as char);
+                }
+            }
+        }
+    }
+    flush(&mut pending, &mut output, encoding);
+    if stack.len() != 1 {
+        return Err("rtf_groups");
+    }
+    Ok(normalize_lines(&output))
+}
+
+/// The encoding of a Windows code page PSTD can decode.
+fn code_page(page: i32) -> Option<&'static Encoding> {
+    let label = match page {
+        65001 => "utf-8",
+        874 => "windows-874",
+        932 => "shift_jis",
+        936 => "gbk",
+        949 => "euc-kr",
+        950 => "big5",
+        1250..=1258 => return Encoding::for_label(format!("windows-{page}").as_bytes()),
+        _ => return None,
+    };
+    Encoding::for_label(label.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pst::messages::body_payload;
+
+    #[test]
+    fn html_becomes_text_without_markup_scripts_or_entities() {
+        let html = "<html><head><title>T</title><style>p{}</style></head><body>\
+            <p>Hello&nbsp;<b>world</b> &amp; you</p><!-- note --><div>Line&#33;<br>Next</div>\
+            <script>alert(1)</script><table><tr><td>a</td><td>b</td></tr></table></body></html>";
+        assert_eq!(
+            html_to_text(html),
+            "Hello world & you\r\n\r\nLine!\r\nNext\r\n\r\na b"
+        );
+    }
+
+    #[test]
+    fn rtf_becomes_text_in_its_code_page() {
+        let rtf = br"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0 Arial;}}{\*\generator x;}Caf\'e9 ok\par\uc1\u8364?5{\field{\*\fldinst HYPERLINK}{\fldrslt link}}\line end}";
+        assert_eq!(rtf_to_text(rtf).unwrap(), "Café ok\r\n€5link\r\nend");
+        assert_eq!(rtf_to_text(br"{\rtf1 a}}"), Err("rtf_groups"));
+        assert_eq!(
+            rtf_to_text(br"{\rtf1\ansicpg1234 a}"),
+            Err("rtf_code_page_unsupported")
+        );
+    }
+
+    fn by_representation(
+        records: &[BodyRepresentationRecord],
+        key: &str,
+    ) -> Vec<(String, String, Option<String>)> {
+        records
+            .iter()
+            .filter(|record| record.message_key == key)
+            .map(|record| {
+                (
+                    record.representation.clone(),
+                    record.coverage.clone(),
+                    record.transformation.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_message_gets_source_derived_or_missing_representations() {
+        let html = body_payload(
+            "html-only",
+            "html",
+            b"<html><head><meta charset=\"utf-8\"></head><body><p>Hi</p></body></html>".to_vec(),
+            None,
+        );
+        let rtf = body_payload(
+            "rtf-only",
+            "rtf",
+            br"{\rtf1\ansi Plain\par text}".to_vec(),
+            None,
+        );
+        let encapsulated = body_payload(
+            "rtf-html",
+            "rtf",
+            br"{\rtf1\ansi\fromhtml1{\*\htmltag <p>}Wrapped{\*\htmltag </p>}}".to_vec(),
+            None,
+        );
+        let text = body_payload("text-only", "text", b"Only text".to_vec(), Some("utf-8"));
+        let undecodable = body_payload("latin", "html", b"<p>caf\xe9</p>".to_vec(), None);
+        let messages = ["html-only", "rtf-only", "rtf-html", "text-only", "latin"];
+        let payloads = [html, rtf, encapsulated, text, undecodable];
+        let (records, derived) = body_representations(messages, &payloads);
+        let some = |value: &str| Some(value.to_string());
+        let row = |representation: &str, coverage: &str, transformation: Option<String>| {
+            (
+                representation.to_string(),
+                coverage.to_string(),
+                transformation,
+            )
+        };
+        assert_eq!(
+            by_representation(&records, "html-only"),
+            [
+                row(
+                    "text",
+                    DERIVED_REPRESENTATION_AVAILABLE,
+                    some("html_to_text_v1")
+                ),
+                row("html", SOURCE_BODY_PRESENT, None),
+                row("rtf", SOURCE_BODY_MISS, None),
+            ]
+        );
+        assert_eq!(
+            by_representation(&records, "rtf-only"),
+            [
+                row(
+                    "text",
+                    DERIVED_REPRESENTATION_AVAILABLE,
+                    some("rtf_to_text_v1")
+                ),
+                row("html", SOURCE_BODY_MISS, None),
+                row("rtf", SOURCE_BODY_PRESENT, None),
+            ]
+        );
+        assert_eq!(
+            by_representation(&records, "rtf-html"),
+            [
+                row(
+                    "text",
+                    DERIVED_REPRESENTATION_AVAILABLE,
+                    some("rtf_fromhtml_to_text_v1")
+                ),
+                row(
+                    "html",
+                    DERIVED_REPRESENTATION_AVAILABLE,
+                    some("rtf_fromhtml_to_html_v1")
+                ),
+                row("rtf", SOURCE_BODY_PRESENT, None),
+            ]
+        );
+        assert_eq!(
+            by_representation(&records, "text-only"),
+            [
+                row("text", SOURCE_BODY_PRESENT, None),
+                row("html", SOURCE_BODY_MISS, None),
+                row("rtf", SOURCE_BODY_MISS, None),
+            ]
+        );
+        // HTML with no declared charset that is not UTF-8 is not guessed.
+        let latin = records
+            .iter()
+            .find(|record| record.message_key == "latin" && record.representation == "text")
+            .unwrap();
+        assert_eq!(latin.status, "not_derived; reason=html_charset_unknown");
+        let rtf_html = records
+            .iter()
+            .find(|record| record.message_key == "rtf-only" && record.representation == "html")
+            .unwrap();
+        assert_eq!(
+            rtf_html.status,
+            "not_derived; reason=rtf_not_html_encapsulated"
+        );
+
+        let texts: BTreeMap<&str, &str> = derived
+            .iter()
+            .map(|payload| {
+                (
+                    payload.archive_path.as_str(),
+                    std::str::from_utf8(&payload.bytes).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(texts["bodies/derived/html-only.html_to_text_v1.txt"], "Hi");
+        assert_eq!(
+            texts["bodies/derived/rtf-only.rtf_to_text_v1.txt"],
+            "Plain\r\ntext"
+        );
+        assert_eq!(
+            texts["bodies/derived/rtf-html.rtf_fromhtml_to_html_v1.html"],
+            "<p>Wrapped</p>"
+        );
+        // Derived records name their input and are deterministic.
+        let derived_text = records
+            .iter()
+            .find(|record| record.message_key == "html-only" && record.representation == "text")
+            .unwrap();
+        assert_eq!(
+            derived_text.source_body_key,
+            Some(payloads[0].record.body_key.clone())
+        );
+        assert_eq!(
+            derived_text.source_sha256,
+            Some(payloads[0].record.sha256.clone())
+        );
+        assert_eq!(body_representations(messages, &payloads).0, records);
+    }
+}
