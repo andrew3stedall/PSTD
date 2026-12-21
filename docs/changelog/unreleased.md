@@ -25,6 +25,20 @@ malformed. A malformed control escape makes RTF invalid. Uncompressed RTF is acc
 any CRC, as [MS-OXRTFCP] says readers ignore it. An escaped brace or `\binN` data in RTF
 no longer counts as a group. The stored body bytes in `bodies/` are unchanged.
 
+## Deleted Items from the store, and reconciled folder counts (#604)
+
+Deleted Items is now the folder the message store names as its wastebasket, checked
+against the store's own UID, instead of a folder name, so localized names such as
+`Éléments supprimés` are found. That folder has `folder_role: "deleted_items"`, and
+its subtree and normal messages in it have `visibility: "deleted"` in `items.jsonl`.
+Unless `--include-deleted` is set they route as `filtered_deleted` and named output
+profiles such as EML and mbox no longer write them, matching readpst without `-D`
+for English mailboxes; canonical records are unchanged.
+Folders now report `item_count_unread`, `item_count_associated`, `has_subfolders` and
+a decoded `child_folder_count`, and `item_routing_counts.jsonl` adds
+`associated_item_count`, `deleted_item_count` and a `count_status` that compares
+decoded items with each folder's own counts.
+
 ## The search gateway answers requests in parallel (#704)
 
 `search-index/api/server.py` answers up to 128 requests at once instead of one, so a slow search no
