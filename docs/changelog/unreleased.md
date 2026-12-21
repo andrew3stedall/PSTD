@@ -2,6 +2,16 @@
 
 _Last reviewed: 15 December 2026._
 
+## Block volume settings measured, and a plan to split the search index
+
+On Snowpark Container Services, raising a 20 GiB block volume from the default 3,000 to 10,000
+IOPS gave 3.9 times the cold search throughput at 16 clients. It did not change single-client
+or warm queries. Raising throughput cut the 4.6 GB index copy from 35 s to 12 s. See
+[block volume settings](../operations/search-index-spcs-speed.md#block-volume-settings).
+[A proposed plan](../operations/search-index-split-plan.md) covers serving one index from
+several services. In a local check, three merged splits returned the same hits as one index
+for all 380 test queries.
+
 ## Search measured on Snowpark Container Services
 
 The 1M-message index stored in a Snowflake stage has been served by `mail-index` on Snowpark

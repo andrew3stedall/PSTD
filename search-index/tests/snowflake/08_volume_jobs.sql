@@ -1,6 +1,7 @@
 -- Block volume comparison: four jobs, one per node, run at the same time (volume.sh).
--- Replace PSTD_REVISION_PLACEHOLDER with the commit the image was built from. Afterwards drop
--- the MAIL_INDEX_VOL_* jobs, which stops their volume charges, and set MAX_NODES back to 1.
+-- Replace PSTD_REVISION_PLACEHOLDER with the commit the image was built from. Afterwards
+-- drop the MAIL_INDEX_VOL_* jobs with FORCE, which deletes their volumes and stops the charges,
+-- and set MAX_NODES back to 1.
 USE SCHEMA MAIL_SEARCH.IDX;
 ALTER COMPUTE POOL PSTD_SEARCH_POOL SET MAX_NODES = 4;
 
@@ -123,9 +124,9 @@ spec:
     blockConfig: {iops: 10000, throughput: 2000}
 $$;
 
--- Four default volumes, packs dealt over them.
+-- Three default volumes (the most one service may have), packs dealt over them.
 EXECUTE JOB SERVICE IN COMPUTE POOL PSTD_SEARCH_POOL
-  NAME = MAIL_INDEX_VOL_FOUR
+  NAME = MAIL_INDEX_VOL_THREE
   ASYNC = TRUE
   FROM SPECIFICATION $$
 spec:
@@ -136,8 +137,8 @@ spec:
     env:
       MANIFEST: a1e7be629b40a89d4a527b84d11d8c66c6feb2775b0bb581958a72652ee3980f
       PSTD_REVISION: PSTD_REVISION_PLACEHOLDER
-      RUN: vol-four
-      SPREAD: /data,/data1,/data2,/data3
+      RUN: vol-three
+      SPREAD: /data,/data1,/data2
     resources:
       requests: {cpu: 4, memory: 16Gi}
       limits: {cpu: 4.5, memory: 20Gi}
@@ -147,7 +148,6 @@ spec:
     - {name: data, mountPath: /data}
     - {name: data1, mountPath: /data1}
     - {name: data2, mountPath: /data2}
-    - {name: data3, mountPath: /data3}
   volumes:
   - name: index
     source: stage
@@ -168,9 +168,6 @@ spec:
     source: block
     size: 20Gi
   - name: data2
-    source: block
-    size: 20Gi
-  - name: data3
     source: block
     size: 20Gi
 $$;

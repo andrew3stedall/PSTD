@@ -71,6 +71,38 @@ with 16 threads, checks every pack's length and SHA-256 against the manifest, an
 copies so the first queries read storage. The 4,581,699,220 bytes of 184 packs took 34.9 s to a
 block volume and 36.0 s to node-local disk (about 125 MiB/s); a single-threaded copy took 193 s.
 
+## Block volume settings
+
+Four jobs ran the same test at the same time, each on its own CPU_X64_M node with new 20 GiB
+volumes: `hydrate.py`, `volume_probe.py`, then `service_load.py` in the same container
+(`08_volume_jobs.sql`, `volume.sh`, revision 63dada0, one run each). All 38,000 measured
+requests returned the expected page.
+
+| Volume | Copy 4.58 GB | 4 KiB reads/s, 1 / 16 / 64 threads | Sequential MiB/s |
+|---|---:|---:|---:|
+| Default: 3,000 IOPS, 125 MiB/s | 35.4 s | 1,733 / 3,532 / 3,036 | 137 |
+| 3,000 IOPS, 750 MiB/s | 12.5 s | 1,723 / 3,532 / 3,036 | 741 |
+| 10,000 IOPS, 2,000 MiB/s | 11.9 s | 1,731 / 12,045 / 10,351 | 1,638 |
+| Three default volumes, packs spread by symlink | 12.3 s | 1,730 / 10,728 / 9,273 | 421 |
+
+| Cold, p50 / p95 ms, requests/s | 1 client | 4 clients | 16 clients | 64 clients |
+|---|---:|---:|---:|---:|
+| Default | 11.3 / 209, 22.1 | 17.9 / 520, 36.0 | 47.6 / 2,166, 35.0 | 158 / 8,625, 30.3 |
+| 750 MiB/s | 12.7 / 246, 18.4 | 18.8 / 524, 36.8 | 46.2 / 2,204, 34.0 | 159 / 8,605, 30.0 |
+| 10,000 IOPS | 13.4 / 250, 18.2 | 12.9 / 251, 61.2 | 17.3 / 382, 135.3 | 56.4 / 1,955, 116.7 |
+| Three volumes | 12.1 / 212, 21.6 | 13.0 / 247, 65.6 | 19.1 / 486, 122.8 | 63.5 / 2,262, 105.4 |
+
+* Concurrent cold queries are limited by IOPS. At 16 clients, 10,000 IOPS gave 3.9 times the
+  default's throughput and cut p95 from 2.2 s to 0.38 s. Raising throughput alone did nothing.
+* One cold query is limited by latency. It reads one page at a time at about 0.57 ms each on
+  every volume, so no setting helps. Issuing a query's reads in parallel would need a code change.
+* Warm queries do not touch the volume: 139 to 150 requests/s at one client and 376 to 395 at
+  16, on every volume.
+* The copy is limited by the default volume's 125 MiB/s. Above that it reached about
+  350 MiB/s, and more volume throughput did not help further.
+* Three default volumes nearly match one 10,000 IOPS volume here, but three is the most one
+  service may have, so raising the settings of one volume is simpler and goes further.
+
 ## Setup
 
 Run on 20 and 21 December 2026 in the trial account described in
@@ -114,6 +146,7 @@ hits per query of the `bench.py` mix, in mix order. Results are written under
 
 One index of 1M messages that fits in node memory once read. The 45M corpus would need roughly
 200 GB of packs, more than a node's 100 GB disk, so it needs a block volume, and its cold reads
-would matter more. Block volume IOPS and throughput above the defaults, a GEN_X64_G2 pool, the
+would matter more. A GEN_X64_G2 pool, the
 REST gateway and authentication in front of the relay, a public endpoint, and credit cost were
-not measured.
+not measured. [Splitting the search index over services](search-index-split-plan.md) plans for
+larger corpora.
