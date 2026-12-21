@@ -621,13 +621,13 @@ class Service(Base):
         path.write_text(content)
         path.replace(self.tmp / name)
 
-    def connect(self, lease=60):
+    def connect(self, lease=60, *options):
         # Keep the Unix socket path under the OS limit even in a deep checkout.
         directory = tempfile.TemporaryDirectory(prefix="mail-index-")
         self.addCleanup(directory.cleanup)
         path = Path(directory.name) / "socket"
         process = subprocess.Popen([EXE, "serve", "--root", self.root, "--state",
-                                    self.tmp, "--socket", path, "--lease-seconds", str(lease)])
+                                    self.tmp, "--socket", path, "--lease-seconds", str(lease), *options])
         self.addCleanup(process.wait, timeout=10)
         self.addCleanup(process.terminate)
         client = socket.socket(socket.AF_UNIX)
@@ -714,6 +714,66 @@ class Service(Base):
         time.sleep(1.05)
         self.assertEqual(expiring("next", token="reader")["error"]["code"], "cursor_expired")
 
+    def test_read_budget(self):
+        # Each pair of words in the phrase is common, but the phrase never occurs, so its
+        # positions are read in every message.
+        pick = random.Random(1)
+        body = " ".join(pick.choice(["alpha beta", "beta alpha"]) + " gamma" * pick.randrange(1, 40)
+                        for _ in range(60000))
+        sha = self.build(self.export(self.spec([[message(f"m{i}", 1, body=[body]) for i in range(12)]])))
+        self.publish("policy.json", json.dumps({
+            "epoch": 1, "source_watermark": 1, "expires_unix": int(time.time()) + 120,
+            "grants": {"reader": ["t1"]}, "deleted": []}))
+        self.publish("current", sha)
+        query = {"body": {"phrase": "alpha beta alpha"}}
+        page = self.connect()("search", token="reader", query=query)["page"]
+        self.assertEqual(page["hits"], [])
+        self.assertGreater(page["stats"]["bytes"], 1 << 20)
+        tight = self.connect(60, "--read-budget-mib", "1")
+        self.assertEqual(tight("search", token="reader", query=query)["error"]["code"], "budget_exhausted")
+        self.assertIn("page", tight("search", token="reader", query={"scopes": ["t1"], "limit": 1}))
+
+    def test_read_ahead(self):
+        # Every delta adds parts, so searches have many parts to read ahead.
+        pick = random.Random(5)
+        words = "alpha beta gamma delta epsilon zeta".split()
+        sha = None
+        for run in range(24):
+            mail = [message(f"m{run}-{i}", seq=run + 1, scope=pick.choice(["t1", "t2"]),
+                            sent=pick.choice([None, pick.randrange(10**15)]),
+                            subject=" ".join(pick.choices(words, k=4)),
+                            body=[" ".join(pick.choices(words[:run % 7 or 1], k=300)) + f" only{run}"])
+                    for i in range(6)]
+            sha = self.build(self.export(self.spec([mail], sha, watermark=run + 1, run=f"r{run}")))
+        self.assertGreaterEqual(len(self.manifest(sha)["packs"]), 24)
+        self.publish("policy.json", json.dumps({
+            "epoch": 1, "source_watermark": 24, "expires_unix": int(time.time()) + 120,
+            "grants": {"reader": ["t1"], "both": ["t1", "t2"]}, "deleted": [["t1", "m3-1"]]}))
+        self.publish("current", sha)
+        queries = [{"scopes": ["t1"]}, {"scopes": ["t1", "t2"], "limit": 2}, {"body": {"all": ["only20"]}},
+                   {"body": {"all": ["absent"]}}, {"subject": {"all": ["alpha"]}, "limit": 7},
+                   {"body": {"phrase": "gamma beta alpha"}, "limit": 3}, {"body": {"phrase": "beta absent"}},
+                   {"body": {"ordered": {"text": "alpha zeta", "max_extra_words": 3}}}]
+
+        def answers(*options):
+            # Extra threads work only while reads wait for storage.
+            for path in (p for p in self.root.rglob("*") if p.is_file()):
+                with path.open("rb") as f:
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            request, out = self.connect(60, *options), []
+            for token in ("reader", "both"):
+                for query in queries:
+                    out.append(request("search", token=token, query=query))
+                    while out[-1]["cursor"]:
+                        out.append(request("next", token=token))
+            return out
+
+        want = answers("--read-ahead", "0")
+        self.assertTrue(all("page" in a for a in want))
+        self.assertGreater(sum(len(a["page"]["hits"]) for a in want), 500)
+        for _ in range(3):
+            self.assertEqual(answers(), want)
+        self.assertEqual(answers("--read-ahead", "1"), want)
 
     def test_rest_and_mcp(self):
         sys.path.insert(0, str(HERE / "api"))

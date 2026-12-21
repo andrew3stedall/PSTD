@@ -10,7 +10,7 @@
 use crate::{
     bits::Fields,
     pack::{Finished, PAGE},
-    read::{damaged, next_pack_id, PackRef, PageCache, Reads},
+    read::{damaged, next_pack_id, read_at, PackRef, PageCache, Reads},
     store::Store,
     text::hash_bytes,
     Res,
@@ -18,7 +18,6 @@ use crate::{
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::FileExt,
     path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -324,7 +323,7 @@ impl RoutingPack {
             return Err(damaged());
         }
         let mut magic = [0; ROUTING_MAGIC.len()];
-        file.read_exact_at(&mut magic, 0)?;
+        read_at(&file, &mut magic, 0)?;
         reads.add(1, magic.len() as u64);
         if magic != *ROUTING_MAGIC {
             return Err("a routing pack has another format; build the index again".into());
@@ -333,7 +332,7 @@ impl RoutingPack {
         let pages = rest.div_ceil(PAGE as u64 + 4);
         let data_len = rest.checked_sub(pages * 4).ok_or_else(damaged)?;
         let mut footer = vec![0; want.footer_len as usize];
-        file.read_exact_at(&mut footer, rest)?;
+        read_at(&file, &mut footer, rest)?;
         reads.add(1, footer.len() as u64);
         if crc32fast::hash(&footer) != want.footer_crc {
             return Err(damaged());
@@ -396,8 +395,7 @@ impl RoutingPack {
             None => {
                 let pages = self.data_len.div_ceil(PAGE as u64) as usize;
                 let mut buf = vec![0; (pages - t * per).min(per) * 4];
-                self.file
-                    .read_exact_at(&mut buf, self.table_at + (t * PAGE) as u64)?;
+                read_at(&self.file, &mut buf, self.table_at + (t * PAGE) as u64)?;
                 if crc32fast::hash(&buf) != self.table_crcs[t] {
                     return Err(damaged());
                 }
@@ -422,7 +420,7 @@ impl RoutingPack {
             }
         }
         let mut buf = vec![0; len];
-        self.file.read_exact_at(&mut buf, start)?;
+        read_at(&self.file, &mut buf, start)?;
         if crc32fast::hash(&buf) != self.crc(page)? {
             return Err(damaged());
         }
@@ -435,6 +433,7 @@ impl RoutingPack {
 
     /// Returns a bitmask of the parts in this group (`0..self.parts`) that may contain `item`.
     pub fn may_have(&self, kind: FilterKind, item: &[u8], reads: &Reads) -> Res<u64> {
+        reads.check()?;
         let (base, buckets) = match kind {
             FilterKind::Word => (8u64, self.word_buckets),
             FilterKind::Facet => (

@@ -2,6 +2,15 @@
 
 _Last reviewed: 15 December 2026._
 
+## Searches read the index from disk in parallel (#700, #701)
+
+`mail-index serve` searches coming index parts on up to 32 extra threads while reads wait for
+storage. With a 15M-message index over four times larger than memory, cold p99 for one client fell
+from 1,314 to 106 ms, and 50 searches/s from a simulated network disk finished within one second
+after a short warm-up, but for one of 1,984. Results, read counts and warm speed do not change.
+`--read-ahead` sets the number of threads and `--read-budget-mib` the index bytes one search may
+read. See [search service load](../operations/search-service-load.md#searching-from-disk-with-read-ahead-700-701).
+
 ## Search measured on Snowpark Container Services
 
 The 1M-message index stored in a Snowflake stage has been served by `mail-index` on Snowpark
