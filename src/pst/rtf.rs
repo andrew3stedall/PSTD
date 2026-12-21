@@ -261,6 +261,8 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
         }
         match input[index] {
             b'{' => {
+                // The enclosing group is past its start once it holds a group.
+                stack.last_mut()?.group_start = false;
                 let mut state = *stack.last()?;
                 // A group inside a tag is not itself a tag.
                 state.ignorable = false;
@@ -315,11 +317,7 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     "u" if text => return None,
                     "{" | "}" | "\\" if text => output.push_str(&word),
                     // Nor is another control symbol.
-                    symbol
-                        if text
-                            && symbol != "*"
-                            && !symbol.starts_with(|c: char| c.is_ascii_alphabetic()) =>
-                    {
+                    symbol if text && !symbol.starts_with(|c: char| c.is_ascii_alphabetic()) => {
                         return None
                     }
                     destination if SKIP_DESTINATIONS.contains(&destination) => state.skip = true,
@@ -424,6 +422,8 @@ fn special_char(word: &str) -> Option<char> {
         "ltrmark" => '\u{200e}',
         "rtlmark" => '\u{200f}',
         "zwbo" => '\u{200b}',
+        // RTF 1.9.1's zero-width non-break: U+FEFF, as the table gives it,
+        // not the modern U+2060 word joiner.
         "zwnbo" => '\u{feff}',
         _ => return None,
     })
@@ -723,7 +723,13 @@ mod tests {
                 .as_deref(),
             Some("<b>a{b}c")
         );
-        // `\*` is not a destination mark inside a group.
+        // `\*` is not a destination mark inside a group, even after a
+        // nested group.
+        assert!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <p>}{{x}\\*\\foo y}}")
+                .recovered_html
+                .is_none()
+        );
         assert!(validate(
             b"{\\rtf1\\fromhtml1{\\*\\htmltag <p>}\\htmlrtf hidden\\*\\htmltag64 visible}"
         )
