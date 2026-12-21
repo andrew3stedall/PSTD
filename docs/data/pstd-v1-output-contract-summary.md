@@ -229,8 +229,10 @@ partial set of cells. That includes:
   the `dwRowID` its row-index entry gives;
 - a table whose columns are not laid out as [MS-PST] 2.3.4.4.1 requires: the
   4-byte row id and row version columns at offsets 0 and 4 with existence bits 0
-  and 1, and no two columns sharing bytes;
-- a row-matrix block, other than the last, that does not hold as many rows as fit;
+  and 1, no two columns sharing bytes, and columns listed in ascending tag order;
+- a row-matrix block, other than the last, that does not hold as many whole rows as
+  fit in its 8,176 (Unicode) or 8,180 (ANSI) bytes, or leaves 64 or more of them
+  unused;
 - a row matrix with rows the row index does not name, or that cannot be read even
   though the row index is empty.
 

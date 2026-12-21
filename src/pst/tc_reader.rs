@@ -155,6 +155,12 @@ pub fn read_table(
     // Some writers place columns where the specification does not; their
     // rows still read by tag, but their cells are not evidence.
     let layout_issue = check_column_layout(&tcinfo.columns).err();
+    // Unless another column is stored over them, a row's first four bytes are
+    // its dwRowID.
+    let row_id_stored = !tcinfo
+        .columns
+        .iter()
+        .any(|column| column.property_tag != PID_TAG_LTP_ROW_ID && column.data_offset < 4);
 
     let index = read_row_index(&heap, tcinfo.row_index_hid)?;
     let (matrix, unreadable) = match load_row_matrix(source, &heap, subnode_root, tcinfo.rows_hnid)
@@ -204,10 +210,11 @@ pub fn read_table(
             ))
         })?;
         // Every row starts with its dwRowID, which must match the row index.
-        // A short block or a gap would shift rows into the wrong slots. A
-        // table whose layout is not as specified may keep another column
-        // there; its rows are still read, but its cells are not evidence.
-        if bytes.get(0..4) != Some(&row_id.to_le_bytes()[..]) && structure_issue.is_none() {
+        // A short block or a gap would shift rows into the wrong slots. Only a
+        // layout that stores another column over those bytes skips the check;
+        // its rows are still read, but it has a structure issue, so its cells
+        // are not evidence.
+        if bytes.get(0..4) != Some(&row_id.to_le_bytes()[..]) && row_id_stored {
             return Err(parse_error(format!(
                 "table row {row_index} does not carry row id 0x{row_id:x}"
             )));
@@ -236,12 +243,21 @@ const PID_TAG_LTP_ROW_VER: u32 = 0x67f3_0003;
 /// [MS-PST] 2.3.4.4.1: rows fill each block's 8,176 bytes (Unicode) or 8,180
 /// bytes (ANSI), and the bytes after the last whole row are unused. A matrix
 /// stored in the heap is one allocation.
+///
+/// Rows of more than one block's bytes fit in no block.
 fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> Option<String> {
     let limit = if bid_width == 4 { 8180 } else { 8176 };
     let rows = limit / row_size;
     let (_, full) = matrix.split_last()?;
+    // The block, its trailer and its 64-byte alignment fill 8,192 bytes, so
+    // fewer than 64 bytes of it are unused.
     full.iter()
-        .position(|block| block.len() > limit || block.len() / row_size != rows)
+        .position(|block| {
+            rows == 0
+                || block.len() > limit
+                || block.len() + 64 <= limit
+                || block.len() / row_size != rows
+        })
         .map(|index| {
             format!(
                 "row matrix block {index} holds {} bytes, not {rows} rows",
@@ -268,6 +284,16 @@ fn check_column_layout(columns: &[TcColumnDescriptor]) -> Result<(), String> {
                 "table column 0x{tag:08x} is missing or not at its fixed place"
             ));
         }
+    }
+    // TCINFO lists its columns in ascending tag order ([MS-PST] 2.3.4.1).
+    if let Some(pair) = columns
+        .windows(2)
+        .find(|pair| pair[0].property_tag >= pair[1].property_tag)
+    {
+        return Err(format!(
+            "table columns 0x{:08x} and 0x{:08x} are out of tag order",
+            pair[0].property_tag, pair[1].property_tag
+        ));
     }
     let mut ranges = Vec::with_capacity(columns.len());
     for column in columns {
@@ -1035,14 +1061,29 @@ mod tests {
         )]);
         let error = read_table(fixture.source(), BlockId(0x10), None).unwrap_err();
         assert!(error.to_string().contains("does not carry row id 0x7"));
-        // A table laid out otherwise may keep another column there, so its
-        // row is read, but its cells are not evidence.
+        // Even when the index also skips a matrix row: rows have shifted.
         let fixture = Fixture::new(&[(
             0x10,
-            one_block_table(tcinfo(0x80), &[(7, 0)], row(8, 1, 0, 0x80)),
+            one_block_table(
+                ltp_tcinfo(0x80),
+                &[(7, 0), (9, 1)],
+                [ltp_row(7, 1), ltp_row(8, 2), ltp_row(9, 3)].concat(),
+            ),
+        )]);
+        let error = read_table(fixture.source(), BlockId(0x10), None).unwrap_err();
+        assert!(error.to_string().contains("does not carry row id 0x9"));
+        // A table that stores another column over the row id, as some
+        // writers do, has its row read, but its cells are not evidence.
+        let mut type_first = tcinfo(0x80);
+        let type_tag = TAG_TYPE.to_le_bytes();
+        let at = type_first.windows(4).position(|w| w == type_tag).unwrap();
+        type_first[at + 4..at + 6].copy_from_slice(&0u16.to_le_bytes());
+        let fixture = Fixture::new(&[(
+            0x10,
+            one_block_table(type_first, &[(7, 0)], row(2, 0, 0, 0x80)),
         )]);
         let table = read_table(fixture.source(), BlockId(0x10), None).unwrap();
-        assert_eq!(table.u32(&table.rows[0], TAG_TYPE), Some(1));
+        assert_eq!(table.u32(&table.rows[0], TAG_TYPE), Some(2));
         assert!(table.structure_issue.is_some());
 
         let mut repeated = tcinfo(0x80);
@@ -1082,29 +1123,31 @@ mod tests {
         };
         let row_id = descriptor(PID_TAG_LTP_ROW_ID, 0, 4, 0);
         let row_ver = descriptor(PID_TAG_LTP_ROW_VER, 4, 4, 1);
+        // In ascending tag order.
         let good = [
-            row_id.clone(),
-            row_ver.clone(),
             descriptor(TAG_TYPE, 8, 4, 2),
             descriptor(TAG_NAME, 12, 4, 3),
+            row_id.clone(),
+            row_ver.clone(),
         ];
         assert!(check_column_layout(&good).is_ok());
         for (bad, reason) in [
             (descriptor(TAG_TYPE, 10, 4, 4), "overlap"),
             (descriptor(TAG_TYPE, 0, 4, 4), "overlaps the row id"),
+            (descriptor(0x3002_001f, 8, 4, 2), "out of tag order"),
         ] {
             let mut columns = good.to_vec();
-            columns[2] = bad;
+            columns[0] = bad;
             let error = check_column_layout(&columns).unwrap_err().to_string();
             assert!(error.contains(reason), "{error}");
         }
         for (index, moved) in [
-            (0, descriptor(PID_TAG_LTP_ROW_ID, 8, 4, 0)),
-            (0, descriptor(PID_TAG_LTP_ROW_ID, 0, 4, 1)),
-            (1, descriptor(PID_TAG_LTP_ROW_VER, 4, 4, 0)),
-            (1, descriptor(PID_TAG_LTP_ROW_VER, 4, 2, 1)),
+            (2, descriptor(PID_TAG_LTP_ROW_ID, 16, 4, 0)),
+            (2, descriptor(PID_TAG_LTP_ROW_ID, 0, 4, 1)),
+            (3, descriptor(PID_TAG_LTP_ROW_VER, 4, 4, 0)),
+            (3, descriptor(PID_TAG_LTP_ROW_VER, 4, 2, 1)),
             // An ordinary column in the slot of a missing row version.
-            (1, descriptor(TAG_TYPE, 4, 4, 1)),
+            (3, descriptor(0x6800_0003, 4, 4, 1)),
         ] {
             let mut columns = good.to_vec();
             columns[index] = moved;
@@ -1131,7 +1174,8 @@ mod tests {
     }
 
     /// A `TcInfo` laid out as [MS-PST] 2.3.4.4.1 requires: the row id and
-    /// row version columns, then the type and name columns.
+    /// row version first in each row, then the type and name, with the
+    /// columns listed in tag order.
     fn ltp_tcinfo(rows_hnid: u32) -> Vec<u8> {
         let mut bytes = vec![0x7c, 4];
         for boundary in [16u16, 16, 16, 17] {
@@ -1141,10 +1185,10 @@ mod tests {
         bytes.extend(rows_hnid.to_le_bytes());
         bytes.extend(0u32.to_le_bytes());
         for (tag, offset, bit) in [
-            (PID_TAG_LTP_ROW_ID, 0u16, 0u8),
-            (PID_TAG_LTP_ROW_VER, 4, 1),
-            (TAG_TYPE, 8, 2),
+            (TAG_TYPE, 8u16, 2u8),
             (TAG_NAME, 12, 3),
+            (PID_TAG_LTP_ROW_ID, 0, 0),
+            (PID_TAG_LTP_ROW_VER, 4, 1),
         ] {
             bytes.extend(tag.to_le_bytes());
             bytes.extend(offset.to_le_bytes());
@@ -1220,6 +1264,11 @@ mod tests {
             Some("row matrix block 0 holds 8160 bytes, not 481 rows")
         );
         assert_eq!(short_matrix_block(&[vec![0; 8180], short], row, 4), None);
+        // Whole rows that leave 64 or more bytes unused do not fill 8,192.
+        assert!(short_matrix_block(&[vec![0; 63 * 128], vec![0; 128]], 128, 8).is_some());
+        assert!(short_matrix_block(&[vec![0; 8176], vec![0; 128]], 128, 8).is_none());
+        // A row longer than a block fits in none.
+        assert!(short_matrix_block(&[vec![0; 8176], vec![0; 9000]], 9000, 8).is_some());
     }
 
     #[test]
