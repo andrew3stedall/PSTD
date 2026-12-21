@@ -154,7 +154,16 @@ pub fn read_table(
 
     // Some writers place columns where the specification does not; their
     // rows still read by tag, but their cells are not evidence.
-    let layout_issue = check_column_layout(&tcinfo.columns).err();
+    let layout_issue = check_column_layout(&tcinfo.columns).err().or_else(|| {
+        // The cell existence bitmap holds one bit per column
+        // ([MS-PST] 2.3.4.1).
+        (row_size - bitmap_offset != bitmap_bytes).then(|| {
+            format!(
+                "row bitmap holds {} bytes, not {bitmap_bytes}",
+                row_size - bitmap_offset
+            )
+        })
+    });
     // Unless another column is stored over them, a row's first four bytes are
     // its dwRowID.
     let row_id_stored = !tcinfo
@@ -179,19 +188,28 @@ pub fn read_table(
     for block in &matrix {
         slots.extend(block.chunks_exact(row_size));
     }
-    let structure_issue = layout_issue
-        .or(unreadable)
-        // An unknown block width has already failed loading any subnode matrix.
-        .or_else(|| short_matrix_block(&matrix, row_size, source.reader.bid_width().ok()?))
-        .or_else(|| {
-            (slots.len() != index.len()).then(|| {
-                format!(
-                    "row index names {} of the {} matrix rows",
-                    index.len(),
-                    slots.len()
-                )
-            })
-        });
+    // An unknown block width has already failed loading any subnode matrix.
+    let block_issue = source
+        .reader
+        .bid_width()
+        .ok()
+        .and_then(|bid_width| short_matrix_block(&matrix, row_size, bid_width));
+    // A block that is not full shifts later rows into earlier slots, which
+    // only each row's stored dwRowID could reveal.
+    if let (Some(reason), false) = (&block_issue, row_id_stored) {
+        return Err(parse_error(format!(
+            "table rows cannot be placed without their row ids: {reason}"
+        )));
+    }
+    let structure_issue = layout_issue.or(unreadable).or(block_issue).or_else(|| {
+        (slots.len() != index.len()).then(|| {
+            format!(
+                "row index names {} of the {} matrix rows",
+                index.len(),
+                slots.len()
+            )
+        })
+    });
     let mut ordered = index;
     ordered.sort_by_key(|(_, row_index)| *row_index);
     let mut rows = Vec::with_capacity(ordered.len());
@@ -238,29 +256,35 @@ pub fn read_table(
 const PID_TAG_LTP_ROW_ID: u32 = 0x67f2_0003;
 const PID_TAG_LTP_ROW_VER: u32 = 0x67f3_0003;
 
-/// The first row-matrix block, other than the last, that does not hold as
-/// many whole rows as fit, which would shift later rows into earlier slots.
-/// [MS-PST] 2.3.4.4.1: rows fill each block's 8,176 bytes (Unicode) or 8,180
-/// bytes (ANSI), and the bytes after the last whole row are unused. A matrix
-/// stored in the heap is one allocation.
-///
-/// Rows of more than one block's bytes fit in no block.
+/// Why the row matrix's blocks cannot hold its rows in order: a block larger
+/// than a data block, rows larger than any block, or a block other than the
+/// last that does not hold as many whole rows as fit, which would shift later
+/// rows into earlier slots. [MS-PST] 2.3.4.4.1: rows fill each block's 8,176
+/// bytes (Unicode) or 8,180 bytes (ANSI), and the bytes after the last whole
+/// row are unused. A matrix stored in the heap is one allocation.
 fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> Option<String> {
     let limit = if bid_width == 4 { 8180 } else { 8176 };
+    if let Some(index) = matrix.iter().position(|block| block.len() > limit) {
+        return Some(format!(
+            "row matrix block {index} holds {} bytes, more than {limit}",
+            matrix[index].len()
+        ));
+    }
     let rows = limit / row_size;
+    if rows == 0 && !matrix.is_empty() {
+        return Some(format!(
+            "rows of {row_size} bytes fit in no {limit}-byte block"
+        ));
+    }
     let (_, full) = matrix.split_last()?;
-    // The block, its trailer and its 64-byte alignment fill 8,192 bytes, so
-    // fewer than 64 bytes of it are unused.
+    // Inferred from the block size: the block, its trailer and its 64-byte
+    // alignment fill 8,192 bytes, so a full block leaves fewer than 64 of its
+    // bytes unused.
     full.iter()
-        .position(|block| {
-            rows == 0
-                || block.len() > limit
-                || block.len() + 64 <= limit
-                || block.len() / row_size != rows
-        })
+        .position(|block| block.len() + 64 <= limit || block.len() / row_size != rows)
         .map(|index| {
             format!(
-                "row matrix block {index} holds {} bytes, not {rows} rows",
+                "row matrix block {index} holds {} bytes, not a full block of {rows} rows",
                 matrix[index].len()
             )
         })
@@ -1037,6 +1061,34 @@ mod tests {
     }
 
     #[test]
+    fn a_short_row_block_is_fatal_only_without_row_ids() {
+        let read = |tcinfo: Vec<u8>| {
+            let fixture = Fixture::new(&[
+                (0x10, one_block_table(tcinfo, &[(1, 0), (2, 1)], vec![0])),
+                (0x22, sl_leaf(&[(0x7f, 0x32)])),
+                (0x32, xblock(&[0x30, 0x34])),
+                // The first block holds one row of the hundreds that fit.
+                (0x30, row(1, 1, 0, 0x80)),
+                (0x34, row(2, 2, 0, 0x80)),
+            ]);
+            read_table(fixture.source(), BlockId(0x10), Some(BlockId(0x22)))
+        };
+        // Each row's dwRowID shows it is in its slot, so the rows are read.
+        let table = read(tcinfo(0x7f)).unwrap();
+        assert_eq!(table.rows.len(), 2);
+        assert!(table.structure_issue.is_some());
+        // With another column stored over the row id nothing shows that.
+        let mut type_first = tcinfo(0x7f);
+        let type_tag = TAG_TYPE.to_le_bytes();
+        let at = type_first.windows(4).position(|w| w == type_tag).unwrap();
+        type_first[at + 4..at + 6].copy_from_slice(&0u16.to_le_bytes());
+        let error = read(type_first).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("table rows cannot be placed without their row ids"));
+    }
+
+    #[test]
     fn returns_no_rows_when_the_index_points_outside_the_matrix() {
         let heap = heap_block(
             &first_header(),
@@ -1250,7 +1302,7 @@ mod tests {
         );
         assert_eq!(
             short_matrix_block(&[short.clone(), full.clone()], row, 8).as_deref(),
-            Some("row matrix block 0 holds 34 bytes, not 480 rows")
+            Some("row matrix block 0 holds 34 bytes, not a full block of 480 rows")
         );
         // The unused bytes after the last whole row may be stored, but no more.
         assert_eq!(
@@ -1261,11 +1313,26 @@ mod tests {
         // ANSI blocks hold 8,180 bytes.
         assert_eq!(
             short_matrix_block(&[full, short.clone()], row, 4).as_deref(),
-            Some("row matrix block 0 holds 8160 bytes, not 481 rows")
+            Some("row matrix block 0 holds 8160 bytes, not a full block of 481 rows")
         );
         assert_eq!(short_matrix_block(&[vec![0; 8180], short], row, 4), None);
         // Whole rows that leave 64 or more bytes unused do not fill 8,192.
         assert!(short_matrix_block(&[vec![0; 63 * 128], vec![0; 128]], 128, 8).is_some());
+        assert!(short_matrix_block(&[vec![0; 8112], vec![0; 128]], 128, 8).is_some());
+        assert!(short_matrix_block(&[vec![0; 8113], vec![0; 128]], 128, 8).is_none());
+        assert!(short_matrix_block(&[vec![0; 8116], vec![0; 128]], 128, 4).is_some());
+        assert!(short_matrix_block(&[vec![0; 8117], vec![0; 128]], 128, 4).is_none());
+        // No block, the last or only one included, holds more than a block's
+        // bytes, and rows larger than a block fit in none.
+        assert_eq!(
+            short_matrix_block(&[vec![0; 8177]], row, 8).as_deref(),
+            Some("row matrix block 0 holds 8177 bytes, more than 8176")
+        );
+        assert!(short_matrix_block(&[vec![0; 8176], vec![0; 8177]], row, 8).is_some());
+        assert_eq!(
+            short_matrix_block(&[vec![0; 100]], 9000, 8).as_deref(),
+            Some("rows of 9000 bytes fit in no 8176-byte block")
+        );
         assert!(short_matrix_block(&[vec![0; 8176], vec![0; 128]], 128, 8).is_none());
         // A row longer than a block fits in none.
         assert!(short_matrix_block(&[vec![0; 8176], vec![0; 9000]], 9000, 8).is_some());

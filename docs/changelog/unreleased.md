@@ -10,7 +10,8 @@ counts, or says why the table could not be read. A `table_cell` row is written f
 every set cell, decoded by its column's type, including columns PSTD does not use for
 `recipients.jsonl` or `attachments.jsonl`. Cells the table marks as not set get no
 row, and cells whose reference cannot be resolved say so. Recipient and attachment
-records are unchanged.
+records are unchanged, except that a table whose rows do not carry their row ids is no
+longer read.
 
 ## The search gateway answers requests in parallel (#704)
 
