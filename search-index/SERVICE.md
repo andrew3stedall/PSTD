@@ -63,6 +63,11 @@ threads, so that slow storage answers many reads at once. `--read-ahead N` limit
 to N extra threads (32 by default, 0 for none) and all searches together to 8 times as many.
 The threads stay idle while the page cache answers all reads. Results, read counts and budget
 errors do not depend on them.
+`--preload-mib N` (0 by default) reads the busiest sections of all packs into the page cache before
+the socket opens: first the directories (about 0.2 GB per million messages in the test corpus), then
+the word-pair lists (0.3 GB) and the most frequent word pairs (0.1 GB), each only if it fits as a whole. Choose it
+below the memory that the page cache can use. Without it, the first searches read these sections
+in small pieces. A generation published later is not preloaded.
 The listener supports up to 384 connections. `--lease-seconds` can shorten leases.
 
 ## Validation and benchmark

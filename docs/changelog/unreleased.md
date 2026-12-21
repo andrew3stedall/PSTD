@@ -2,6 +2,14 @@
 
 _Last reviewed: 15 December 2026._
 
+## 45M messages searched from disk on small nodes (#702)
+
+`mail-index serve` now reads far less from disk. It stops the kernel from reading ahead, keeps the
+parts of indexes with more than 8,192 parts open, and with `--preload-mib N` loads the busiest
+sections before it accepts searches. On a Snowflake node with 6 vCPU and 58 GiB, a 45M-message
+index (208 GB) on a block volume went from most searches over one second at 50 searches/s to all
+within 0.41 s. See [search service load](../operations/search-service-load.md#less-to-read-from-disk-702).
+
 ## 45M messages searched on one Snowflake node
 
 One 240 GiB node on Snowpark Container Services answered all 18,078 test searches over a
