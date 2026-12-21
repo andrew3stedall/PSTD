@@ -6,7 +6,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
-fn rows(input: &Path, name: &str) -> Vec<Value> {
+/// The rows of each named JSONL file, from one extraction.
+fn rows<const N: usize>(input: &Path, names: [&str; N]) -> [Vec<Value>; N] {
     let output = tempfile::tempdir().expect("output directory");
     let config = pstd::config::ExtractConfig {
         input: input.to_path_buf(),
@@ -22,19 +23,24 @@ fn rows(input: &Path, name: &str) -> Vec<Value> {
         readpst: Default::default(),
     };
     pstd::engine::runner::run_extract(config).expect("extraction succeeds");
-    let mut text = String::new();
+    let mut texts: [String; N] = std::array::from_fn(|_| String::new());
     for shard in std::fs::read_dir(output.path().join("archives")).expect("archives directory") {
         let shard = std::fs::File::open(shard.expect("entry").path()).expect("shard opens");
         for entry in tar::Archive::new(shard).entries().expect("tar entries") {
             let mut entry = entry.expect("tar entry");
-            if entry.path().expect("path").to_string_lossy() == name {
-                entry.read_to_string(&mut text).expect("utf-8 jsonl");
+            let path = entry.path().expect("path").to_string_lossy().into_owned();
+            if let Some(index) = names.iter().position(|name| *name == path) {
+                entry
+                    .read_to_string(&mut texts[index])
+                    .expect("utf-8 jsonl");
             }
         }
     }
-    text.lines()
-        .map(|line| serde_json::from_str(line).expect("json row"))
-        .collect()
+    texts.map(|text| {
+        text.lines()
+            .map(|line| serde_json::from_str(line).expect("json row"))
+            .collect()
+    })
 }
 
 #[test]
@@ -46,7 +52,15 @@ fn outlook_rtf_bodies_are_decoded() {
         let input = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/upstream")
             .join(fixture);
-        let decoded: Vec<Value> = rows(&input, "data/email_content.jsonl")
+        let [content, special, mime] = rows(
+            &input,
+            [
+                "data/email_content.jsonl",
+                "data/special_items.jsonl",
+                "data/mime_parts.jsonl",
+            ],
+        );
+        let decoded: Vec<Value> = content
             .iter()
             .flat_map(|message| message["bodies"].as_array().expect("bodies").clone())
             .filter(|body| body["body_type"] == "rtf")
@@ -60,7 +74,6 @@ fn outlook_rtf_bodies_are_decoded() {
                 "{fixture}: RTF body was not decoded"
             );
         }
-        let special = rows(&input, "data/special_items.jsonl");
         let rtf: Vec<&Value> = special
             .iter()
             .filter(|item| item["kind"] == "rtf_synthetic")
@@ -69,5 +82,20 @@ fn outlook_rtf_bodies_are_decoded() {
         assert!(rtf
             .iter()
             .all(|item| item["status"] == "synthetic_rtf_attachment_available"));
+        let parts: Vec<&Value> = mime
+            .iter()
+            .filter(|part| {
+                part["media_type"] == "application/rtf"
+                    && part["part_type"] != "synthetic_rtf_attachment"
+            })
+            .collect();
+        assert_eq!(parts.len(), bodies, "{fixture}");
+        assert!(
+            parts.iter().all(|part| part["authoritative"] == true
+                && part["status"]
+                    .as_str()
+                    .is_some_and(|status| status.starts_with("rtf_valid_lzfu"))),
+            "{fixture}: {parts:?}"
+        );
     }
 }

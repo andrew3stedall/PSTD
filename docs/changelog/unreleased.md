@@ -7,8 +7,12 @@ _Last reviewed: 15 December 2026._
 PSTD checked a compressed RTF body with the wrong CRC variant, so every body Outlook
 compressed was reported as `rtf_invalid_header_crc_size_or_budget`. It now uses the
 [MS-OXRTFCP] checksum: `email_content.jsonl` has the decoded RTF, `special_items.jsonl`
-and `mime_parts.jsonl` mark the RTF part available, and `pstd-rtf` and `pstd-eml` write
-it. Uncompressed RTF is accepted with either raw size, and an escaped brace in RTF text
+and `mime_parts.jsonl` mark the RTF part available, `pstd-rtf` writes the decoded RTF,
+and `pstd-eml` marks its RTF attachment available. The existing recovery of HTML from
+`\fromhtml1` RTF now also applies to compressed bodies, so a message with such a body and
+no HTML body gains a derived `text/html` part. A compressed body must end with its end
+marker at exactly its raw size. Uncompressed RTF is accepted with either raw size and
+any CRC, as [MS-OXRTFCP] says readers ignore it. An escaped brace or `\binN` data in RTF
 no longer counts as a group. The stored body bytes in `bodies/` are unchanged.
 
 ## The search gateway answers requests in parallel (#704)

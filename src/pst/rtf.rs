@@ -57,8 +57,9 @@ pub fn decompress_rtf(input: &[u8]) -> Option<Vec<u8>> {
     match magic {
         MELA_MAGIC => {
             // RAWSIZE is the content's size. Some producers, such as the one
-            // behind `sample.pst`, repeat COMPSIZE there, 12 bytes more.
-            if expected_crc != 0 || (raw_size != payload.len() && raw_size != compressed_size) {
+            // behind `sample.pst`, repeat COMPSIZE there, 12 bytes more. A
+            // reader ignores the CRC of uncompressed RTF ([MS-OXRTFCP] 2.2.3.1).
+            if raw_size != payload.len() && raw_size != compressed_size {
                 return None;
             }
             Some(payload.to_vec())
@@ -67,13 +68,14 @@ pub fn decompress_rtf(input: &[u8]) -> Option<Vec<u8>> {
             if checksum(payload) != expected_crc {
                 return None;
             }
-            let decoded = decompress_lzfu(payload, raw_size)?;
-            (decoded.len() == raw_size).then_some(decoded)
+            decompress_lzfu(payload, raw_size)
         }
         _ => None,
     }
 }
 
+/// The content up to the end marker, a dictionary reference to the current
+/// write position ([MS-OXRTFCP] 2.2.3.2). It must be exactly `raw_size` bytes.
 fn decompress_lzfu(input: &[u8], raw_size: usize) -> Option<Vec<u8>> {
     if raw_size > MAX_RTF_OUTPUT_BYTES || INITIAL_DICTIONARY.len() > 4096 {
         return None;
@@ -83,16 +85,16 @@ fn decompress_lzfu(input: &[u8], raw_size: usize) -> Option<Vec<u8>> {
     let mut dictionary_position = INITIAL_DICTIONARY.len();
     let mut output = Vec::with_capacity(raw_size);
     let mut input_position = 0usize;
-    while output.len() < raw_size {
+    loop {
         let flags = *input.get(input_position)?;
         input_position += 1;
         for bit in 0..8 {
-            if output.len() == raw_size {
-                break;
-            }
             if flags & (1 << bit) == 0 {
                 let value = *input.get(input_position)?;
                 input_position += 1;
+                if output.len() == raw_size {
+                    return None;
+                }
                 output.push(value);
                 dictionary[dictionary_position & 0x0fff] = value;
                 dictionary_position = (dictionary_position + 1) & 0x0fff;
@@ -101,11 +103,14 @@ fn decompress_lzfu(input: &[u8], raw_size: usize) -> Option<Vec<u8>> {
                 let second = *input.get(input_position + 1)? as usize;
                 input_position += 2;
                 let mut reference = (first << 4) | (second >> 4);
+                if reference == dictionary_position {
+                    return (output.len() == raw_size).then_some(output);
+                }
                 let length = (second & 0x0f) + 2;
+                if output.len() + length > raw_size {
+                    return None;
+                }
                 for _ in 0..length {
-                    if output.len() == raw_size {
-                        break;
-                    }
                     let value = dictionary[reference & 0x0fff];
                     reference = (reference + 1) & 0x0fff;
                     output.push(value);
@@ -115,20 +120,32 @@ fn decompress_lzfu(input: &[u8], raw_size: usize) -> Option<Vec<u8>> {
             }
         }
     }
-    Some(output)
 }
 
+/// Whether every RTF group closes. `\{`, `\}` and `\\` are text, and the
+/// bytes of `\binN` are data, not groups.
 fn balanced_groups(input: &[u8]) -> bool {
     let mut depth = 0usize;
-    let mut escaped = false;
-    for byte in input {
-        // `\{`, `\}` and `\\` are text, not groups.
-        if escaped {
-            escaped = false;
-            continue;
-        }
+    let mut index = 0usize;
+    while let Some(byte) = input.get(index) {
+        index += 1;
         match byte {
-            b'\\' => escaped = true,
+            b'\\' => {
+                let Some((word, number, next)) = read_control(input, index - 1) else {
+                    return false;
+                };
+                index = next;
+                if word == "bin" {
+                    let Some(end) = number
+                        .and_then(|count| usize::try_from(count).ok())
+                        .and_then(|count| index.checked_add(count))
+                        .filter(|end| *end <= input.len())
+                    else {
+                        return false;
+                    };
+                    index = end;
+                }
+            }
             b'{' => depth = depth.saturating_add(1),
             b'}' => {
                 if depth == 0 {
@@ -324,7 +341,7 @@ fn read_u32(input: &[u8], offset: usize) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decompress_rtf, validate, MELA_MAGIC};
+    use super::{checksum, decompress_rtf, validate, INITIAL_DICTIONARY, LZFU_MAGIC, MELA_MAGIC};
 
     fn wrap_uncompressed(raw: &[u8]) -> Vec<u8> {
         let framed_size = raw.len() + 12;
@@ -364,6 +381,56 @@ mod tests {
         assert_eq!(decompress_rtf(&changed), None);
     }
 
+    /// Frame LZFu `payload` that decodes to `raw_size` bytes.
+    fn lzfu(payload: &[u8], raw_size: usize) -> Vec<u8> {
+        let mut value = Vec::new();
+        value.extend_from_slice(&(payload.len() as u32 + 12).to_le_bytes());
+        value.extend_from_slice(&(raw_size as u32).to_le_bytes());
+        value.extend_from_slice(&LZFU_MAGIC.to_le_bytes());
+        value.extend_from_slice(&checksum(payload).to_le_bytes());
+        value.extend_from_slice(payload);
+        value
+    }
+
+    /// A dictionary reference to `offset` copying `length` bytes.
+    fn reference(offset: usize, length: usize) -> [u8; 2] {
+        [
+            (offset >> 4) as u8,
+            ((offset & 0x0f) << 4) as u8 | (length - 2) as u8,
+        ]
+    }
+
+    #[test]
+    fn compressed_rtf_ends_at_its_end_marker_and_raw_size() {
+        let text = b"{\\rtf1 }";
+        let end = INITIAL_DICTIONARY.len() + text.len();
+        let mut literals = vec![0u8];
+        literals.extend_from_slice(text);
+        let complete = [&literals[..], &[1], &reference(end, 2)].concat();
+        assert_eq!(
+            decompress_rtf(&lzfu(&complete, text.len())).as_deref(),
+            Some(&text[..])
+        );
+        // No end marker.
+        assert_eq!(decompress_rtf(&lzfu(&literals, text.len())), None);
+        // The end marker before RAWSIZE bytes, or literals past it.
+        assert_eq!(decompress_rtf(&lzfu(&complete, text.len() + 1)), None);
+        assert_eq!(decompress_rtf(&lzfu(&complete, text.len() - 1)), None);
+        // A copy that runs past RAWSIZE.
+        let overrun = [
+            &literals[..],
+            &[0b11],
+            &reference(INITIAL_DICTIONARY.len(), 3),
+            &reference(end + 3, 2),
+        ]
+        .concat();
+        assert_eq!(decompress_rtf(&lzfu(&overrun, text.len() + 2)), None);
+        assert_eq!(
+            decompress_rtf(&lzfu(&overrun, text.len() + 3)).as_deref(),
+            Some(&b"{\\rtf1 }{\\r"[..])
+        );
+    }
+
     #[test]
     fn uncompressed_rtf_may_store_either_raw_size() {
         let raw = b"{\\rtf1 Hello}";
@@ -382,14 +449,35 @@ mod tests {
             validate(br"{\rtf1 a \}").status,
             "rtf_invalid_unbalanced_groups"
         );
+        assert_eq!(
+            validate(b"{\\rtf1 a}\\").status,
+            "rtf_invalid_unbalanced_groups"
+        );
     }
 
     #[test]
-    fn rejects_malformed_header_crc_and_unbalanced_input() {
+    fn binary_data_is_not_groups() {
+        assert_eq!(
+            validate(b"{\\rtf1 {\\bin2 \\}}}").status,
+            "rtf_valid_direct"
+        );
+        assert_eq!(validate(b"{\\rtf1 {\\bin2 {{}}").status, "rtf_valid_direct");
+        assert_eq!(
+            validate(b"{\\rtf1 \\bin9 }").status,
+            "rtf_invalid_unbalanced_groups"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_header_and_unbalanced_input() {
         let raw = b"{\\rtf1 Hello}";
-        let mut bad_crc = wrap_uncompressed(raw);
-        bad_crc[12] = 1;
-        assert_eq!(validate(&bad_crc).decoded, None);
+        // A reader ignores the CRC of uncompressed RTF.
+        let mut any_crc = wrap_uncompressed(raw);
+        any_crc[12] = 1;
+        assert_eq!(validate(&any_crc).decoded.as_deref(), Some(&raw[..]));
+        let mut bad_size = wrap_uncompressed(raw);
+        bad_size[0] ^= 1;
+        assert_eq!(validate(&bad_size).decoded, None);
         assert_eq!(
             validate(b"{\\rtf1 broken").status,
             "rtf_invalid_unbalanced_groups"

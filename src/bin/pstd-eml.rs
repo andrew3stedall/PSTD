@@ -12,7 +12,7 @@ use pstd::output::metadata::{AttachmentRecord, BodyRecord, MessageRecord, Recipi
 use pstd::pst::attachments::{AttachmentMetadata, AttachmentPayload};
 use pstd::pst::messages::BodyPayload;
 use pstd::pst::payload_bytes::PayloadBytes;
-use pstd::pst::rtf::decompress_rtf;
+use pstd::pst::rtf;
 
 const ALTERNATIVE_BOUNDARY: &str = "pstd-alternative-7f6a8d2b";
 const MIXED_BOUNDARY: &str = "pstd-mixed-3e2b1a9c";
@@ -1121,11 +1121,7 @@ fn cp1252_char(value: u8) -> Option<char> {
 }
 
 fn validated_rtf(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.starts_with(b"{\\rtf") {
-        return Some(bytes.to_vec());
-    }
-    let decoded = decompress_rtf(bytes)?;
-    decoded.starts_with(b"{\\rtf").then_some(decoded)
+    rtf::validate(bytes).decoded
 }
 
 fn validated_message_date(message: &MessageRecord) -> Option<String> {

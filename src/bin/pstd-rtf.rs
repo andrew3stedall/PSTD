@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use pstd::engine::metadata::extract_metadata;
 use pstd::pst::messages::BodyPayload;
-use pstd::pst::rtf::decompress_rtf;
+use pstd::pst::rtf;
 
 fn main() {
     if let Err(error) = run() {
@@ -93,11 +93,7 @@ fn payload_diagnostic(payload: &BodyPayload) -> String {
 }
 
 fn validated_rtf(payload: &BodyPayload) -> Option<Vec<u8>> {
-    if payload.bytes.starts_with(b"{\\rtf") {
-        return Some(payload.bytes.clone());
-    }
-    let decoded = decompress_rtf(&payload.bytes)?;
-    decoded.starts_with(b"{\\rtf").then_some(decoded)
+    rtf::validate(&payload.bytes).decoded
 }
 
 fn read_u32(input: &[u8], offset: usize) -> Option<u32> {
@@ -123,6 +119,7 @@ fn safe_filename(value: &str) -> String {
 mod tests {
     use super::*;
     use pstd::pst::messages::body_payload;
+    use pstd::pst::rtf::decompress_rtf;
 
     const MELA_MAGIC: u32 = 0x414c_454d;
 
@@ -150,11 +147,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_crc_size_magic_and_non_rtf_output() {
+    fn rejects_invalid_size_magic_and_non_rtf_output() {
         let raw = b"{\\rtf1 Hello}";
-        let mut invalid_mela_crc = wrap_uncompressed(raw);
-        invalid_mela_crc[12] = 1;
-        assert!(decompress_rtf(&invalid_mela_crc).is_none());
+        let mut ignored_mela_crc = wrap_uncompressed(raw);
+        ignored_mela_crc[12] = 1;
+        assert!(decompress_rtf(&ignored_mela_crc).is_some());
 
         let mut bad_size = wrap_uncompressed(raw);
         bad_size[4] ^= 1;
