@@ -656,7 +656,7 @@ class Service(Base):
             wire.flush()
             return json.loads(wire.readline())
 
-        self.socket_path = path
+        self.socket_path, self.service_pid = path, process.pid
         return request
 
     def test_publication_compaction_revocation_and_expiry(self):
@@ -781,6 +781,19 @@ class Service(Base):
         for _ in range(3):
             self.assertEqual(answers(), want)
         self.assertEqual(answers("--read-ahead", "1"), want)
+        for mib in ("1", "100"):
+            self.assertEqual(answers("--preload-mib", mib), want)
+
+        # The preload has read its sections before the socket opens. Without a readable
+        # generation the service still starts.
+        def bytes_read(*options):
+            self.connect(60, *options)
+            io = Path(f"/proc/{self.service_pid}/io").read_text()
+            return int(io.split("rchar: ")[1].split()[0])
+
+        self.assertGreater(bytes_read("--preload-mib", "1"), bytes_read() + 10_000)
+        self.publish("current", "0" * 64)
+        self.assertEqual(self.connect(60, "--preload-mib", "1")("health")["error"]["code"], "unavailable")
 
     def test_rest_and_mcp(self):
         sys.path.insert(0, str(HERE / "api"))

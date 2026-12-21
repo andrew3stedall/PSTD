@@ -654,12 +654,7 @@ queries under two access policies, up to four pages deep and starting from an ev
 pages at 1M and 2,089 at 15M were equal, including 92 `budget_exhausted` errors at 15M. With a
 20 MiB budget, all 1,644 responses, 312 of them errors, were equal with and without read-ahead.
 
-### Next: 45M in Snowflake (#702)
-
-Run it. This page does not show that 6 vCPU are enough at 45M, where a search that visits every part
-has three times as many to visit. The test should therefore compare a 6 vCPU node with the next
-larger one, use a volume with at least 20,000 IOPS, send warm-up searches before the service counts
-as ready, and set `--read-budget-mib 1024`.
+### Commands
 
 ```sh
 cd search-index
@@ -671,3 +666,36 @@ python3 tests/service_load.py $R $M /tmp/load /tmp/load.json
 
 For 6 threads, `--binary` named a script that runs `taskset -c 0-2,6-8 mail-index "$@"`. Host as in
 [search index build scaling](search-index-build-scaling.md), 21 December 2026.
+
+## Less to read from disk (#702)
+
+The first run of the 45M index from a block volume failed: at 50 searches/s, 70% or more of
+all searches took over a second on nodes with 6 and with 14 vCPU. Three causes, each found by
+measuring on those nodes and on the 15M index here:
+
+| Cause | Evidence | Change |
+|---|---|---|
+| The kernel reads ahead up to 4 MiB on these nodes (128 KiB here) | A search read 35 MB from a cold volume, and 6 MB with `POSIX_FADV_RANDOM` | Packs are opened with that advice |
+| At most 8,192 parts stayed open, and the index has about 9,000. A search that visits all of them then reopened nearly all | Simulated at 15M with a limit of 2,730 for 3,000 parts: 192 instead of 48 ms of CPU for a phrase that never occurs | The limit is 32,768, if the process may open so many files |
+| After a start, the word-pair directory was read in 4 KiB pieces, until the volume's 30,000 reads/s were used up | A trace of 6,013 searches at 15M: over a third of all reads that missed a cache the size of a 58 GiB node's, from 3.5% of the index | `--preload-mib N` reads it and other small sections before the service accepts searches |
+
+At 50 searches/s for 30 s over the 15M index on this host, from an evicted cache, after 5 warm-up
+searches, two rounds each:
+
+| Service | p99 ms | Slowest ms | MB read per search | CPU ms per search |
+|---|---:|---:|---:|---:|
+| Before | 214, 228 | 426, 400 | 7.5, 7.5 | 63, 62 |
+| First two changes | 137, 145 | 246, 245 | 2.5, 2.5 | 60, 60 |
+| With `--preload-mib 4000` | 90, 88 | 189, 210 | 1.1, 1.1 | 53, 53 |
+
+Results at 45M on a volume with 30,000 IOPS and 1,200 MiB/s, 6,013 searches at 50/s for 120 s, after
+5 warm-up searches:
+
+| Node | Preload | Before: over 1 s | After: over 1 s | After: slowest ms |
+|---|---:|---:|---:|---:|
+| CPU_X64_M, 6 vCPU, 28 GiB | 12,000 MiB, 8 s | 5,618 | 0 | 964 |
+| HIGHMEM_X64_S, 6 vCPU, 58 GiB | 32,000 MiB, 22 s | 4,379 | 0 | 404 |
+| CPU_X64_SL, 14 vCPU, 58 GiB | 32,000 MiB, 24 s | 4,207 | 0 | 314 |
+
+Hits, read counts and read bytes of the 6,013 queries at 15M are identical to `main`, and every
+measured search at 45M was compared with the expected hits.

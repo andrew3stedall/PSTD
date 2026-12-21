@@ -9,6 +9,25 @@ longer delays the others. Its default request budget is 100 a second, up from 30
 At 50 searches a second over a 15M-message index on local disk, every search finished within
 0.5 s. The old gateway took over one second for a third of them.
 
+## 45M messages searched from disk on small nodes (#702)
+
+`mail-index serve` now reads far less from disk. It stops the kernel from reading ahead, keeps the
+parts of indexes with more than 8,192 parts open, and with `--preload-mib N` loads the busiest
+sections before it accepts searches. On a Snowflake node with 6 vCPU and 58 GiB, a 45M-message
+index (208 GB) on a block volume went from most searches over one second at 50 searches/s to all
+within 0.41 s. See [search service load](../operations/search-service-load.md#less-to-read-from-disk-702).
+
+The recommended node costs about $309 to $439 a month in business hours, against $782 for one that holds
+the index in memory. See [45M messages from disk](../operations/search-index-45m-disk.md).
+
+## 45M messages searched on one Snowflake node
+
+One 240 GiB node on Snowpark Container Services answered all 18,078 test searches over a
+45M-message index correctly and within 0.81 s, at 50 to 200 requests/s. `mail-index serve` gained
+`--read-budget-mib` (default 128, as before), because some phrase searches need up to 260 MiB at this
+size and were refused. Starting from suspended takes about 4.5 minutes. See
+[45M messages on one node](../operations/search-index-45m-spcs.md).
+
 ## Searches read the index from disk in parallel (#700, #701)
 
 `mail-index serve` searches coming index parts on up to 32 extra threads while reads wait for

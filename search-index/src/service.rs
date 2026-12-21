@@ -388,9 +388,8 @@ pub(crate) fn run(
     lease: Duration,
     read_budget: u64,
     read_ahead: usize,
+    preload: u64,
 ) -> Res<()> {
-    let listener = UnixListener::bind(socket)?;
-    fs::set_permissions(socket, Permissions::from_mode(0o600))?;
     let service = Arc::new(Service {
         root,
         state,
@@ -402,6 +401,14 @@ pub(crate) fn run(
         requests: AtomicU64::new(0),
         errors: AtomicU64::new(0),
     });
+    // Without a readable generation the service starts anyway and answers `unavailable`.
+    if preload > 0 {
+        if let Ok(generation) = service.generation() {
+            let _ = generation.index.preload(preload);
+        }
+    }
+    let listener = UnixListener::bind(socket)?;
+    fs::set_permissions(socket, Permissions::from_mode(0o600))?;
     for stream in listener.incoming() {
         let stream = stream?;
         if service.connections.fetch_add(1, Relaxed) >= CONNECTIONS {

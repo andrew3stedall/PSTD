@@ -10,7 +10,7 @@
 use crate::{
     bits::Fields,
     pack::{Finished, PAGE},
-    read::{damaged, next_pack_id, read_at, PackRef, PageCache, Reads},
+    read::{damaged, next_pack_id, open_pack, read_at, PackRef, PageCache, Reads},
     store::Store,
     text::hash_bytes,
     Res,
@@ -318,7 +318,7 @@ impl RoutingPack {
         cache: Option<(u64, Arc<PageCache>)>,
         reads: &Reads,
     ) -> Res<Self> {
-        let file = File::open(path).map_err(|e| format!("cannot open a pack: {e}"))?;
+        let file = open_pack(path)?;
         if file.metadata()?.len() != want.bytes || u64::from(want.footer_len) > want.bytes {
             return Err(damaged());
         }
