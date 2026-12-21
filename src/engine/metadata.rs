@@ -1333,7 +1333,7 @@ fn extract_metadata_with_limits(
             run_id,
             MESSAGE_PARENT_CONFLICT,
             format!(
-                "{parent_conflicts} message(s) are listed in Deleted Items but their node names another folder, so they are not marked deleted."
+                "{parent_conflicts} message(s) are listed in Deleted Items but their node does not name a deleted folder, so they are not marked deleted."
             ),
         ));
     }

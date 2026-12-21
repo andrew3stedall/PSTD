@@ -342,7 +342,7 @@ fn deleted_folder_keys(folders: &[FolderRecord]) -> HashSet<&str> {
 pub const FOLDER_ROLE_DELETED_ITEMS: &str = "deleted_items";
 
 /// Added to a message's provenance when a Deleted Items contents row lists it
-/// but its node index entry names a folder outside Deleted Items.
+/// but an entry in the node index does not name a deleted folder.
 pub const MESSAGE_PARENT_CONFLICT: &str = "message_parent_node_conflict";
 
 /// Added to the status of a folder whose node appears more than once in the
@@ -1167,11 +1167,17 @@ mod tests {
             .iter()
             .map(|candidate| (candidate.node_id, owned("trash")))
             .collect();
-        let repeated = with_parent(0x200024, 0x8082);
-        for index in [
-            vec![message.clone(), repeated.clone(), associated.clone()],
-            vec![repeated.clone(), message.clone(), associated.clone()],
-        ] {
+        // A repeat naming a live folder, the zero node, or no parent.
+        let repeats = [Some(NodeId(0x8082)), Some(NodeId(0)), None].map(|parent| NbtEntry {
+            parent_node_id: parent,
+            ..entry(0x200024)
+        });
+        for index in repeats.iter().flat_map(|repeated| {
+            [
+                vec![message.clone(), repeated.clone(), associated.clone()],
+                vec![repeated.clone(), message.clone(), associated.clone()],
+            ]
+        }) {
             let items = build_item_envelopes(
                 "pst-test",
                 &[trash.clone(), inbox.clone()],
