@@ -210,12 +210,17 @@ fn fromhtml_header(input: &[u8]) -> Option<bool> {
                 }
                 tokens += 1;
                 match word.as_str() {
-                    "fromhtml" => {
-                        fromhtml |= tokens <= 10
-                            && input.get(index..next)?.trim_ascii_end() == b"\\fromhtml1"
+                    // Any other `\fromhtml` token makes the marker unclear.
+                    "fromhtml"
+                        if tokens <= 10
+                            && input.get(index..next)?.trim_ascii_end() == b"\\fromhtml1" =>
+                    {
+                        fromhtml = true
                     }
+                    "fromhtml" => return None,
                     "fromtext" => return None,
-                    "ansicpg" => cp1252 = number == Some(1252),
+                    // Any other code page, even beside 1252, rules it out.
+                    "ansicpg" => cp1252 &= number == Some(1252),
                     "mac" | "pc" | "pca" => cp1252 = false,
                     _ => {}
                 }
@@ -254,7 +259,9 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
         match input[index] {
             b'{' => {
                 let mut state = *stack.last()?;
+                // A group inside a tag is not itself a tag.
                 state.ignorable = false;
+                state.htmltag = false;
                 stack.push(state);
                 index += 1;
             }
@@ -280,20 +287,33 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                 let text = !state.skip && !state.htmlrtf;
                 match word.as_str() {
                     "*" => state.ignorable = true,
-                    // A tag ends RTF-only content, but not a destination
-                    // that is never HTML.
+                    // A `{\*\htmltag` group ends RTF-only content, but not a
+                    // destination that is never HTML; a bare `\htmltag` is
+                    // malformed.
+                    "htmltag" if !state.ignorable => return None,
                     "htmltag" => {
                         state.htmltag = true;
                         state.htmlrtf = false;
                     }
                     "htmlrtf" => state.htmlrtf = number != Some(0),
-                    "par" | "line" if text => output.push('\n'),
+                    "par" | "line" | "\r" | "\n" if text => output.push('\n'),
                     "tab" if text => output.push('\t'),
+                    special if text && special_char(special).is_some() => {
+                        output.push(special_char(special)?)
+                    }
                     "'" if text && !cp1252 => return None,
                     "'" if text => output.push(cp1252_char(number? as u8)?),
                     // A Unicode character is not decoded, so recover nothing
                     // rather than its fallback text.
                     "u" if text => return None,
+                    // Nor is another control symbol.
+                    symbol
+                        if text
+                            && symbol != "*"
+                            && !symbol.starts_with(|c: char| c.is_ascii_alphabetic()) =>
+                    {
+                        return None
+                    }
                     "{" | "}" | "\\" if text => output.push_str(&word),
                     destination if SKIP_DESTINATIONS.contains(&destination) => state.skip = true,
                     _ if state.ignorable && !state.htmltag => state.skip = true,
@@ -371,6 +391,30 @@ fn read_control(input: &[u8], start: usize) -> Option<(String, Option<i32>, usiz
         index += 1;
     }
     Some((word, number, index))
+}
+
+/// The character an RTF special-character control stands for.
+fn special_char(word: &str) -> Option<char> {
+    Some(match word {
+        "~" => '\u{a0}',
+        "_" => '\u{2011}',
+        "-" => '\u{ad}',
+        "emdash" => '\u{2014}',
+        "endash" => '\u{2013}',
+        "emspace" => '\u{2003}',
+        "enspace" => '\u{2002}',
+        "qmspace" => '\u{2005}',
+        "bullet" => '\u{2022}',
+        "lquote" => '\u{2018}',
+        "rquote" => '\u{2019}',
+        "ldblquote" => '\u{201c}',
+        "rdblquote" => '\u{201d}',
+        "zwj" => '\u{200d}',
+        "zwnj" => '\u{200c}',
+        "ltrmark" => '\u{200e}',
+        "rtlmark" => '\u{200f}',
+        _ => return None,
+    })
 }
 
 fn cp1252_char(value: u8) -> Option<char> {
@@ -635,6 +679,31 @@ mod tests {
         ] {
             assert!(validate(other).recovered_html.is_none());
         }
+        // A second code page rules out Windows-1252 even beside it, and a
+        // bare `\htmltag` is malformed.
+        for other in [
+            &b"{\\rtf1\\ansicpg1251\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>}\\'c0}"[..],
+            b"{\\rtf1\\fromhtml1{\\*\\htmltag <p>}\\htmlrtf hidden\\htmltag64 visible}",
+            b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}A\\|B}",
+            b"{\\rtf1\\mac\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>}\\'8e}",
+            b"{\\rtf1\\fromhtml1\\fromhtml0{\\*\\htmltag <b>}x}",
+        ] {
+            assert!(validate(other).recovered_html.is_none());
+        }
+        // A destination nested in a tag stays hidden.
+        assert_eq!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>{\\*\\unknown junk}</b>}}")
+                .recovered_html
+                .as_deref(),
+            Some("<b></b>")
+        );
+        // Special characters are decoded.
+        assert_eq!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}A\\~B\\emdash C\\'93}")
+                .recovered_html
+                .as_deref(),
+            Some("<b>A\u{a0}B\u{2014}C\u{201c}")
+        );
         // `\hexN` is a control word, not an escaped byte.
         assert_eq!(
             validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}\\hex192 x}")
