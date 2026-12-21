@@ -11,6 +11,7 @@ use crate::output::attachment_store::write_disk_attachments;
 use crate::output::attachment_text::iter_attachment_text_records;
 use crate::output::calendar::serialize_icalendar;
 use crate::output::contact::{serialize_contact_list, serialize_vcards};
+use crate::output::derived_bodies::body_representations;
 use crate::output::ids;
 use crate::output::jsonl_writer::JsonlBuffer;
 use crate::output::mailbox::render_profile;
@@ -255,6 +256,21 @@ pub fn run_extract(config: ExtractConfig) -> PstdResult<ExtractionSummary> {
         &message_references.into_bytes(),
     )?;
     tar.append_bytes(&["data", "bodies.jsonl"], &bodies.into_bytes())?;
+    let mut body_representation_rows = JsonlBuffer::new();
+    for record in body_representations(
+        metadata
+            .messages
+            .iter()
+            .map(|message| message.message_key.as_str()),
+        &metadata.body_payloads,
+        |payload| append_archive_payload(&mut tar, &payload.archive_path, &payload.bytes),
+    )? {
+        body_representation_rows.write_record(&record)?;
+    }
+    tar.append_bytes(
+        &["data", "body_representations.jsonl"],
+        &body_representation_rows.into_bytes(),
+    )?;
     tar.append_bytes(
         &["data", "email_content.jsonl"],
         &email_content.into_bytes(),

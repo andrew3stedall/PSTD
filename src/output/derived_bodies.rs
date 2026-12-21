@@ -15,8 +15,8 @@
 //! - `rtf_fromhtml_to_text_v1`: text from that encapsulated HTML.
 //!
 //! Nothing is derived from bytes that do not decode under a supported rule:
-//! HTML without a known charset that is not UTF-8, RTF that fails validation,
-//! or encrypted bodies.
+//! HTML without a known charset that is not UTF-8, RTF that fails validation
+//! or uses a code page PSTD cannot decode, or encrypted bodies.
 
 use std::collections::BTreeMap;
 
@@ -65,12 +65,14 @@ pub struct DerivedPayload {
 
 const REPRESENTATIONS: [&str; 3] = ["text", "html", "rtf"];
 
-/// Representation records for every message, in message then
-/// representation order, and the derived payloads they name.
-pub fn body_representations<'k>(
+/// Representation records for every message, in message then representation
+/// order. Each derived payload goes to `write` as it is computed, so a run
+/// never holds them all.
+pub fn body_representations<'k, E>(
     message_keys: impl IntoIterator<Item = &'k str>,
     payloads: &[BodyPayload],
-) -> (Vec<BodyRepresentationRecord>, Vec<DerivedPayload>) {
+    mut write: impl FnMut(DerivedPayload) -> Result<(), E>,
+) -> Result<Vec<BodyRepresentationRecord>, E> {
     // The first extracted, non-empty source body of each type, per message.
     let mut sources: BTreeMap<(&str, &str), &BodyPayload> = BTreeMap::new();
     let mut encrypted: BTreeMap<&str, bool> = BTreeMap::new();
@@ -86,7 +88,6 @@ pub fn body_representations<'k>(
         }
     }
     let mut records = Vec::new();
-    let mut derived_payloads = Vec::new();
     for key in message_keys {
         let source = |kind: &str| sources.get(&(key, kind)).copied();
         let is_encrypted = encrypted.contains_key(key);
@@ -123,10 +124,10 @@ pub fn body_representations<'k>(
                         sha256: Some(sha256),
                         status: "derived_lossy".to_string(),
                     });
-                    derived_payloads.push(DerivedPayload {
+                    write(DerivedPayload {
                         archive_path,
                         bytes,
-                    });
+                    })?;
                 }
                 Err(reason) => {
                     let reason = if is_encrypted && reason == "no_source_body" {
@@ -153,7 +154,7 @@ pub fn body_representations<'k>(
             }
         }
     }
-    (records, derived_payloads)
+    Ok(records)
 }
 
 fn source_record(
@@ -250,7 +251,13 @@ fn decode_html(bytes: &[u8]) -> Result<String, &'static str> {
             .unwrap_or_default()
             .to_string()
     }) {
-        let encoding = Encoding::for_label(label.as_bytes()).ok_or("html_charset_unsupported")?;
+        let mut encoding =
+            Encoding::for_label(label.as_bytes()).ok_or("html_charset_unsupported")?;
+        // A label readable as ASCII cannot be in UTF-16 HTML; the HTML
+        // standard reads such a document as UTF-8.
+        if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+            encoding = encoding_rs::UTF_8;
+        }
         let (text, malformed) = encoding.decode_without_bom_handling(bytes);
         return if malformed {
             Err("html_undecodable")
@@ -295,10 +302,11 @@ pub fn html_to_text(html: &str) -> String {
             rest = after.find("-->").map_or("", |end| &after[end + 3..]);
             continue;
         }
-        if rest.starts_with('<') {
-            let end = rest.find('>').unwrap_or(rest.len() - 1);
+        if starts_tag(rest) {
+            // An unterminated tag runs to the end of the input.
+            let end = tag_end(rest);
             let tag = &rest[1..end];
-            rest = &rest[end + 1..];
+            rest = rest.get(end + 1..).unwrap_or("");
             let closing = tag.starts_with('/');
             let name: String = tag
                 .trim_start_matches('/')
@@ -307,7 +315,8 @@ pub fn html_to_text(html: &str) -> String {
                 .collect::<String>()
                 .to_ascii_lowercase();
             if let Some(skipped) = &skipping {
-                if closing && name == *skipped {
+                // `</head>` is optional: `<body>` ends the head too.
+                if (closing && name == *skipped) || (skipped == "head" && name == "body") {
                     skipping = None;
                 }
                 continue;
@@ -324,7 +333,12 @@ pub fn html_to_text(html: &str) -> String {
             }
             continue;
         }
-        let end = rest.find('<').unwrap_or(rest.len());
+        // Text runs to the next `<`, which is text itself unless a tag follows.
+        let end = rest
+            .char_indices()
+            .skip(1)
+            .find(|(_, character)| *character == '<')
+            .map_or(rest.len(), |(at, _)| at);
         let (text, after) = rest.split_at(end);
         rest = after;
         if skipping.is_some() {
@@ -349,13 +363,40 @@ pub fn html_to_text(html: &str) -> String {
     normalize_lines(&output)
 }
 
+/// Whether `<` here opens a tag, a closing tag, or a declaration.
+fn starts_tag(rest: &str) -> bool {
+    rest.starts_with('<')
+        && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'))
+}
+
+/// Where the tag at the start of `rest` ends: at the first `>` outside a
+/// quoted attribute value, or at the end of the input.
+fn tag_end(rest: &str) -> usize {
+    let mut quote = None;
+    let mut previous = b' ';
+    for (index, byte) in rest.bytes().enumerate() {
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if byte == b'>' => return index,
+            // A quote opens a value only after `=`.
+            None if matches!(byte, b'"' | b'\'') && previous == b'=' => quote = Some(byte),
+            None => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            previous = byte;
+        }
+    }
+    rest.len()
+}
+
 fn decode_entities(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('&') {
         output.push_str(&rest[..start]);
         rest = &rest[start..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        let Some(end) = rest.bytes().take(12).position(|byte| byte == b';') else {
             output.push('&');
             rest = &rest[1..];
             continue;
@@ -407,8 +448,7 @@ fn normalize_lines(text: &str) -> String {
 }
 
 /// RTF destinations whose content is not body text.
-const SKIPPED_DESTINATIONS: [&str; 24] = [
-    "fonttbl",
+const SKIPPED_DESTINATIONS: [&str; 23] = [
     "colortbl",
     "stylesheet",
     "info",
@@ -438,80 +478,173 @@ const SKIPPED_DESTINATIONS: [&str; 24] = [
 struct Group {
     skip: bool,
     unicode_skip: u32,
+    font: Option<i32>,
+}
+
+/// The text read so far, with the bytes and the UTF-16 unit still waiting for
+/// the rest of their character.
+#[derive(Default)]
+struct RtfText {
+    output: String,
+    bytes: Vec<u8>,
+    high_surrogate: Option<u16>,
+}
+
+impl RtfText {
+    /// Decode the waiting bytes. `encoding` is `None` for a code page PSTD
+    /// does not support, where only ASCII is certain.
+    fn flush(&mut self, encoding: Option<&'static Encoding>) -> Result<(), &'static str> {
+        if self.bytes.is_empty() {
+            return Ok(());
+        }
+        let bytes = std::mem::take(&mut self.bytes);
+        self.end_surrogate()?;
+        if bytes.is_ascii() {
+            self.output.extend(bytes.iter().map(|byte| *byte as char));
+            return Ok(());
+        }
+        let encoding = encoding.ok_or("rtf_code_page_unsupported")?;
+        let (text, malformed) = encoding.decode_without_bom_handling(&bytes);
+        if malformed {
+            return Err("rtf_undecodable");
+        }
+        self.output.push_str(&text);
+        Ok(())
+    }
+
+    fn push(&mut self, character: char) -> Result<(), &'static str> {
+        self.end_surrogate()?;
+        self.output.push(character);
+        Ok(())
+    }
+
+    /// One `\u` value: a UTF-16 code unit.
+    fn push_unit(&mut self, unit: u16) -> Result<(), &'static str> {
+        if let Some(high) = self.high_surrogate.take() {
+            let pair = char::decode_utf16([high, unit]).next();
+            let character = pair.and_then(Result::ok).ok_or("rtf_undecodable")?;
+            self.output.push(character);
+        } else if (0xd800..0xdc00).contains(&unit) {
+            self.high_surrogate = Some(unit);
+        } else {
+            self.output
+                .push(char::from_u32(u32::from(unit)).ok_or("rtf_undecodable")?);
+        }
+        Ok(())
+    }
+
+    fn end_surrogate(&self) -> Result<(), &'static str> {
+        match self.high_surrogate {
+            Some(_) => Err("rtf_undecodable"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Text from RTF: body text with `\par` and `\line` as line breaks, `\'hh`
-/// bytes in the document's `\ansicpg` code page, `\uN` characters, and
-/// non-text destinations dropped. Malformed RTF is an error.
+/// and plain bytes in the font's `\fcharset` or else the document's
+/// `\ansicpg` code page, `\uN` characters, and non-text destinations dropped.
+/// Malformed RTF, or text in a code page PSTD does not support, is an error.
 pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
-    let mut encoding = encoding_rs::WINDOWS_1252;
-    let mut output = String::new();
-    let mut pending: Vec<u8> = Vec::new();
+    let mut document = Some(encoding_rs::WINDOWS_1252);
+    let mut default_font = None;
+    // Font number to its `\fcharset` encoding, when the font names one.
+    let mut fonts: BTreeMap<i32, Option<&'static Encoding>> = BTreeMap::new();
+    // The depth of the font table's group while inside it.
+    let mut font_table = None;
+    let mut text = RtfText::default();
     let mut stack = vec![Group {
         skip: false,
         unicode_skip: 1,
+        font: None,
     }];
     let mut to_skip = 0u32;
     let mut index = 0;
-    let flush = |pending: &mut Vec<u8>, output: &mut String, encoding: &'static Encoding| {
-        if !pending.is_empty() {
-            output.push_str(&encoding.decode_without_bom_handling(pending).0);
-            pending.clear();
-        }
-    };
     while index < input.len() {
         let byte = input[index];
+        let depth = stack.len();
+        let group = stack.last_mut().ok_or("rtf_groups")?;
+        let encoding = group
+            .font
+            .or(default_font)
+            .and_then(|font| fonts.get(&font).copied())
+            .unwrap_or(document);
         match byte {
-            b'{' => {
-                let group = *stack.last().ok_or("rtf_groups")?;
-                stack.push(group);
+            b'{' | b'}' => {
+                text.flush(encoding)?;
                 to_skip = 0;
                 index += 1;
-            }
-            b'}' => {
-                stack.pop();
-                if stack.is_empty() {
-                    return Err("rtf_groups");
+                if byte == b'{' {
+                    let group = *group;
+                    stack.push(group);
+                } else {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Err("rtf_groups");
+                    }
+                    if font_table.is_some_and(|table| stack.len() < table) {
+                        font_table = None;
+                    }
                 }
-                to_skip = 0;
-                index += 1;
             }
             b'\\' => {
                 let (word, number, next) = rtf::read_control(input, index).ok_or("rtf_control")?;
                 index = next;
-                let group = stack.last_mut().ok_or("rtf_groups")?;
                 if word == "hex" {
                     if to_skip > 0 {
                         to_skip -= 1;
                     } else if !group.skip {
-                        pending.push(
+                        text.bytes.push(
                             u8::try_from(number.ok_or("rtf_control")?)
                                 .map_err(|_| "rtf_control")?,
                         );
                     }
                     continue;
                 }
-                flush(&mut pending, &mut output, encoding);
+                text.flush(encoding)?;
                 match word.as_str() {
                     "*" => group.skip = true,
-                    "ansicpg" => {
-                        let page = number.ok_or("rtf_control")?;
-                        encoding = code_page(page).ok_or("rtf_code_page_unsupported")?;
+                    "ansicpg" => document = code_page(number.ok_or("rtf_control")?),
+                    "mac" => document = Some(encoding_rs::MACINTOSH),
+                    "pc" | "pca" => document = None,
+                    "deff" => default_font = number,
+                    "fonttbl" => {
+                        group.skip = true;
+                        font_table = Some(depth);
+                    }
+                    "f" => group.font = number,
+                    "plain" => group.font = None,
+                    "fcharset" if font_table.is_some() => {
+                        // 0 is ANSI, 1 the default and 2 Symbol: none names a
+                        // code page of its own.
+                        let charset = number.ok_or("rtf_control")?;
+                        if let (Some(font), 3..) = (group.font, charset) {
+                            fonts.insert(font, charset_page(charset).and_then(code_page));
+                        }
+                    }
+                    // Raw bytes that can hold anything, braces included.
+                    "bin" => {
+                        let length = usize::try_from(number.unwrap_or(0));
+                        index = length
+                            .ok()
+                            .and_then(|length| index.checked_add(length))
+                            .filter(|end| *end <= input.len())
+                            .ok_or("rtf_control")?;
                     }
                     "uc" => group.unicode_skip = u32::try_from(number.unwrap_or(1)).unwrap_or(1),
                     "u" if !group.skip => {
                         let value = number.ok_or("rtf_control")?;
                         let unit = if value < 0 { value + 65536 } else { value };
-                        output.push(char::from_u32(unit as u32).unwrap_or('\u{fffd}'));
+                        text.push_unit(u16::try_from(unit).map_err(|_| "rtf_control")?)?;
                         to_skip = group.unicode_skip;
                     }
-                    "par" | "line" | "sect" | "page" if !group.skip => output.push('\n'),
-                    "row" if !group.skip => output.push('\n'),
-                    "cell" | "tab" if !group.skip => output.push('\t'),
-                    "~" if !group.skip => output.push(' '),
-                    "_" if !group.skip => output.push('-'),
-                    "{" | "}" | "\\" if !group.skip => output.push_str(&word),
-                    destination if SKIPPED_DESTINATIONS.contains(&destination) => group.skip = true,
+                    word if !group.skip => {
+                        if let Some(character) = control_character(word) {
+                            text.push(character)?;
+                        } else if SKIPPED_DESTINATIONS.contains(&word) {
+                            group.skip = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -520,20 +653,58 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
                 index += 1;
                 if to_skip > 0 {
                     to_skip -= 1;
-                    continue;
-                }
-                if !stack.last().ok_or("rtf_groups")?.skip {
-                    flush(&mut pending, &mut output, encoding);
-                    output.push(byte as char);
+                } else if !group.skip {
+                    text.bytes.push(byte);
                 }
             }
         }
     }
-    flush(&mut pending, &mut output, encoding);
-    if stack.len() != 1 {
+    text.end_surrogate()?;
+    if stack.len() != 1 || !text.bytes.is_empty() {
         return Err("rtf_groups");
     }
-    Ok(normalize_lines(&output))
+    Ok(normalize_lines(&text.output))
+}
+
+/// The character a control word or symbol stands for.
+fn control_character(word: &str) -> Option<char> {
+    Some(match word {
+        "par" | "line" | "sect" | "page" | "row" => '\n',
+        "cell" | "tab" => '\t',
+        "~" | "emspace" | "enspace" => ' ',
+        "_" => '-',
+        "{" => '{',
+        "}" => '}',
+        "\\" => '\\',
+        "emdash" => '\u{2014}',
+        "endash" => '\u{2013}',
+        "lquote" => '\u{2018}',
+        "rquote" => '\u{2019}',
+        "ldblquote" => '\u{201c}',
+        "rdblquote" => '\u{201d}',
+        "bullet" => '\u{2022}',
+        _ => return None,
+    })
+}
+
+/// The Windows code page of a font's `\fcharset`.
+fn charset_page(charset: i32) -> Option<i32> {
+    Some(match charset {
+        128 => 932,
+        129 => 949,
+        134 => 936,
+        136 => 950,
+        161 => 1253,
+        162 => 1254,
+        163 => 1258,
+        177 => 1255,
+        178 => 1256,
+        186 => 1257,
+        204 => 1251,
+        222 => 874,
+        238 => 1250,
+        _ => return None,
+    })
 }
 
 /// The encoding of a Windows code page PSTD can decode.
@@ -572,8 +743,50 @@ mod tests {
         let rtf = br"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0 Arial;}}{\*\generator x;}Caf\'e9 ok\par\uc1\u8364?5{\field{\*\fldinst HYPERLINK}{\fldrslt link}}\line end}";
         assert_eq!(rtf_to_text(rtf).unwrap(), "Café ok\r\n€5link\r\nend");
         assert_eq!(rtf_to_text(br"{\rtf1 a}}"), Err("rtf_groups"));
+    }
+
+    #[test]
+    fn odd_html_never_panics_or_leaks_attributes() {
+        for (html, text) in [
+            ("a <", "a <"),
+            ("<", "<"),
+            ("a <é", "a <é"),
+            ("a &éééééééé;", "a &éééééééé;"),
+            ("1 < 2 <b>&lt; 3</b>", "1 < 2 < 3"),
+            ("<a title=\"x > y\">link</a>", "link"),
+            ("<p>it's</p><p>it's</p>", "it's\r\n\r\nit's"),
+            ("open <a href=\"é", "open"),
+            ("<head><title>T</title><body>Hi", "Hi"),
+            ("<!-- never closed é", ""),
+        ] {
+            assert_eq!(html_to_text(html), text, "{html}");
+        }
+    }
+
+    #[test]
+    fn rtf_text_uses_font_charsets_and_utf16_pairs() {
+        // Bytes in a Cyrillic font, then the document's own code page.
+        let rtf = br"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fcharset0 Arial;}{\f1\fcharset204 Arial;}}{\f1 \'cf\'f0}\'e9}";
+        assert_eq!(rtf_to_text(rtf).unwrap(), "Прé");
+        // A double-byte character whose second byte is plain ASCII.
+        let rtf = br"{\rtf1\ansi\ansicpg932 \'83A\'83\'42}";
+        assert_eq!(rtf_to_text(rtf).unwrap(), "アィ");
         assert_eq!(
-            rtf_to_text(br"{\rtf1\ansicpg1234 a}"),
+            rtf_to_text(br"{\rtf1\uc1 \u-10179?\u-8704? \ldblquote x\rdblquote\emdash }").unwrap(),
+            "\u{1f600} \u{201c}x\u{201d}\u{2014}"
+        );
+        assert_eq!(
+            rtf_to_text(br"{\rtf1\uc1 \u-10179? x}"),
+            Err("rtf_undecodable")
+        );
+        assert_eq!(
+            rtf_to_text(br"{\rtf1\ansicpg932 \'83}"),
+            Err("rtf_undecodable")
+        );
+        // ASCII is certain in a code page PSTD cannot decode; other bytes are not.
+        assert_eq!(rtf_to_text(br"{\rtf1\ansicpg1234 a}").unwrap(), "a");
+        assert_eq!(
+            rtf_to_text(br"{\rtf1\ansicpg1234 \'e9}"),
             Err("rtf_code_page_unsupported")
         );
     }
@@ -619,7 +832,15 @@ mod tests {
         let undecodable = body_payload("latin", "html", b"<p>caf\xe9</p>".to_vec(), None);
         let messages = ["html-only", "rtf-only", "rtf-html", "text-only", "latin"];
         let payloads = [html, rtf, encapsulated, text, undecodable];
-        let (records, derived) = body_representations(messages, &payloads);
+        let run = || {
+            let mut derived = Vec::new();
+            let records = body_representations(messages, &payloads, |payload| {
+                derived.push(payload);
+                Ok::<_, std::convert::Infallible>(())
+            });
+            (records.unwrap(), derived)
+        };
+        let (records, derived) = run();
         let some = |value: &str| Some(value.to_string());
         let row = |representation: &str, coverage: &str, transformation: Option<String>| {
             (
@@ -722,6 +943,6 @@ mod tests {
             derived_text.source_sha256,
             Some(payloads[0].record.sha256.clone())
         );
-        assert_eq!(body_representations(messages, &payloads).0, records);
+        assert_eq!(run().0, records);
     }
 }
