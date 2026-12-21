@@ -306,6 +306,7 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     // A Unicode character is not decoded, so recover nothing
                     // rather than its fallback text.
                     "u" if text => return None,
+                    "{" | "}" | "\\" if text => output.push_str(&word),
                     // Nor is another control symbol.
                     symbol
                         if text
@@ -314,7 +315,6 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     {
                         return None
                     }
-                    "{" | "}" | "\\" if text => output.push_str(&word),
                     destination if SKIP_DESTINATIONS.contains(&destination) => state.skip = true,
                     _ if state.ignorable && !state.htmltag => state.skip = true,
                     _ => {}
@@ -696,6 +696,20 @@ mod tests {
                 .recovered_html
                 .as_deref(),
             Some("<b></b>")
+        );
+        // Escaped braces and backslashes are text.
+        assert_eq!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}a\\{b\\}c\\\\d}")
+                .recovered_html
+                .as_deref(),
+            None,
+            "a backslash in the output is never recovered"
+        );
+        assert_eq!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}a\\{b\\}c}")
+                .recovered_html
+                .as_deref(),
+            Some("<b>a{b}c")
         );
         // Special characters are decoded.
         assert_eq!(
