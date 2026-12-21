@@ -70,6 +70,7 @@ data/
   recipients.jsonl
   message_references.jsonl
   bodies.jsonl
+  body_representations.jsonl
   email_content.jsonl
   attachments.jsonl
   attachment_text.jsonl (when `--attachment-text office-pdf` is enabled)
@@ -80,6 +81,7 @@ data/
 bodies/
   <message-key>.txt
   <message-key>.html
+  derived/<message-key>.<transformation>.txt|html
 
 attachments/
   <message-key>/
@@ -132,6 +134,29 @@ A native `PidTagEmailAddress` value must not be labelled SMTP unless authoritati
 ### Bodies
 
 Body records should identify body type, archive path, encoding, size, hash, and status. Raw body artefacts remain available as files in TAR; the reconstruction JSONL additionally embeds exact base64 bytes so a consumer can rebuild the message without reopening the PST.
+
+### Body representations
+
+`body_representations.jsonl` has three rows per message, `text`, `html` and `rtf`,
+saying how each representation Outlook can show is available:
+
+| `origin` | `coverage` | Meaning |
+|---|---|---|
+| `source` | `SOURCE_BODY_PRESENT` | the PST stores it: the row repeats the `bodies.jsonl` key, path, size and hash |
+| `derived` | `DERIVED_REPRESENTATION_AVAILABLE` | PSTD computed it from a stored body: `source_body_key` and `source_sha256` name the input, `transformation` the rule, and the UTF-8 result is at `archive_path` under `bodies/derived/` |
+| `unavailable` | `SOURCE_BODY_MISS` | neither; `status` is `not_derived; reason=…` |
+
+The transformations are `html_to_text_v1` (text from HTML), `rtf_to_text_v1` (text
+from RTF that does not encapsulate HTML), `rtf_fromhtml_to_html_v1` (the HTML an RTF
+body encapsulates with `\fromhtml1`) and `rtf_fromhtml_to_text_v1`. Text comes from
+HTML before RTF. Every derived row has `status: derived_lossy`: markup, formatting
+and layout are dropped. Nothing is derived from HTML whose charset is neither
+declared, given by a byte order mark, nor valid UTF-8 (`html_charset_unknown`), from
+RTF that fails validation (`rtf_invalid`) or uses a code page PSTD cannot decode,
+from an encrypted body (`encrypted_source`), or into RTF
+(`rtf_derivation_unsupported`). A derived body larger than 16 MiB is not written.
+Derived bodies never replace source bodies: `bodies.jsonl`, `email_content.jsonl`
+and the EML, mbox and MSG profiles use source bodies only.
 
 ### Reconstructible email content
 

@@ -204,7 +204,7 @@ PSTD-unsupported statuses. None are promoted to ordinary email.
 | BODY-01 | Plain text | Partial | Charset and body-only producer coverage, including validated String8 code-page selection and four common East Asian code pages; broader item-level and producer coverage remains open. |
 | BODY-02 | HTML binary/string forms | Partial | Valid direct HTML, locator, raw, and malformed cases. |
 | BODY-03 | Compressed/generic RTF | Partial | LZFu bodies decode under the [MS-OXRTFCP] checksum, pinned by the specification's example and four Outlook-written fixture bodies; a wider producer corpus remains. |
-| BODY-04 | RTF-to-HTML `fromhtml` | Partial | Broader valid and invalid RTF/HTML fixtures. |
+| BODY-04 | RTF-to-HTML `fromhtml` | Partial | Encapsulated HTML, and text from HTML or RTF, are written as derived body representations with their input and transformation (`body_representations.jsonl`); broader valid and invalid RTF/HTML fixtures and an Outlook COM comparison remain. |
 | BODY-05 | Report text | Gap | Report record and multipart/report output. |
 | BODY-06 | Encrypted text/HTML preservation | Partial | Valid `PR_ENCRYPTED_BODY`/`PR_ENCRYPTED_HTML_BODY` bytes are retained as hashed opaque body artefacts, projected as non-authoritative base64 MIME, and rejected when reference-shaped or over-limit; broad encrypted-item and reader differential corpus remains. |
 | BODY-07 | MIME alternative/mixed | Partial | Semantic parser comparison across body/attachment combinations. |

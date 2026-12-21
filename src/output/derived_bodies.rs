@@ -590,7 +590,7 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
             b'\\' => {
                 let (word, number, next) = rtf::read_control(input, index).ok_or("rtf_control")?;
                 index = next;
-                if word == "hex" {
+                if word == "'" {
                     if to_skip > 0 {
                         to_skip -= 1;
                     } else if !group.skip {
@@ -944,5 +944,26 @@ mod tests {
             Some(payloads[0].record.sha256.clone())
         );
         assert_eq!(run().0, records);
+    }
+
+    #[test]
+    fn nothing_is_derived_from_an_encrypted_body() {
+        let mut encrypted = body_payload("sealed", "encrypted", vec![1, 2, 3], None);
+        encrypted.record.status = "encrypted_body_opaque; source_property=0x6f04_0102".into();
+        let records = body_representations(["sealed"], &[encrypted], |_| {
+            Err::<(), _>("no payload is written")
+        })
+        .unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.status.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "not_derived; reason=encrypted_source",
+                "not_derived; reason=encrypted_source",
+                "not_derived; reason=rtf_derivation_unsupported"
+            ]
+        );
     }
 }
