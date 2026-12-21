@@ -6,8 +6,8 @@ volume, behind one router that returns the same pages a single index would.
 
 ## Target and recommendation
 
-Target, set on 21 December 2026: 45M messages, 50 requests/s, every search answered within one
-second in total. Search may be briefly unavailable while a part restarts, so a second copy is
+Target, set on 21 December 2026: 45M messages, a peak of 50 requests/s, every search answered within
+one second in total. Average load is about 50 requests an hour, on weekdays in business hours only. Search may be briefly unavailable while a part restarts, so a second copy is
 not needed.
 
 **Test one large node before building the split.** One HIGHMEM_X64_M node has enough memory for
@@ -85,17 +85,35 @@ These are list-price estimates; no 45M service has been run.
 
 * The volume price assumes that all provisioned IOPS and throughput are billed. The price table
   does not say whether the default 3,000 IOPS and 125 MiB/s are included.
-* Running 260 hours a month (12 hours on weekdays) cuts the large node to $794. Volumes are
-  still billed while a service is suspended.
-* Responses averaged 8.6 KB over the test queries. A constant 50 requests/s for a month would send
-  1.1 TB, or about $160 at the $140/TB internet rate.
+* Responses averaged 8.6 KB over the test queries, so transfer cost is negligible at 50 requests an
+  hour, even at the $140/TB internet rate.
 * Enterprise edition in Sydney is $4.05 per credit, which makes the large node $3,282.
 * Not included: warehouse time for exports, builds, the source tables, and the gateway if it
   needs its own node.
 
-A cheaper option is one HIGHMEM_X64_S node ($562) with a 300 GiB, 20,000 IOPS volume ($197), about
+A cheaper option at 730 hours is one HIGHMEM_X64_S node ($562) with a 300 GiB, 20,000 IOPS volume ($197), about
 $760 in total. The index would not fit in memory, so meeting one second would first need
 `mail-index` to issue a query's reads in parallel. That is untested.
+
+### Running in business hours only
+
+At 10 hours on weekdays, about 217 hours a month, the large node costs $661. With its volume and
+stage storage the total is about $767. Volumes are billed while the service is suspended.
+
+* **Use a schedule, not an idle timer.** A Snowflake task can resume the service before the day
+  starts and suspend it afterwards. At 50 requests an hour spread evenly, a gap of 10 minutes
+  would happen about once in eight days, so an idle timer would rarely fire during the day.
+* **Snowflake's own idle timer does not fit.** `AUTO_SUSPEND_SECS` on a service is a preview feature
+  and counts only service-function queries, not requests to an endpoint. A service used through
+  an endpoint would look idle. An idle timer would have to be driven by the service's own request
+  counter.
+* **Estimated start, about 4 to 6 minutes.** Nodes took roughly 1 to 3 minutes to start in the
+  volume tests (CPU_X64_M). Reading 194 GiB into memory would take 3.3 minutes at 1,000 MiB/s, or
+  about 2 at the 1,638 MiB/s measured on the fastest volume. Copying from the stage instead
+  would take about 9.4 minutes at the measured 350 MiB/s.
+* **Searches could be answered while loading,** but slower than the one-second target.
+
+Step 1 should measure this start time.
 
 ## Design
 
@@ -183,7 +201,7 @@ load test work unchanged.
 
 | Step | Work | Done when |
 |---|---|---|
-| 1 | Load-test one service at 45M messages on HIGHMEM_X64_M, with the index read into memory first. Generate and build the corpus on SPCS | It answers 50 requests/s with a maximum under one second and the plan stops here, or there is a measured reason to split |
+| 1 | Load-test one service at 45M messages on HIGHMEM_X64_M, with the index read into memory first. Generate and build the corpus on SPCS | It answers 50 requests/s with a maximum under one second, its start time from suspended is known, and the plan stops here, or there is a measured reason to split |
 | 2 | Split the export, build per split, write the release file | 380 queries and the 60,000-change delta merge to the reference digests |
 | 3 | Make the four `serve` changes | Existing acceptance tests pass, plus a test per change |
 | 4 | Build `mail-index route` | Paging equals the single index, and killing or stalling a split gives an error, never a short page |
