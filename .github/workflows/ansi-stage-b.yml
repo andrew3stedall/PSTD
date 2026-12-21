@@ -139,7 +139,7 @@ jobs:
           assert recipients[0]['recipient_type'] == 'to', recipients
           assert recipients[0]['display_name'] == 'Recipient', recipients
           assert recipients[0]['smtp_address'] == 'recipient@example.test', recipients
-          assert recipients[0]['resolution_status'] == 'smtp_available', recipients
+          assert recipients[0]['resolution_status'] == 'smtp_stored_directly', recipients
           assert len(bodies) == 1, bodies
           assert bodies[0]['body_type'] == 'text', bodies
           assert bodies[0]['status'] == 'extracted', bodies

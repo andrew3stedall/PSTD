@@ -44,6 +44,9 @@ def main():
             ]:
                 if f"pub fn {iterator}" not in (baseline / f"src/output/{module}.rs").read_text():
                     example = example.replace(iterator, collecting)
+            # The head example fills every record field; drop one the baseline lacks (#606).
+            if "resolution_evidence" not in (baseline / "src/output/metadata.rs").read_text():
+                example = example.replace("            resolution_evidence: None,\n", "")
             (baseline / "examples").mkdir(exist_ok=True)
             (baseline / source.relative_to(root)).write_text(example)
             # The repository does not track Cargo.lock. Resolve once, then use

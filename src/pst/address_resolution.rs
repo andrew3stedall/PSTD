@@ -96,6 +96,10 @@ pub fn parse_entry_id(raw: &[u8], charset: Option<&str>) -> ParsedEntryId {
             return ParsedEntryId::Malformed;
         }
         parse_address_book(&raw[20..]).unwrap_or(ParsedEntryId::Malformed)
+    } else if flags[1..] != [0; 3] || provider == [0; 16] || raw.len() <= 20 {
+        // [MS-OXCDATA] 2.2.1: the last three flag bytes are zero, a
+        // provider UID is never all zero, and provider data follows it.
+        ParsedEntryId::Malformed
     } else {
         ParsedEntryId::OtherProvider
     }
@@ -110,16 +114,25 @@ fn parse_one_off(body: &[u8], charset: Option<&str>) -> Option<ParsedEntryId> {
     let mut rest = &body[4..];
     let mut strings = Vec::with_capacity(3);
     for _ in 0..3 {
+        // A string that does not decode cleanly makes the EntryID malformed.
         let (value, tail) = if flags & ONE_OFF_UNICODE != 0 {
             let units = rest.as_chunks::<2>().0;
             let end = units.iter().position(|unit| *unit == [0, 0])?;
-            (utf16le_lossy(&rest[..end * 2], false), &rest[end * 2 + 2..])
+            let text = String::from_utf16(
+                &units[..end]
+                    .iter()
+                    .map(|unit| u16::from_le_bytes(*unit))
+                    .collect::<Vec<_>>(),
+            )
+            .ok()?;
+            (text, &rest[end * 2 + 2..])
         } else {
             let end = rest.iter().position(|byte| *byte == 0)?;
-            (
-                decode_string8_with_status(&rest[..end], charset).0,
-                &rest[end + 1..],
-            )
+            let (text, had_errors) = decode_string8_with_status(&rest[..end], charset);
+            if had_errors {
+                return None;
+            }
+            (text, &rest[end + 1..])
         };
         strings.push(value);
         rest = tail;
@@ -144,10 +157,18 @@ fn parse_address_book(body: &[u8]) -> Option<ParsedEntryId> {
     if version != 1 {
         return None;
     }
+    // The address book object types that [MS-OXCDATA] 2.2.5.2 defines.
+    if !matches!(object_type, 0x00..=0x06 | 0x100..=0x102 | 0x200) {
+        return None;
+    }
     let dn = &body[8..];
-    // X500DN: an 8-bit ASCII string whose terminator ends the EntryID.
+    // X500DN: a printable ASCII DN, starting with `/`, whose terminator ends
+    // the EntryID.
     let end = dn.iter().position(|byte| *byte == 0)?;
-    if end + 1 != dn.len() || end == 0 || !dn[..end].is_ascii() {
+    if end + 1 != dn.len()
+        || dn.first() != Some(&b'/')
+        || !dn[..end].iter().all(|byte| (0x20..0x7f).contains(byte))
+    {
         return None;
     }
     Some(ParsedEntryId::AddressBook {
@@ -257,7 +278,15 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
                 },
                 format!("{email}+{type_name}"),
             ),
-            None => native(NATIVE_ADDRESS_ONLY, email.to_string()),
+            // With no stored type, an Address Book EntryID still says the
+            // identity is an Exchange one.
+            None => match &sources.entry_id {
+                Some((ParsedEntryId::AddressBook { .. }, name)) => native(
+                    NATIVE_EXCHANGE_ADDRESS_ONLY,
+                    format!("{email}+{name}:address_book"),
+                ),
+                _ => native(NATIVE_ADDRESS_ONLY, email.to_string()),
+            },
         };
     }
     if let Some((entry_id, name)) = &sources.entry_id {
@@ -524,9 +553,32 @@ mod tests {
             ParsedEntryId::Malformed
         );
 
-        let mut other = book;
+        let mut other = book.clone();
         other[4] ^= 0xff;
         assert_eq!(parse_entry_id(&other, None), ParsedEntryId::OtherProvider);
+        // A zeroed header, reserved flag bits, or no provider data after it.
+        assert_eq!(parse_entry_id(&[0; 24], None), ParsedEntryId::Malformed);
+        let mut reserved = other.clone();
+        reserved[2] = 1;
+        assert_eq!(parse_entry_id(&reserved, None), ParsedEntryId::Malformed);
+        assert_eq!(parse_entry_id(&other[..20], None), ParsedEntryId::Malformed);
+        // An unknown object type, or a DN that is not a printable path.
+        let mut typed = book;
+        typed[24] = 7;
+        assert_eq!(parse_entry_id(&typed, None), ParsedEntryId::Malformed);
+        assert_eq!(
+            parse_entry_id(&address_book("O=ORG"), None),
+            ParsedEntryId::Malformed
+        );
+        assert_eq!(
+            parse_entry_id(&address_book("/O=\x01"), None),
+            ParsedEntryId::Malformed
+        );
+        // A one-off string that is not valid UTF-16.
+        let mut surrogate = one_off(true, "Ann", "SMTP", "a");
+        let at = surrogate.len() - 4;
+        surrogate[at..at + 2].copy_from_slice(&0xd800u16.to_le_bytes());
+        assert_eq!(parse_entry_id(&surrogate, None), ParsedEntryId::Malformed);
     }
 
     fn sources() -> IdentitySources {
