@@ -19,8 +19,9 @@ tokens of its header and no other `\fromhtml` or `\fromtext` is, and nothing fol
 are read as Windows-1252 only, so another document code page (`\ansicpg`, `\mac`, `\pc`
 or `\pca`) recovers nothing; a font's own `\fcharset` is not considered. A `\uN` Unicode
 character, which is not decoded yet, or an unknown control symbol also recovers nothing;
-special characters such as `\~`, `\emdash` and `\lquote` are decoded, and a bare
-`\htmltag` outside a `{\*\htmltag` group is malformed. A malformed control escape makes RTF invalid. Uncompressed RTF is accepted with either raw size and
+special characters such as `\~`, `\emdash` and `\lquote` are decoded, a bare
+`\htmltag` outside a `{\*\htmltag` group, or a `\*` not at the start of a group, is
+malformed. A malformed control escape makes RTF invalid. Uncompressed RTF is accepted with either raw size and
 any CRC, as [MS-OXRTFCP] says readers ignore it. An escaped brace or `\binN` data in RTF
 no longer counts as a group. The stored body bytes in `bodies/` are unchanged.
 

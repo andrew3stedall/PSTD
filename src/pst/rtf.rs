@@ -173,6 +173,8 @@ struct HtmlState {
     htmlrtf: bool,
     htmltag: bool,
     ignorable: bool,
+    /// Nothing but line breaks since the group's `{`.
+    group_start: bool,
 }
 
 /// Destinations whose text is never HTML.
@@ -243,6 +245,7 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
         htmlrtf: false,
         htmltag: false,
         ignorable: false,
+        group_start: false,
     }];
     let mut index = 0usize;
     while index < input.len() {
@@ -262,6 +265,7 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                 // A group inside a tag is not itself a tag.
                 state.ignorable = false;
                 state.htmltag = false;
+                state.group_start = true;
                 stack.push(state);
                 index += 1;
             }
@@ -276,6 +280,7 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                 let (word, number, next) = read_control(input, index)?;
                 index = next;
                 let state = stack.last_mut()?;
+                let group_start = std::mem::take(&mut state.group_start);
                 if word == "bin" {
                     // Binary data, never text or controls.
                     index = index.checked_add(usize::try_from(number?).ok()?)?;
@@ -286,6 +291,8 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                 }
                 let text = !state.skip && !state.htmlrtf;
                 match word.as_str() {
+                    // `\*` marks a destination only at the start of a group.
+                    "*" if !group_start => return None,
                     "*" => state.ignorable = true,
                     // A `{\*\htmltag` group ends RTF-only content, but not a
                     // destination that is never HTML; a bare `\htmltag` is
@@ -321,7 +328,10 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                 }
             }
             byte => {
-                let state = stack.last()?;
+                let state = stack.last_mut()?;
+                if byte != b'\r' && byte != b'\n' {
+                    state.group_start = false;
+                }
                 if !state.skip && !state.htmlrtf && byte != b'\r' && byte != b'\n' {
                     // RTF text is 7-bit; other bytes are escaped.
                     if !byte.is_ascii() {
@@ -413,6 +423,8 @@ fn special_char(word: &str) -> Option<char> {
         "zwnj" => '\u{200c}',
         "ltrmark" => '\u{200e}',
         "rtlmark" => '\u{200f}',
+        "zwbo" => '\u{200b}',
+        "zwnbo" => '\u{feff}',
         _ => return None,
     })
 }
@@ -710,6 +722,26 @@ mod tests {
                 .recovered_html
                 .as_deref(),
             Some("<b>a{b}c")
+        );
+        // `\*` is not a destination mark inside a group.
+        assert!(validate(
+            b"{\\rtf1\\fromhtml1{\\*\\htmltag <p>}\\htmlrtf hidden\\*\\htmltag64 visible}"
+        )
+        .recovered_html
+        .is_none());
+        assert_eq!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <style>p \\{x\\}</style>}}")
+                .recovered_html
+                .as_deref(),
+            Some("<style>p {x}</style>")
+        );
+        assert_eq!(
+            validate(
+                b"{\\rtf1\\fromhtml1{\\*\\htmltag <p>}a\\\r\nb\\\nc\\-d\\_e\\lquote f\\zwbo g}"
+            )
+            .recovered_html
+            .as_deref(),
+            Some("<p>a\nb\nc\u{ad}d\u{2011}e\u{2018}f\u{200b}g")
         );
         // Special characters are decoded.
         assert_eq!(
