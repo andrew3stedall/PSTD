@@ -44,7 +44,9 @@ BLOCK = 4 << 20
 
 def log(test, **fields):
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-    print(json.dumps({"t": now, "test": test, **fields}), flush=True)
+    # One write, so that lines from two threads do not run together.
+    sys.stdout.write(json.dumps({"t": now, "test": test, **fields}) + "\n")
+    sys.stdout.flush()
 
 
 def packs_of(root, manifest):
