@@ -24,7 +24,9 @@ const ENTRY_ID_LEN: usize = 24;
 /// How the wastebasket folder was identified, or why it was not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Wastebasket {
-    Folder(NodeId),
+    /// The wastebasket folder, and the top of the mailbox ([MS-PST] 2.4.3.1)
+    /// it must be found below.
+    Folder { node: NodeId, ipm_subtree: NodeId },
     /// The store gives no wastebasket; nothing is marked deleted.
     Absent(&'static str),
     /// The store names a wastebasket that cannot be trusted.
@@ -34,7 +36,7 @@ pub enum Wastebasket {
 impl Wastebasket {
     pub fn status(&self) -> String {
         match self {
-            Self::Folder(node) => {
+            Self::Folder { node, .. } => {
                 format!("wastebasket_from_store_entry_id; node=node_{:x}", node.0)
             }
             Self::Absent(reason) => format!("wastebasket_absent; reason={reason}"),
@@ -42,9 +44,10 @@ impl Wastebasket {
         }
     }
 
-    pub fn folder(&self) -> Option<NodeId> {
+    /// The wastebasket folder and the IPM subtree folder.
+    pub fn folder(&self) -> Option<(NodeId, NodeId)> {
         match self {
-            Self::Folder(node) => Some(*node),
+            Self::Folder { node, ipm_subtree } => Some((*node, *ipm_subtree)),
             _ => None,
         }
     }
@@ -115,8 +118,11 @@ pub fn wastebasket_from_store(store: &PropertyContext) -> Wastebasket {
         .and_then(|subtree| folder_entry_id(subtree, record_key).ok());
     match subtree {
         None => Wastebasket::Rejected("ipm_subtree_unavailable"),
+        Some(subtree) if subtree.0 == NID_ROOT_FOLDER => {
+            Wastebasket::Rejected("ipm_subtree_unavailable")
+        }
         Some(subtree) if subtree == node => Wastebasket::Rejected("entry_id_ipm_subtree"),
-        Some(_) => Wastebasket::Folder(node),
+        Some(ipm_subtree) => Wastebasket::Folder { node, ipm_subtree },
     }
 }
 
@@ -172,6 +178,41 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_block_makes_the_store_untrusted() {
+        use crate::pst::header::PstHeader;
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/upstream/tika-testPST.pst"
+        );
+        let reader = PstByteReader::open(path).unwrap();
+        let header = PstHeader::parse(&reader).unwrap();
+        let limits = ParserLimits::default();
+        let mut bbt = BbtIndex::load_root_with_limits_for_variant(
+            &reader,
+            header.roots.bbt_root,
+            limits,
+            header.variant,
+        )
+        .unwrap();
+        let nbt = NbtIndex::load_root_with_limits_for_variant(
+            &reader,
+            header.roots.nbt_root,
+            limits,
+            header.variant,
+        )
+        .unwrap();
+        assert_eq!(bbt.duplicate_entry_count, 0);
+        assert!(load_wastebasket(&reader, &bbt, &nbt, limits)
+            .folder()
+            .is_some());
+        bbt.duplicate_entry_count = 1;
+        assert_eq!(
+            load_wastebasket(&reader, &bbt, &nbt, limits),
+            Wastebasket::Rejected("block_index_ambiguous")
+        );
+    }
+
+    #[test]
     fn a_wastebasket_needs_a_usable_ipm_subtree_to_differ_from() {
         let named = |values: &[(u32, Vec<u8>, &str)]| {
             let mut all = vec![
@@ -193,12 +234,17 @@ mod tests {
             (entry_id([0; 4], [8; 16], 0x8022), "ok"),
             (entry_id([0; 4], UID, 0x200024), "ok"),
             (entry_id([0; 4], UID, 0x8022), UNRESOLVED_REFERENCE_STATUS),
+            // The root folder is above the mailbox top, never it.
+            (entry_id([0; 4], UID, 0x122), "ok"),
         ] {
             assert_eq!(named(&[(tag, raw, status)]), unavailable);
         }
         assert_eq!(
             named(&[subtree(0x8022)]),
-            Wastebasket::Folder(NodeId(0x8062))
+            Wastebasket::Folder {
+                node: NodeId(0x8062),
+                ipm_subtree: NodeId(0x8022)
+            }
         );
     }
 
@@ -214,7 +260,13 @@ mod tests {
             ),
         ]);
         let found = wastebasket_from_store(&context);
-        assert_eq!(found, Wastebasket::Folder(NodeId(0x8062)));
+        assert_eq!(
+            found,
+            Wastebasket::Folder {
+                node: NodeId(0x8062),
+                ipm_subtree: NodeId(0x8022)
+            }
+        );
         assert_eq!(
             found.status(),
             "wastebasket_from_store_entry_id; node=node_8062"

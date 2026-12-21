@@ -42,8 +42,8 @@ use crate::pst::folder_tree::{
 use crate::pst::header::PstHeader;
 use crate::pst::header_projection;
 use crate::pst::item_envelope::{
-    build_item_envelopes, build_item_routing_counts, mark_embedded_deleted, FOLDER_NODE_DUPLICATED,
-    FOLDER_ROLE_DELETED_ITEMS, MESSAGE_PARENT_CONFLICT,
+    build_item_envelopes, build_item_routing_counts, has_status, mark_embedded_deleted,
+    FOLDER_NODE_DUPLICATED, FOLDER_ROLE_DELETED_ITEMS, MESSAGE_PARENT_CONFLICT,
 };
 use crate::pst::limits::{InputLimits, ParserLimits};
 use crate::pst::message_metadata::{message_from_properties, status_row};
@@ -533,13 +533,31 @@ fn extract_metadata_with_limits(
     }
     let wastebasket = load_wastebasket(&reader, &bbt, &nbt, limits);
     match wastebasket.folder() {
-        Some(node) => {
+        Some((node, subtree)) => {
             let identity = format!("node_{:x}", node.0);
+            let subtree_identity = format!("node_{:x}", subtree.0);
+            let inside = within_folder(
+                &folders,
+                &identity,
+                &subtree_identity,
+                &folder_discovery.duplicated_folder_nodes,
+            );
             let mut matches = folders
                 .iter_mut()
                 .filter(|folder| folder.folder_node_id.as_deref() == Some(identity.as_str()));
             let duplicated = folder_discovery.duplicated_folder_nodes.contains(&identity);
             match (matches.next(), matches.next()) {
+                // The wastebasket is inside the mailbox, so naming it cannot
+                // hide mail outside it.
+                (Some(_), None) if !duplicated && !inside => {
+                    issues.push(StatusRecord::info(
+                        run_id,
+                        "wastebasket_outside_ipm_subtree",
+                        format!(
+                            "The store names {identity} as Deleted Items, but it is not a decoded folder below the mailbox top {subtree_identity}, so no item is marked deleted."
+                        ),
+                    ));
+                }
                 (Some(folder), None) if !duplicated => {
                     folder.folder_role = Some(FOLDER_ROLE_DELETED_ITEMS.to_string());
                     folder.status = format!("{}; {}", folder.status, wastebasket.status());
@@ -1305,7 +1323,7 @@ fn extract_metadata_with_limits(
     );
     let parent_conflicts = items
         .iter()
-        .filter(|item| item.provenance_status.ends_with(MESSAGE_PARENT_CONFLICT))
+        .filter(|item| has_status(&item.provenance_status, MESSAGE_PARENT_CONFLICT))
         .count();
     if parent_conflicts > 0 {
         issues.push(StatusRecord::info(
@@ -2241,6 +2259,51 @@ fn message_recipient_records(
         .unwrap_or_default()
 }
 
+/// Whether the folder on node `inner` lies strictly below the folder on node
+/// `outer`, by the decoded folders' parent links. Each must be decoded once and
+/// not repeated in the node index, and the top must not be the root folder.
+fn within_folder(
+    folders: &[FolderRecord],
+    inner: &str,
+    outer: &str,
+    duplicated: &HashSet<String>,
+) -> bool {
+    let only = |node: &str| {
+        let mut found = folders
+            .iter()
+            .filter(|folder| folder.folder_node_id.as_deref() == Some(node));
+        match (found.next(), found.next()) {
+            (Some(folder), None) if !duplicated.contains(node) => Some(folder),
+            _ => None,
+        }
+    };
+    let (Some(inner), Some(outer)) = (only(inner), only(outer)) else {
+        return false;
+    };
+    if outer.parent_folder_key.is_none() {
+        return false;
+    }
+    let parents: HashMap<&str, Option<&str>> = folders
+        .iter()
+        .map(|folder| {
+            (
+                folder.folder_key.as_str(),
+                folder.parent_folder_key.as_deref(),
+            )
+        })
+        .collect();
+    let mut key = inner.parent_folder_key.as_deref();
+    // The parent links are a tree, but a bound keeps a damaged one finite.
+    for _ in 0..folders.len() {
+        match key {
+            Some(current) if current == outer.folder_key => return true,
+            Some(current) => key = parents.get(current).copied().flatten(),
+            None => return false,
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2249,6 +2312,48 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/upstream/tika-testPST.pst"
     );
+
+    #[test]
+    fn the_wastebasket_must_be_a_folder_below_the_ipm_subtree() {
+        let folder = |key: &str, node: &str, parent: Option<&str>| FolderRecord {
+            pst_id: "pst-test".to_string(),
+            folder_key: key.to_string(),
+            parent_folder_key: parent.map(str::to_string),
+            folder_path: format!("/{key}"),
+            folder_name: key.to_string(),
+            folder_node_id: Some(node.to_string()),
+            item_count_total: None,
+            child_folder_count: None,
+            status: "folder_test".to_string(),
+            item_count_unread: None,
+            item_count_associated: None,
+            has_subfolders: None,
+            folder_role: None,
+        };
+        let folders = vec![
+            folder("root", "node_122", None),
+            folder("top", "node_8022", Some("root")),
+            folder("trash", "node_8062", Some("top")),
+            folder("old", "node_8102", Some("trash")),
+        ];
+        let none = HashSet::new();
+        let within = |inner, outer| within_folder(&folders, inner, outer, &none);
+        assert!(within("node_8062", "node_8022"));
+        assert!(within("node_8102", "node_8022"));
+        // Not the subtree itself, not above it, and never a folder that was
+        // not decoded or the root folder as the top.
+        assert!(!within("node_8022", "node_8022"));
+        assert!(!within("node_8022", "node_8062"));
+        assert!(!within("node_8062", "node_9992"));
+        assert!(!within("node_8062", "node_122"));
+        let repeated = HashSet::from(["node_8022".to_string()]);
+        assert!(!within_folder(
+            &folders,
+            "node_8062",
+            "node_8022",
+            &repeated
+        ));
+    }
 
     fn warning_codes(output: &MetadataExtractionOutput) -> Vec<&str> {
         output

@@ -13,6 +13,11 @@ use crate::pst::message_table::{
 use crate::pst::nbt::NbtEntry;
 use crate::pst::primitives::NodeId;
 
+/// Whether a `; `-joined status names `marker`.
+pub fn has_status(status: &str, marker: &str) -> bool {
+    status.split("; ").any(|part| part == marker)
+}
+
 pub fn build_item_envelopes(
     pst_id: &str,
     folders: &[FolderRecord],
@@ -59,6 +64,17 @@ pub fn build_item_envelopes_with_policy(
         .filter(|folder| deleted_folders.contains(folder.folder_key.as_str()))
         .filter_map(|folder| folder.folder_node_id.as_deref())
         .collect();
+    // A message node the node index repeats keeps every parent it names, so
+    // the result does not depend on which entry comes first.
+    let mut parents_by_node: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for entry in nbt_entries {
+        if let Some(parent) = entry.parent_node_id {
+            parents_by_node
+                .entry(entry.node_id)
+                .or_default()
+                .push(parent);
+        }
+    }
     for (ordinal, folder) in folders.iter().enumerate() {
         let node_identity = folder.folder_node_id.clone();
         let envelope = ItemEnvelope {
@@ -131,18 +147,25 @@ pub fn build_item_envelopes_with_policy(
         let in_deleted_folder = folder_key
             .as_deref()
             .is_some_and(|key| deleted_folders.contains(key));
-        // The node index also names the message's folder. When that folder is
-        // not a deleted one, one contents row does not hide the message.
+        // The node index also names the message's folder. When any entry for
+        // the node names a folder that is not a deleted one, one contents row
+        // does not hide the message.
+        let node_type = message_node_type(entry.node_id);
         let parent_conflict = in_deleted_folder
-            && entry.parent_node_id.is_some_and(|parent| {
-                parent.0 != 0 && !deleted_nodes.contains(node_identity(parent).as_str())
-            });
+            && node_type == Some(MessageNodeType::NormalMessage)
+            && entry
+                .parent_node_id
+                .iter()
+                .chain(parents_by_node.get(&entry.node_id).into_iter().flatten())
+                .any(|parent| {
+                    parent.0 != 0 && !deleted_nodes.contains(node_identity(*parent).as_str())
+                });
         let provenance_status = if parent_conflict {
             format!("{provenance_status}; {MESSAGE_PARENT_CONFLICT}")
         } else {
             provenance_status
         };
-        let visibility = match message_node_type(entry.node_id) {
+        let visibility = match node_type {
             Some(MessageNodeType::AssociatedMessage) => ItemVisibility::Associated,
             Some(MessageNodeType::NormalMessage) if in_deleted_folder && !parent_conflict => {
                 ItemVisibility::Deleted
@@ -420,7 +443,7 @@ pub fn build_item_routing_counts(
     let mut duplicated_keys = HashSet::new();
     for folder in folders {
         let key = Some(folder.folder_key.clone());
-        if folder.status.ends_with(FOLDER_NODE_DUPLICATED) {
+        if has_status(&folder.status, FOLDER_NODE_DUPLICATED) {
             duplicated_keys.insert(folder.folder_key.as_str());
         }
         if indexes.contains_key(&key) {
@@ -1101,9 +1124,8 @@ mod tests {
             .iter()
             .filter(|item| item.visibility == ItemVisibility::Visible)
             .filter_map(|item| {
-                let conflict = item
-                    .provenance_status
-                    .ends_with(super::MESSAGE_PARENT_CONFLICT);
+                let conflict =
+                    super::has_status(&item.provenance_status, super::MESSAGE_PARENT_CONFLICT);
                 let node = item.source.node_id.as_deref()?;
                 (item.record_kind == EnvelopeRecordKind::Item && conflict).then_some(node)
             })
@@ -1116,6 +1138,60 @@ mod tests {
             .filter(|item| item.visibility == ItemVisibility::Deleted)
             .count();
         assert_eq!(deleted, 4);
+    }
+
+    #[test]
+    fn every_entry_for_a_repeated_message_node_counts_in_either_order() {
+        let mut trash = folder("Deleted Items", "trash", Some("node_8062"));
+        trash.folder_role = Some(super::FOLDER_ROLE_DELETED_ITEMS.to_string());
+        let inbox = folder("Inbox", "inbox", Some("node_8082"));
+        let with_parent = |node, parent| NbtEntry {
+            parent_node_id: Some(NodeId(parent)),
+            ..entry(node)
+        };
+        let message = with_parent(0x200024, 0x8062);
+        // An associated item is folder data either way.
+        let associated = with_parent(0x200028, 0x8082);
+        let candidates = [message.clone(), associated.clone()];
+        let ownership: HashMap<_, _> = candidates
+            .iter()
+            .map(|candidate| (candidate.node_id, owned("trash")))
+            .collect();
+        let repeated = with_parent(0x200024, 0x8082);
+        for index in [
+            vec![message.clone(), repeated.clone(), associated.clone()],
+            vec![repeated.clone(), message.clone(), associated.clone()],
+        ] {
+            let items = build_item_envelopes(
+                "pst-test",
+                &[trash.clone(), inbox.clone()],
+                &index,
+                &candidates,
+                &ownership,
+                &[],
+            );
+            let item = |node: &str| {
+                items
+                    .iter()
+                    .find(|item| {
+                        item.record_kind == EnvelopeRecordKind::Item
+                            && item.source.node_id.as_deref() == Some(node)
+                    })
+                    .unwrap()
+            };
+            let message = item("node_200024");
+            assert_eq!(message.visibility, ItemVisibility::Visible);
+            assert!(super::has_status(
+                &message.provenance_status,
+                super::MESSAGE_PARENT_CONFLICT
+            ));
+            let associated = item("node_200028");
+            assert_eq!(associated.visibility, ItemVisibility::Associated);
+            assert!(!super::has_status(
+                &associated.provenance_status,
+                super::MESSAGE_PARENT_CONFLICT
+            ));
+        }
     }
 
     #[test]

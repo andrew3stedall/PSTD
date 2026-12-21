@@ -157,7 +157,9 @@ Deleted Items is the folder the message store names in `PidTagIpmWastebasketEntr
 accepted only when the property is `PtypBinary`, the EntryID's provider UID equals the
 store's `PidTagRecordKey`, and its NID is a normal folder other than the root folder
 and the folder named by `PidTagIpmSubtreeEntryId`, which must itself be a valid EntryID
-of the same store. That folder has `folder_role: "deleted_items"`; a folder
+of the same store naming a folder other than the root folder. The wastebasket must be a
+decoded folder strictly below that IPM subtree folder, each decoded once and not
+repeated in the node index. That folder has `folder_role: "deleted_items"`; a folder
 name is never used, so a localized name such as `Éléments supprimés` is found too.
 Folder envelopes in that subtree, and normal messages in it, have
 `visibility: "deleted"` in `items.jsonl`, as do messages embedded in them at any
@@ -170,15 +172,15 @@ so neither `-t` nor `--include-deleted` filters them. This is
 logical Deleted Items membership, not recovery of physically deleted PST records. A
 folder recorded twice, or below one, is never marked deleted. A folder node that
 appears more than once anywhere in the node index is not nested under a parent and
-can never be Deleted Items (info diagnostic `folder_node_duplicated`). A message that a
-deleted folder's contents table lists, but whose node names a folder outside Deleted
-Items, is not marked deleted either (`message_parent_node_conflict` in its
+can never be Deleted Items (info diagnostic `folder_node_duplicated`). A normal message that
+a deleted folder's contents table lists, but any of whose node-index entries names a
+folder outside Deleted Items, is not marked deleted either (`message_parent_node_conflict` in its
 `provenance_status`, and an info diagnostic). The store's property context is read only
 when the block index repeats no block, its node and property IDs are unique and its heap
 was read structurally. When the store has no wastebasket, or it cannot
 be trusted, nothing is marked deleted and an info diagnostic (`wastebasket_absent`,
-`wastebasket_unverified`, `wastebasket_folder_not_decoded` or
-`wastebasket_folder_ambiguous`) says why.
+`wastebasket_unverified`, `wastebasket_folder_not_decoded`,
+`wastebasket_folder_ambiguous` or `wastebasket_outside_ipm_subtree`) says why.
 
 This differs from readpst on purpose. readpst 0.6.76 skips, without `-D`, any folder
 whose display name case-insensitively equals `Deleted Items`, with its subtree (read
