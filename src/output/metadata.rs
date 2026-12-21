@@ -282,6 +282,11 @@ pub struct CalendarRecord {
     /// daylight-saving gap cannot be recovered from in UTC.
     #[serde(skip)]
     pub exception_dates_local: Vec<String>,
+    /// A derived series' `dtstart` and `dtend` as its local wall times.
+    #[serde(skip)]
+    pub dtstart_local: Option<String>,
+    #[serde(skip)]
+    pub dtend_local: Option<String>,
     /// Moved or changed occurrences, UTC.
     #[serde(default)]
     pub occurrences: Vec<crate::pst::appointment::CalendarOccurrence>,

@@ -13,7 +13,11 @@ derived, and from which. The iCalendar profile writes them, with one `VEVENT` pe
 moved occurrence and a `VALARM`; a moved occurrence keeps the series' busy status,
 all-day flag and reminder unless it overrides them. Outlook's "default" reminder
 delta is 15 minutes. A clean GlobalObjectId is the UID only when it is well formed. A
-malformed recurrence keeps its raw bytes and an explicit status.
+malformed recurrence keeps its raw bytes and an explicit status. A series' start,
+end, cancelled dates and moved instances are written in its own local wall time,
+so one inside a daylight-saving gap matches the rule. A time zone that changes at
+23:59:59.999 gets no rule and says so.
+
 ## Deleted Items from the store, and reconciled folder counts (#604)
 
 Deleted Items is now the folder the message store names as its wastebasket, checked

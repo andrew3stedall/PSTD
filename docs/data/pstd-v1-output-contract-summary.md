@@ -294,14 +294,14 @@ one property, or `derived:<properties>`, a value computed from them:
 | `location` | `PidLidLocation` |
 | `timezone` | `PidLidTimeZoneDescription` |
 | `busy_status` | `PidLidBusyStatus`: free, tentative, busy, out_of_office or working_elsewhere |
-| `alarm_minutes_before` | derived: `PidLidReminderDelta`, when `PidLidReminderSet` is true; its "default" value `0x5AE980E1` is 15 minutes (`+default_sentinel` in `field_sources`) |
+| `alarm_minutes_before` | derived: `PidLidReminderDelta`, when `PidLidReminderSet` is true; its "default" value `0x5AE980E1` is 15 minutes (`+default_sentinel` in `field_sources`), and other values above `0x5AE980DF` are not a delta ([MS-OXORMDR] 2.2.1.3) |
 | `global_object_id`, `clean_global_object_id` | `PidLidGlobalObjectId`, `PidLidCleanGlobalObjectId`, uppercase hex |
 | `uid` | `PidLidCleanGlobalObjectId` when it is well formed (the [MS-OXOCAL] byte array id, no instance date, and a size field matching its data) and exactly one appointment in the run has it, else a stable PSTD ID |
 | `recurrence_raw` | `PidLidAppointmentRecur`, uppercase hex |
 | `recurrence_rule` | derived RFC 5545 RRULE from the recurrence blob, the time zone and the start |
 | `recurrence_time_zone` | `PidLidTimeZoneStruct` (biases in minutes, UTC = local + bias, and the yearly transition rules), present exactly when `recurrence_rule` is |
 | `exception_dates` | derived UTC starts of cancelled occurrences |
-| `occurrences` | derived UTC original start, start and end of moved or changed occurrences, with their subject, location, `busy_status`, `all_day` and `alarm_minutes_before`; a value the occurrence does not override is the series' own, and an occurrence that turns its reminder off has no alarm |
+| `occurrences` | derived UTC original start, start and end of moved or changed occurrences, with their subject, location, `busy_status`, `all_day` and `alarm_minutes_before`. `busy_status`, `all_day` and `alarm_minutes_before` are the series' own unless the occurrence overrides them, and an occurrence that turns its reminder off has no alarm; `summary` and `location` are null unless the occurrence overrides them (the iCalendar override `VEVENT` then repeats the series' own) |
 
 A recurrence pattern is in the appointment's local time, so `recurrence_rule` is
 evaluated in `recurrence_time_zone` from `dtstart` converted to that zone's local
@@ -314,7 +314,7 @@ a shorter month, as in Outlook. Status fields say what was decoded:
 
 - `recurrence_status`: `not_recurring`, `recurrence_decoded`,
   `recurrence_rule_not_derived; reason=…` (for example `rule_needs_time_zone`,
-  with `; time_zone=unavailable|malformed`, `series_start_mismatch`,
+  with `; time_zone=unavailable|malformed|end_of_day_transition`, `series_start_mismatch`,
   `series_end_mismatch`, `start_date_off_pattern` or Hijri patterns), `recurrence_malformed; reason=…` or `recurrence_unavailable; reason=…`
   (`name_to_id_map_unavailable` when the PST's map cannot be read, so no named
   property is readable; `pattern_without_recurring_flag` when `PidLidRecurring` is
@@ -333,9 +333,12 @@ past the day or an end before the start, an exception ending before it starts,
 or a moved occurrence that does not name a deleted instance at the series' start
 time and start on a modified date (or names the same instance as another), an
 override flag [MS-OXOCAL] does not define, a sliding pattern, a repeated deleted
-date, or a series time with seconds. A series whose exceptions cannot be placed,
+date. A series whose exceptions cannot be placed,
 including an occurrence with an unknown busy status or reminder delta, gets no rule.
-A time-zone struct needs UTC offsets under 24 hours and its repeated years to agree.
+A time-zone struct needs UTC offsets under 24 hours, its repeated years to agree,
+and transitions at a whole minute. A transition at 23:59:59.999, which some Windows
+zones use, is valid but has no whole-minute rule, so its series gets no rule and
+`; time_zone=end_of_day_transition`.
 A local time that a clock change skips keeps the offset from before the change, and
 a repeated one is its first occurrence, as in RFC 5545.
 An empty global object ID is absent.
@@ -347,10 +350,11 @@ The iCalendar profile writes these fields as `DTSTART`, `DTEND`, `LOCATION`,
 `VEVENT` with `RECURRENCE-ID` per moved occurrence, and `X-PSTD-DERIVED` naming
 the derived properties. A recurring series has a `VTIMEZONE` built from its
 `PidLidTimeZoneStruct`, and its `DTSTART`, `DTEND`, `EXDATE` and `RECURRENCE-ID`
-carry that `TZID` in local time; `EXDATE` and `RECURRENCE-ID` use the pattern's own
-local wall time, so an instance inside a daylight-saving gap still matches the one
-the rule generates. Each moved occurrence's `VEVENT` repeats its busy status, all-day
-flag and `VALARM`, since it replaces the instance. Lines are folded at 75 octets. Meeting requests,
+carry that `TZID` in local time; the series' `DTSTART` and `DTEND`, `EXDATE` and
+`RECURRENCE-ID` use the pattern's own local wall time, so a time inside a
+daylight-saving gap still matches the instance the rule generates. Each moved
+occurrence's `VEVENT` repeats its busy status, all-day flag and `VALARM`, since it
+replaces the instance, and its `X-PSTD-DERIVED` names `TRIGGER` when it has one. Lines are folded at 75 octets. Meeting requests,
 responses and cancellations, attendees, and linking schedule messages to their
 series are not yet decoded, and all-day events are written as date-times, not
 `VALUE=DATE`.

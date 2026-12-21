@@ -450,18 +450,27 @@ fn transition(bytes: &[u8]) -> Result<Option<TransitionRule>, &'static str> {
     // wMilliseconds.
     let (year, month, day_of_week, week, hour, minute) =
         (word(0), word(1), word(2), word(3), word(4), word(5));
-    // A transition is kept to the minute, so seconds must be zero.
-    if word(6) != 0 || word(7) != 0 {
+    // A transition is kept to the minute, so seconds must be zero. Some
+    // Windows zones change at 23:59:59.999, which is valid but cannot be
+    // written as a whole-minute rule, so it gets a reason of its own.
+    let end_of_day = (hour, minute, word(6), word(7)) == (23, 59, 59, 999);
+    if month == 0 && (word(6) != 0 || word(7) != 0) {
         return Err("time_zone_transition");
     }
     if month == 0 {
         return Ok(None);
+    }
+    if (word(6) != 0 || word(7) != 0) && !end_of_day {
+        return Err("time_zone_transition");
     }
     if year != 0 {
         return Err("time_zone_absolute_transition");
     }
     if month > 12 || day_of_week > 6 || !(1..=5).contains(&week) || hour > 23 || minute > 59 {
         return Err("time_zone_transition");
+    }
+    if end_of_day {
+        return Err(TIME_ZONE_END_OF_DAY);
     }
     Ok(Some(TransitionRule {
         month,
@@ -471,6 +480,9 @@ fn transition(bytes: &[u8]) -> Result<Option<TransitionRule>, &'static str> {
         minute,
     }))
 }
+
+/// The reason for a valid zone that changes at 23:59:59.999.
+pub const TIME_ZONE_END_OF_DAY: &str = "time_zone_transition_end_of_day";
 
 /// The largest UTC offset accepted, in minutes: an RFC 5545 UTC-OFFSET has
 /// hours 00-23.
@@ -950,11 +962,37 @@ pub(crate) mod tests {
             parse_appointment_recurrence(&version),
             Err("pattern_version")
         );
-        let mut frequency = good;
+        let mut frequency = good.clone();
         frequency[4] = 0x0f;
         assert_eq!(
             parse_appointment_recurrence(&frequency),
             Err("recur_frequency")
+        );
+        let mut sliding = good.clone();
+        sliding[18] = 1; // SlidingFlag
+        assert_eq!(
+            parse_appointment_recurrence(&sliding),
+            Err("sliding_pattern")
+        );
+        let mut repeated = good.clone();
+        repeated.copy_within(42..46, 46); // the second deleted date
+        assert_eq!(
+            parse_appointment_recurrence(&repeated),
+            Err("deleted_instance_repeated")
+        );
+        let mut flags = good.clone();
+        flags[105] |= 0x04; // 0x0400 in the first exception's OverrideFlags
+        assert_eq!(
+            parse_appointment_recurrence(&flags),
+            Err("exception_override_flags")
+        );
+        // A modified date that no occurrence starts on.
+        let mut moved = good;
+        let date = u32::from_le_bytes(moved[58..62].try_into().unwrap()) + 7 * 1440;
+        moved[58..62].copy_from_slice(&date.to_le_bytes());
+        assert_eq!(
+            parse_appointment_recurrence(&moved),
+            Err("exception_reference_mismatch")
         );
     }
 
@@ -1198,10 +1236,22 @@ pub(crate) mod tests {
         assert!(parse_time_zone_struct(&day).is_ok());
         day[4..8].copy_from_slice(&1i32.to_le_bytes());
         assert_eq!(parse_time_zone_struct(&day), Err("time_zone_bias"));
-        let mut seconds = good;
+        let mut seconds = good.clone();
         seconds[26] = 60; // stStandardDate.wSecond
         assert_eq!(
             parse_time_zone_struct(&seconds),
+            Err("time_zone_transition")
+        );
+        // 23:59:59.999 is a real Windows transition, not a malformed one.
+        let mut end_of_day = good;
+        end_of_day[22..30].copy_from_slice(&[23, 0, 59, 0, 59, 0, 0xe7, 0x03]);
+        assert_eq!(
+            parse_time_zone_struct(&end_of_day),
+            Err(TIME_ZONE_END_OF_DAY)
+        );
+        end_of_day[28] = 0xe6; // 998 milliseconds
+        assert_eq!(
+            parse_time_zone_struct(&end_of_day),
             Err("time_zone_transition")
         );
     }

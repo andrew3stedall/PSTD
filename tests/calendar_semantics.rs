@@ -108,6 +108,8 @@ fn icalendar_carries_the_rule_exceptions_and_alarm() {
     assert!(ics.split("\r\n").all(|line| line.len() <= 75));
     assert!(ics.contains("\r\nTRIGGER:-PT15M\r\n"));
     assert_eq!(ics.matches("BEGIN:VEVENT").count(), 3);
+    // The series and both moved occurrences carry the reminder.
+    assert_eq!(ics.matches("BEGIN:VALARM").count(), 3);
     assert!(!ics
         .chars()
         .any(|c| c.is_control() && c != '\r' && c != '\n'));

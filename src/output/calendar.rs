@@ -112,6 +112,8 @@ pub fn build_calendar_records(
                 exception_dates_local: fields
                     .map(|fields| fields.exception_dates_local.clone())
                     .unwrap_or_default(),
+                dtstart_local: fields.and_then(|fields| fields.dtstart_local.clone()),
+                dtend_local: fields.and_then(|fields| fields.dtend_local.clone()),
                 occurrences: fields
                     .map(|fields| fields.occurrences.clone())
                     .unwrap_or_default(),
@@ -297,11 +299,18 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
                 ));
             }
         }
+        // The series' own wall times, so the rule expands from the start
+        // it was written with.
         if let Some(start) = record.dtstart.as_deref() {
-            output.push_str(&zoned("DTSTART", start, zone));
+            output.push_str(&instance(
+                "DTSTART",
+                start,
+                record.dtstart_local.as_deref(),
+                zone,
+            ));
         }
         if let Some(end) = record.dtend.as_deref() {
-            output.push_str(&zoned("DTEND", end, zone));
+            output.push_str(&instance("DTEND", end, record.dtend_local.as_deref(), zone));
         }
         if record.all_day == Some(true) {
             output.push_str("X-MICROSOFT-CDO-ALLDAYEVENT:TRUE\r\n");
@@ -378,9 +387,11 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
             if let Some(busy) = occurrence.busy_status.as_deref().and_then(cdo_busy_status) {
                 output.push_str(&format!("X-MICROSOFT-CDO-BUSYSTATUS:{busy}\r\n"));
             }
-            output.push_str("X-PSTD-DERIVED:RECURRENCE-ID\\,DTSTART\\,DTEND\r\n");
             if let Some(minutes) = occurrence.alarm_minutes_before {
+                output.push_str("X-PSTD-DERIVED:RECURRENCE-ID\\,DTSTART\\,DTEND\\,TRIGGER\r\n");
                 output.push_str(&valarm(minutes));
+            } else {
+                output.push_str("X-PSTD-DERIVED:RECURRENCE-ID\\,DTSTART\\,DTEND\r\n");
             }
             output.push_str("END:VEVENT\r\n");
         }
@@ -544,6 +555,21 @@ mod tests {
     }
 
     #[test]
+    fn a_series_starting_in_a_daylight_saving_gap_keeps_its_wall_time() {
+        let mut series = evening_series();
+        // 02:30 on the day clocks skip from 02:00 to 03:00 is 10:30 UTC,
+        // which reads back as 03:30.
+        series.dtstart = Some("20170312T103000Z".to_string());
+        series.dtend = Some("20170312T110000Z".to_string());
+        series.dtstart_local = Some("20170312T023000".to_string());
+        series.dtend_local = Some("20170312T030000".to_string());
+        let fields = HashMap::from([("msg-appointment".to_string(), series)]);
+        let ics = serialize_icalendar(&build_calendar_records(&[appointment()], &fields));
+        assert!(ics.contains(":20170312T023000\r\nDTEND;TZID="));
+        assert!(!ics.contains("20170312T033000"), "{ics}");
+    }
+
+    #[test]
     fn a_series_is_written_in_its_own_local_time() {
         let fields = HashMap::from([("msg-appointment".to_string(), evening_series())]);
         let records = build_calendar_records(&[appointment()], &fields);
@@ -572,6 +598,7 @@ mod tests {
         assert!(overrides.contains("\r\nX-MICROSOFT-CDO-BUSYSTATUS:BUSY\r\n"));
         assert!(overrides.contains("\r\nX-MICROSOFT-CDO-ALLDAYEVENT:TRUE\r\n"));
         assert!(overrides.contains("TRIGGER:-PT10M"));
+        assert!(overrides.contains("X-PSTD-DERIVED:RECURRENCE-ID\\,DTSTART\\,DTEND\\,TRIGGER\r\n"));
         assert!(ics.split("\r\n").all(|line| line.len() <= 75));
         assert!(ics.contains("\r\n x"));
         assert_eq!(records[0].uid, "0400AB");
