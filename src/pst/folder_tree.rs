@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use crate::output::ids;
 use crate::output::metadata::FolderRecord;
 use crate::pst::header::PstHeader;
-use crate::pst::mapi::{PR_CONTENT_COUNT, PR_DISPLAY_NAME, PR_DISPLAY_NAME_A};
+use crate::pst::mapi::{
+    PR_ASSOC_CONTENT_COUNT, PR_CONTENT_COUNT, PR_CONTENT_UNREAD, PR_DISPLAY_NAME,
+    PR_DISPLAY_NAME_A, PR_SUBFOLDERS,
+};
 use crate::pst::nbt::NbtEntry;
 use crate::pst::primitives::NodeId;
 use crate::pst::property_context::PropertyContext;
@@ -46,6 +49,38 @@ pub struct FolderInventoryRecord {
     pub inventory_status: String,
 }
 
+/// The counts a folder records about itself. A negative or unreadable count
+/// is absent rather than zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FolderCounts {
+    content: Option<u64>,
+    unread: Option<u64>,
+    associated: Option<u64>,
+    has_subfolders: Option<bool>,
+}
+
+impl From<&PropertyContext> for FolderCounts {
+    fn from(properties: &PropertyContext) -> Self {
+        let count = |tag| {
+            properties
+                .string_value(tag)
+                .and_then(|value| value.parse::<u64>().ok())
+        };
+        Self {
+            content: count(PR_CONTENT_COUNT),
+            unread: count(PR_CONTENT_UNREAD),
+            associated: count(PR_ASSOC_CONTENT_COUNT),
+            // Strict PtypBoolean: a byte other than 0 or 1 is no value.
+            has_subfolders: properties.value(PR_SUBFOLDERS).and_then(|value| {
+                match crate::pst::mapi_types::decode_typed(PR_SUBFOLDERS, &value.raw, None) {
+                    (Some(crate::pst::mapi_types::TypedValue::Boolean(flag)), _) => Some(flag),
+                    _ => None,
+                }
+            }),
+        }
+    }
+}
+
 pub fn root_folder_from_header(
     pst_id: &str,
     header: &PstHeader,
@@ -62,6 +97,10 @@ pub fn root_folder_from_header(
         item_count_total: None,
         child_folder_count: None,
         status: status.clone(),
+        item_count_unread: None,
+        item_count_associated: None,
+        has_subfolders: None,
+        folder_role: None,
     };
     let inventory = FolderInventoryRecord {
         pst_id: pst_id.to_string(),
@@ -126,9 +165,8 @@ pub fn folder_from_nbt_candidate(
         })
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| candidate.node_identity.clone());
-    let item_count = properties
-        .and_then(|values| values.string_value(PR_CONTENT_COUNT))
-        .and_then(|value| value.parse::<u64>().ok());
+    let counts = properties.map(FolderCounts::from).unwrap_or_default();
+    let item_count = counts.content;
     let folder_path = format!("/{}", safe_folder_path_segment(&folder_name));
     let property_status = if properties.is_some() {
         "property_context_loaded"
@@ -146,6 +184,10 @@ pub fn folder_from_nbt_candidate(
         item_count_total: item_count,
         child_folder_count: None,
         status: status.clone(),
+        item_count_unread: counts.unread,
+        item_count_associated: counts.associated,
+        has_subfolders: counts.has_subfolders,
+        folder_role: None,
     };
     let inventory = FolderInventoryRecord {
         pst_id: pst_id.to_string(),
@@ -172,9 +214,8 @@ pub fn folder_from_properties(
         .or_else(|| properties.string_value(PR_DISPLAY_NAME_A))
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| folder_identity.to_string());
-    let item_count = properties
-        .string_value(PR_CONTENT_COUNT)
-        .and_then(|value| value.parse::<u64>().ok());
+    let counts = FolderCounts::from(properties);
+    let item_count = counts.content;
     let folder_path = format!("/{}", folder_name.trim_matches('/'));
     let folder = FolderRecord {
         pst_id: pst_id.to_string(),
@@ -186,6 +227,10 @@ pub fn folder_from_properties(
         item_count_total: item_count,
         child_folder_count: None,
         status: "metadata_from_properties".to_string(),
+        item_count_unread: counts.unread,
+        item_count_associated: counts.associated,
+        has_subfolders: counts.has_subfolders,
+        folder_role: None,
     };
     let inventory = FolderInventoryRecord {
         pst_id: pst_id.to_string(),
@@ -293,12 +338,63 @@ mod tests {
 
     use super::{
         apply_folder_nesting, classify_folder_candidate, folder_from_nbt_candidate,
-        folder_node_type, FolderInventoryRecord, FolderNodeType,
+        folder_node_type, FolderCounts, FolderInventoryRecord, FolderNodeType,
     };
-    use crate::pst::mapi::{MapiValue, PR_CONTENT_COUNT, PR_DISPLAY_NAME, PR_DISPLAY_NAME_A};
+    use crate::pst::mapi::{
+        MapiValue, PR_ASSOC_CONTENT_COUNT, PR_CONTENT_COUNT, PR_CONTENT_UNREAD, PR_DISPLAY_NAME,
+        PR_DISPLAY_NAME_A, PR_SUBFOLDERS,
+    };
     use crate::pst::nbt::NbtEntry;
     use crate::pst::primitives::{BlockId, NodeId};
     use crate::pst::property_context::{PropertyContext, PropertyValue};
+
+    #[test]
+    fn folder_counts_are_read_strictly_from_their_own_properties() {
+        let mut properties = PropertyContext::default();
+        let mut put = |tag: u32, raw: Vec<u8>, decoded: MapiValue| {
+            properties.values.insert(
+                tag,
+                PropertyValue {
+                    tag,
+                    name: String::new(),
+                    raw,
+                    decoded: Some(decoded),
+                    status: "selected".to_string(),
+                },
+            );
+        };
+        put(
+            PR_CONTENT_COUNT,
+            3i32.to_le_bytes().to_vec(),
+            MapiValue::Integer32(3),
+        );
+        put(
+            PR_CONTENT_UNREAD,
+            1i32.to_le_bytes().to_vec(),
+            MapiValue::Integer32(1),
+        );
+        // A negative count is not a count.
+        put(
+            PR_ASSOC_CONTENT_COUNT,
+            (-1i32).to_le_bytes().to_vec(),
+            MapiValue::Integer32(-1),
+        );
+        put(PR_SUBFOLDERS, vec![1, 0, 0, 0], MapiValue::Boolean(true));
+        let counts = FolderCounts::from(&properties);
+        assert_eq!(
+            (
+                counts.content,
+                counts.unread,
+                counts.associated,
+                counts.has_subfolders
+            ),
+            (Some(3), Some(1), None, Some(true))
+        );
+        // A Boolean byte other than 0 or 1 is no value, whatever it decoded to.
+        let mut invalid = properties.clone();
+        invalid.values.get_mut(&PR_SUBFOLDERS).unwrap().raw = vec![2, 0, 0, 0];
+        assert_eq!(FolderCounts::from(&invalid).has_subfolders, None);
+    }
 
     #[test]
     fn classifies_folder_like_nbt_entries_by_decoded_node_type() {
