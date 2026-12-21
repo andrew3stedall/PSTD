@@ -42,8 +42,8 @@ use crate::pst::folder_tree::{
 use crate::pst::header::PstHeader;
 use crate::pst::header_projection;
 use crate::pst::item_envelope::{
-    build_item_envelopes, build_item_routing_counts, mark_embedded_deleted,
-    FOLDER_ROLE_DELETED_ITEMS,
+    build_item_envelopes, build_item_routing_counts, mark_embedded_deleted, FOLDER_NODE_DUPLICATED,
+    FOLDER_ROLE_DELETED_ITEMS, MESSAGE_PARENT_CONFLICT,
 };
 use crate::pst::limits::{InputLimits, ParserLimits};
 use crate::pst::message_metadata::{message_from_properties, status_row};
@@ -1303,6 +1303,19 @@ fn extract_metadata_with_limits(
                 ))
             }),
     );
+    let parent_conflicts = items
+        .iter()
+        .filter(|item| item.provenance_status.ends_with(MESSAGE_PARENT_CONFLICT))
+        .count();
+    if parent_conflicts > 0 {
+        issues.push(StatusRecord::info(
+            run_id,
+            MESSAGE_PARENT_CONFLICT,
+            format!(
+                "{parent_conflicts} message(s) are listed in Deleted Items but their node names another folder, so they are not marked deleted."
+            ),
+        ));
+    }
     let item_routing_counts = build_item_routing_counts(&folders, &items);
     // First payload per key wins, matching the previous linear searches.
     let mut body_payload_by_key = HashMap::with_capacity(body_payloads.len());
@@ -1721,6 +1734,12 @@ fn discover_folder_hierarchy(
         })
         .collect();
     apply_folder_nesting(&mut folders, &mut inventory, &parent_by_identity);
+    for folder in &mut folders {
+        let node = folder.folder_node_id.as_ref();
+        if node.is_some_and(|node| duplicated_folder_nodes.contains(node)) {
+            folder.status = format!("{}; {FOLDER_NODE_DUPLICATED}", folder.status);
+        }
+    }
 
     let status = if candidate_count == 0 {
         "root_only_no_decoded_folder_candidates".to_string()

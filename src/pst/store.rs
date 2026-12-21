@@ -56,6 +56,11 @@ pub fn load_wastebasket(
     nbt: &NbtIndex,
     limits: ParserLimits,
 ) -> Wastebasket {
+    // Two entries for one block make the store's bytes depend on index order.
+    // Any repeated block is enough: showing deleted mail is the safe outcome.
+    if bbt.duplicate_entry_count > 0 {
+        return Wastebasket::Rejected("block_index_ambiguous");
+    }
     match crate::pst::node_payload::load_structured_property_context(
         reader,
         bbt,
@@ -89,37 +94,48 @@ pub fn wastebasket_from_store(store: &PropertyContext) -> Wastebasket {
         Some(None) => return Wastebasket::Rejected("entry_id_unresolved"),
         Some(Some(bytes)) => bytes,
     };
-    let Ok(entry_id) = <&[u8; ENTRY_ID_LEN]>::try_from(entry_id) else {
-        return Wastebasket::Rejected("entry_id_length");
-    };
-    if entry_id[0..4] != [0; 4] {
-        return Wastebasket::Rejected("entry_id_flags");
-    }
     // Without the store's own UID the EntryID could name another store.
     let Some(Some(record_key)) = raw(PID_TAG_RECORD_KEY) else {
         return Wastebasket::Rejected("record_key_unavailable");
     };
-    if record_key != &entry_id[4..20] {
-        return Wastebasket::Rejected("provider_uid_mismatch");
-    }
-    let node = NodeId(u64::from(u32::from_le_bytes(
-        entry_id[20..24].try_into().expect("4 bytes"),
-    )));
-    if folder_node_type(node) != Some(FolderNodeType::NormalFolder) || node.0 >> 5 == 0 {
-        return Wastebasket::Rejected("entry_id_not_a_normal_folder");
-    }
+    let node = match folder_entry_id(entry_id, record_key) {
+        Ok(node) => node,
+        Err(reason) => return Wastebasket::Rejected(reason),
+    };
     // Every folder descends from the root folder, so naming it would mark the
     // whole store deleted.
     if node.0 == NID_ROOT_FOLDER {
         return Wastebasket::Rejected("entry_id_root_folder");
     }
-    // Naming the top of the mailbox would hide all of its mail.
-    if let Some(Some(subtree)) = raw(PID_TAG_IPM_SUBTREE_ENTRY_ID) {
-        if subtree.len() == ENTRY_ID_LEN && subtree[20..24] == entry_id[20..24] {
-            return Wastebasket::Rejected("entry_id_ipm_subtree");
-        }
+    // Naming the top of the mailbox would hide all of its mail. Every store
+    // names that folder ([MS-PST] 2.4.3.1), so without a usable name the
+    // wastebasket cannot be told apart from it.
+    let subtree = raw(PID_TAG_IPM_SUBTREE_ENTRY_ID)
+        .flatten()
+        .and_then(|subtree| folder_entry_id(subtree, record_key).ok());
+    match subtree {
+        None => Wastebasket::Rejected("ipm_subtree_unavailable"),
+        Some(subtree) if subtree == node => Wastebasket::Rejected("entry_id_ipm_subtree"),
+        Some(_) => Wastebasket::Folder(node),
     }
-    Wastebasket::Folder(node)
+}
+
+/// The normal folder a store EntryID names in the store with `record_key`.
+fn folder_entry_id(entry_id: &[u8], record_key: &[u8]) -> Result<NodeId, &'static str> {
+    let entry_id = <&[u8; ENTRY_ID_LEN]>::try_from(entry_id).map_err(|_| "entry_id_length")?;
+    if entry_id[0..4] != [0; 4] {
+        return Err("entry_id_flags");
+    }
+    if record_key != &entry_id[4..20] {
+        return Err("provider_uid_mismatch");
+    }
+    let node = NodeId(u64::from(u32::from_le_bytes(
+        entry_id[20..24].try_into().expect("4 bytes"),
+    )));
+    if folder_node_type(node) != Some(FolderNodeType::NormalFolder) || node.0 >> 5 == 0 {
+        return Err("entry_id_not_a_normal_folder");
+    }
+    Ok(node)
 }
 
 #[cfg(test)]
@@ -150,10 +166,47 @@ mod tests {
         [&flags[..], &uid, &nid.to_le_bytes()].concat()
     }
 
+    fn subtree(nid: u32) -> (u32, Vec<u8>, &'static str) {
+        let entry = entry_id([0; 4], UID, nid);
+        (PID_TAG_IPM_SUBTREE_ENTRY_ID, entry, "ok")
+    }
+
+    #[test]
+    fn a_wastebasket_needs_a_usable_ipm_subtree_to_differ_from() {
+        let named = |values: &[(u32, Vec<u8>, &str)]| {
+            let mut all = vec![
+                (PID_TAG_RECORD_KEY, UID.to_vec(), "ok"),
+                (
+                    PID_TAG_IPM_WASTEBASKET_ENTRY_ID,
+                    entry_id([0; 4], UID, 0x8062),
+                    "ok",
+                ),
+            ];
+            all.extend_from_slice(values);
+            wastebasket_from_store(&store(&all))
+        };
+        let unavailable = Wastebasket::Rejected("ipm_subtree_unavailable");
+        assert_eq!(named(&[]), unavailable);
+        let tag = PID_TAG_IPM_SUBTREE_ENTRY_ID;
+        for (raw, status) in [
+            (vec![0; 23], "ok"),
+            (entry_id([0; 4], [8; 16], 0x8022), "ok"),
+            (entry_id([0; 4], UID, 0x200024), "ok"),
+            (entry_id([0; 4], UID, 0x8022), UNRESOLVED_REFERENCE_STATUS),
+        ] {
+            assert_eq!(named(&[(tag, raw, status)]), unavailable);
+        }
+        assert_eq!(
+            named(&[subtree(0x8022)]),
+            Wastebasket::Folder(NodeId(0x8062))
+        );
+    }
+
     #[test]
     fn the_wastebasket_is_the_folder_the_store_entry_id_names() {
         let context = store(&[
             (PID_TAG_RECORD_KEY, UID.to_vec(), "ok"),
+            subtree(0x8022),
             (
                 PID_TAG_IPM_WASTEBASKET_ENTRY_ID,
                 entry_id([0; 4], UID, 0x8062),

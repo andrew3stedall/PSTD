@@ -156,7 +156,8 @@ not record it. `has_subfolders` is `null` unless the stored Boolean byte is 0 or
 Deleted Items is the folder the message store names in `PidTagIpmWastebasketEntryId`,
 accepted only when the property is `PtypBinary`, the EntryID's provider UID equals the
 store's `PidTagRecordKey`, and its NID is a normal folder other than the root folder
-and the folder named by `PidTagIpmSubtreeEntryId`. That folder has `folder_role: "deleted_items"`; a folder
+and the folder named by `PidTagIpmSubtreeEntryId`, which must itself be a valid EntryID
+of the same store. That folder has `folder_role: "deleted_items"`; a folder
 name is never used, so a localized name such as `Éléments supprimés` is found too.
 Folder envelopes in that subtree, and normal messages in it, have
 `visibility: "deleted"` in `items.jsonl`, as do messages embedded in them at any
@@ -169,9 +170,12 @@ so neither `-t` nor `--include-deleted` filters them. This is
 logical Deleted Items membership, not recovery of physically deleted PST records. A
 folder recorded twice, or below one, is never marked deleted. A folder node that
 appears more than once anywhere in the node index is not nested under a parent and
-can never be Deleted Items (info diagnostic `folder_node_duplicated`). The store's
-property context is read only when its node is unique, its property IDs are unique
-and its heap was read structurally. When the store has no wastebasket, or it cannot
+can never be Deleted Items (info diagnostic `folder_node_duplicated`). A message that a
+deleted folder's contents table lists, but whose node names a folder outside Deleted
+Items, is not marked deleted either (`message_parent_node_conflict` in its
+`provenance_status`, and an info diagnostic). The store's property context is read only
+when the block index repeats no block, its node and property IDs are unique and its heap
+was read structurally. When the store has no wastebasket, or it cannot
 be trusted, nothing is marked deleted and an info diagnostic (`wastebasket_absent`,
 `wastebasket_unverified`, `wastebasket_folder_not_decoded` or
 `wastebasket_folder_ambiguous`) says why.
@@ -186,8 +190,8 @@ Each `item_routing_counts.jsonl` row adds `associated_item_count` and
 `deleted_item_count`, which count envelopes like `item_count`, and `count_status`,
 which compares distinct decoded source nodes with the folder's own counts, and
 `has_subfolders` with whether any child folder was decoded. Unread counts are reported
-but not yet reconciled. A folder key recorded by more than one folder has one row,
-`not_reconciled_duplicate_folder`. The synthetic root's `child_folder_count` counts
+but not yet reconciled. A folder key recorded by more than one folder, or whose
+node repeats in the node index, has one row, `not_reconciled_duplicate_folder`. The synthetic root's `child_folder_count` counts
 every discovered folder:
 
 ```text

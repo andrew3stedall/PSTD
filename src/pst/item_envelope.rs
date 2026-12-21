@@ -54,6 +54,11 @@ pub fn build_item_envelopes_with_policy(
         .collect();
 
     let deleted_folders = deleted_folder_keys(folders);
+    let deleted_nodes: HashSet<&str> = folders
+        .iter()
+        .filter(|folder| deleted_folders.contains(folder.folder_key.as_str()))
+        .filter_map(|folder| folder.folder_node_id.as_deref())
+        .collect();
     for (ordinal, folder) in folders.iter().enumerate() {
         let node_identity = folder.folder_node_id.clone();
         let envelope = ItemEnvelope {
@@ -123,13 +128,23 @@ pub fn build_item_envelopes_with_policy(
             };
         // Associated items in Deleted Items are folder data, such as views
         // and rules, so they stay associated rather than deleted.
+        let in_deleted_folder = folder_key
+            .as_deref()
+            .is_some_and(|key| deleted_folders.contains(key));
+        // The node index also names the message's folder. When that folder is
+        // not a deleted one, one contents row does not hide the message.
+        let parent_conflict = in_deleted_folder
+            && entry.parent_node_id.is_some_and(|parent| {
+                parent.0 != 0 && !deleted_nodes.contains(node_identity(parent).as_str())
+            });
+        let provenance_status = if parent_conflict {
+            format!("{provenance_status}; {MESSAGE_PARENT_CONFLICT}")
+        } else {
+            provenance_status
+        };
         let visibility = match message_node_type(entry.node_id) {
             Some(MessageNodeType::AssociatedMessage) => ItemVisibility::Associated,
-            Some(MessageNodeType::NormalMessage)
-                if folder_key
-                    .as_deref()
-                    .is_some_and(|key| deleted_folders.contains(key)) =>
-            {
+            Some(MessageNodeType::NormalMessage) if in_deleted_folder && !parent_conflict => {
                 ItemVisibility::Deleted
             }
             Some(MessageNodeType::NormalMessage) => ItemVisibility::Visible,
@@ -316,6 +331,14 @@ fn deleted_folder_keys(folders: &[FolderRecord]) -> HashSet<&str> {
 
 pub const FOLDER_ROLE_DELETED_ITEMS: &str = "deleted_items";
 
+/// Added to a message's provenance when a Deleted Items contents row lists it
+/// but its node index entry names a folder outside Deleted Items.
+pub const MESSAGE_PARENT_CONFLICT: &str = "message_parent_node_conflict";
+
+/// Added to the status of a folder whose node appears more than once in the
+/// node index, even when only one entry was decoded.
+pub const FOLDER_NODE_DUPLICATED: &str = "folder_node_duplicated";
+
 fn empty_count(folder_key: Option<String>, folder_path: String) -> ItemRoutingCountRecord {
     ItemRoutingCountRecord {
         folder_key,
@@ -397,6 +420,9 @@ pub fn build_item_routing_counts(
     let mut duplicated_keys = HashSet::new();
     for folder in folders {
         let key = Some(folder.folder_key.clone());
+        if folder.status.ends_with(FOLDER_NODE_DUPLICATED) {
+            duplicated_keys.insert(folder.folder_key.as_str());
+        }
         if indexes.contains_key(&key) {
             duplicated_keys.insert(folder.folder_key.as_str());
             continue;
@@ -1036,6 +1062,69 @@ mod tests {
             "counts_unavailable; content=source_unavailable; associated=source_unavailable; subfolders=source_unavailable"
         );
         assert_eq!(status("twice"), "not_reconciled_duplicate_folder");
+    }
+
+    #[test]
+    fn a_message_whose_node_names_a_live_folder_is_not_deleted() {
+        let mut trash = folder("Deleted Items", "trash", Some("node_8062"));
+        trash.folder_role = Some(super::FOLDER_ROLE_DELETED_ITEMS.to_string());
+        let mut nested = folder("old", "trash-old", Some("node_8102"));
+        nested.parent_folder_key = Some("trash".to_string());
+        let inbox = folder("Inbox", "inbox", Some("node_8082"));
+        let candidates: Vec<NbtEntry> = [
+            (0x200004, Some(0x8082)), // the Inbox
+            (0x200024, Some(0x8062)), // the wastebasket itself
+            (0x200044, Some(0x8102)), // another deleted folder
+            (0x200064, Some(0)),
+            (0x200084, None),
+            (0x2000a4, Some(0x9992)), // no such folder
+        ]
+        .into_iter()
+        .map(|(node, parent)| NbtEntry {
+            parent_node_id: parent.map(NodeId),
+            ..entry(node)
+        })
+        .collect();
+        let ownership = candidates
+            .iter()
+            .map(|candidate| (candidate.node_id, owned("trash")))
+            .collect();
+        let items = build_item_envelopes(
+            "pst-test",
+            &[trash, nested, inbox],
+            &[],
+            &candidates,
+            &ownership,
+            &[],
+        );
+        let kept: Vec<&str> = items
+            .iter()
+            .filter(|item| item.visibility == ItemVisibility::Visible)
+            .filter_map(|item| {
+                let conflict = item
+                    .provenance_status
+                    .ends_with(super::MESSAGE_PARENT_CONFLICT);
+                let node = item.source.node_id.as_deref()?;
+                (item.record_kind == EnvelopeRecordKind::Item && conflict).then_some(node)
+            })
+            .collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept.contains(&"node_200004") && kept.contains(&"node_2000a4"));
+        let deleted = items
+            .iter()
+            .filter(|item| item.record_kind == EnvelopeRecordKind::Item)
+            .filter(|item| item.visibility == ItemVisibility::Deleted)
+            .count();
+        assert_eq!(deleted, 4);
+    }
+
+    #[test]
+    fn a_folder_repeated_only_in_the_node_index_is_not_reconciled() {
+        let mut inbox = folder("Inbox", "inbox", Some("node_8082"));
+        inbox.item_count_total = Some(0);
+        inbox.status = format!("{}; {}", inbox.status, super::FOLDER_NODE_DUPLICATED);
+        let counts = build_item_routing_counts(&[inbox], &[]);
+        assert_eq!(counts[0].count_status, "not_reconciled_duplicate_folder");
     }
 
     #[test]
