@@ -45,7 +45,10 @@ def main():
                 if f"pub fn {iterator}" not in (baseline / f"src/output/{module}.rs").read_text():
                     example = example.replace(iterator, collecting)
             # The head example fills every record field; drop one the baseline lacks (#606).
-            if "resolution_evidence" not in (baseline / "src/output/metadata.rs").read_text():
+            # The head's email records then also carry the #606 address fields, so
+            # their bytes are compared within each revision only.
+            pre_606 = "resolution_evidence" not in (baseline / "src/output/metadata.rs").read_text()
+            if pre_606:
                 example = example.replace("            resolution_evidence: None,\n", "")
             (baseline / "examples").mkdir(exist_ok=True)
             (baseline / source.relative_to(root)).write_text(example)
@@ -82,12 +85,22 @@ def main():
                         row = json.loads(completed.stdout)
                         row["peak_rss_kib"] = int(rss.read_text().strip())
                         samples[label].append(row)
-                signatures = {(row["output_bytes"], row["output_sha256"])
-                              for values in samples.values() for row in values}
-                if len(signatures) != 1:
+                # Each revision is deterministic, and both write the same bytes,
+                # except email records across the #606 schema change.
+                per_label = {label: {(row["output_bytes"], row["output_sha256"]) for row in values}
+                             for label, values in samples.items()}
+                if any(len(signature) != 1 for signature in per_label.values()):
+                    raise RuntimeError(f"nondeterministic output: {mode}, {count}, {body_bytes}: {per_label}")
+                signatures = set().union(*per_label.values())
+                if len(signatures) != 1 and not (pre_606 and mode == "email"):
                     raise RuntimeError(f"output contract drift: {mode}, {count}, {body_bytes}: {signatures}")
+                head_bytes, head_sha256 = next(iter(per_label["head"]))
                 case = {"mode": mode, "records": count, "body_bytes": body_bytes,
-                        "output_bytes": next(iter(signatures))[0], "output_sha256": next(iter(signatures))[1]}
+                        "output_bytes": head_bytes, "output_sha256": head_sha256}
+                if len(signatures) != 1:
+                    baseline_bytes, baseline_sha256 = next(iter(per_label["baseline"]))
+                    case["baseline_output_bytes"] = baseline_bytes
+                    case["baseline_output_sha256"] = baseline_sha256
                 for label, values in samples.items():
                     case[label] = {"median_ms": statistics.median(v["elapsed_ms"] for v in values),
                                    "median_peak_rss_kib": statistics.median(v["peak_rss_kib"] for v in values),

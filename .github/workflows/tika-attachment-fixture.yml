@@ -982,13 +982,13 @@ jobs:
               'attachment_payload_files': 3,
               'attachment_payload_bytes': 40756,
               'eml_files': 3,
-              'messages_jsonl_bytes': 54238,
+              'messages_jsonl_bytes': 60228,
               'bodies_jsonl_bytes': 3025,
-              'recipients_jsonl_bytes': 2601,
+              'recipients_jsonl_bytes': 3130,
               'attachments_jsonl_bytes': 2073,
               'headers_jsonl_bytes': 148854,
-              'tar_bytes': 1591296,
-              'stable_archive_bytes': 1591296,
+              'tar_bytes': 1604608,
+              'stable_archive_bytes': 1604608,
           }
           stable_metrics = {
               key: value

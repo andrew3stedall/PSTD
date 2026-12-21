@@ -168,12 +168,42 @@ fn rfc822_output_uses_the_resolved_smtp_sender() {
     }
 }
 
+#[test]
+fn mbox_separators_use_the_resolved_smtp_sender() {
+    let members = extract("tika-various-body-types.pst", "mbox");
+    let mboxes: Vec<&Vec<u8>> = members
+        .iter()
+        .filter(|(path, _)| path.ends_with(".mbox") || path.contains("mbox"))
+        .map(|(_, bytes)| bytes)
+        .collect();
+    assert!(!mboxes.is_empty());
+    let separators: Vec<String> = mboxes
+        .iter()
+        .flat_map(|mbox| {
+            String::from_utf8_lossy(mbox)
+                .lines()
+                .filter(|line| line.starts_with("From "))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(!separators.is_empty());
+    for separator in separators {
+        assert!(
+            separator.starts_with("From tallison@mitre.org "),
+            "{separator}"
+        );
+    }
+}
+
 fn utf16(text: &str) -> Vec<u8> {
     text.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
+/// A smoke test on the fixture: the pairing itself is unit-tested in
+/// `src/output/msg.rs`, as no compound-file reader is available here.
 #[test]
-fn msg_recipients_keep_the_native_address_with_its_own_type() {
+fn msg_recipients_keep_the_native_address_beside_the_smtp_address() {
     let members = extract("tika-various-body-types.pst", "msg");
     let msgs: Vec<&Vec<u8>> = members
         .iter()

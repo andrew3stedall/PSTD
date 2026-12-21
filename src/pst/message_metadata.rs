@@ -80,7 +80,7 @@ type IdentityFields = (
     Option<String>,
     Option<String>,
     Option<String>,
-    Option<(String, String)>,
+    Option<(String, Option<String>)>,
 );
 
 fn identity_fields(
@@ -105,16 +105,25 @@ fn identity_fields(
 }
 
 /// Fill an identity's empty native address and type from the address its
-/// EntryID names. A stored native address is never replaced.
+/// EntryID names; the resolver fills nothing when a stored type contradicts
+/// it. A stored native address is never replaced; a blank one is absent.
 fn fill_native(
     address: &mut Option<String>,
     address_type: &mut Option<String>,
-    named: Option<(String, String)>,
+    named: Option<(String, Option<String>)>,
 ) {
+    for value in [&mut *address, &mut *address_type] {
+        if value
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            *value = None;
+        }
+    }
     if let (None, Some((value, kind))) = (address.as_ref(), named) {
         *address = Some(value);
         if address_type.is_none() {
-            *address_type = Some(kind);
+            *address_type = kind;
         }
     }
 }

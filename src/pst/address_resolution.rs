@@ -23,7 +23,9 @@
 //! - `unresolved`: the identity is named or referenced, but no address is
 //!   readable.
 
-use crate::pst::mapi::{decode_string8_with_status, utf16le_lossy, MapiValue};
+use crate::pst::mapi::{
+    decode_string8_exact, decode_string8_with_status, utf16le_lossy, MapiValue,
+};
 use crate::pst::property_context::{PropertyContext, PropertyValue, UNRESOLVED_REFERENCE_STATUS};
 
 pub const SMTP_STORED_DIRECTLY: &str = "smtp_stored_directly";
@@ -41,8 +43,18 @@ const ONE_OFF_PROVIDER: [u8; 16] = [
 const ADDRESS_BOOK_PROVIDER: [u8; 16] = [
     0xdc, 0xa7, 0x40, 0xc8, 0xc0, 0x42, 0x10, 0x1a, 0xb4, 0xb9, 0x08, 0x00, 0x2b, 0x2f, 0xe1, 0x82,
 ];
+/// [MS-OXCDATA] 2.2.5.3 contact address or personal distribution list
+/// EntryID provider UID: an address in a Contacts folder, not a directory.
+const CONTACT_PROVIDER: [u8; 16] = [
+    0xfe, 0x42, 0xaa, 0x0a, 0x18, 0xc7, 0x1a, 0x10, 0xe8, 0x85, 0x0b, 0x65, 0x1c, 0x24, 0x00, 0x00,
+];
 /// One-off flags bit: the three strings are UTF-16LE.
 const ONE_OFF_UNICODE: u16 = 0x8000;
+/// One-off flags bits [MS-OXCDATA] 2.2.5.1 reserves (the two Pad fields and
+/// R), read as the little-endian word: Outlook writes e.g. `0x9001`.
+const ONE_OFF_RESERVED: u16 = 0x6f80;
+/// The value MAPI stores as an SMTP address when it has none.
+const SMTP_PLACEHOLDER: &str = "Unknown";
 
 const PT_UNICODE: u32 = 0x001f;
 const PT_STRING8: u32 = 0x001e;
@@ -60,6 +72,8 @@ pub enum ParsedEntryId {
         object_type: u32,
         x500_dn: String,
     },
+    /// A contact or personal distribution list in a Contacts folder.
+    Contact,
     /// A well-formed header naming a provider this PST cannot resolve.
     OtherProvider,
     /// The bytes do not match the layout their provider UID requires.
@@ -73,6 +87,7 @@ impl ParsedEntryId {
         match self {
             Self::OneOff { .. } => "one_off",
             Self::AddressBook { .. } => "address_book",
+            Self::Contact => "contact",
             Self::OtherProvider => "unsupported_provider",
             Self::Malformed => "malformed",
             Self::Unreadable => "unreadable",
@@ -97,9 +112,12 @@ pub fn parse_entry_id(raw: &[u8], charset: Option<&str>) -> ParsedEntryId {
         }
         parse_address_book(&raw[20..]).unwrap_or(ParsedEntryId::Malformed)
     } else if flags[1..] != [0; 3] || provider == [0; 16] || raw.len() <= 20 {
-        // [MS-OXCDATA] 2.2.1: the last three flag bytes are zero, a
-        // provider UID is never all zero, and provider data follows it.
+        // [MS-OXCDATA] 2.2.5: a stored EntryID's flag bytes are zero (the
+        // first is not checked for providers PSTD does not read), a provider
+        // UID is never all zero, and provider data follows it.
         ParsedEntryId::Malformed
+    } else if provider == CONTACT_PROVIDER {
+        ParsedEntryId::Contact
     } else {
         ParsedEntryId::OtherProvider
     }
@@ -108,7 +126,7 @@ pub fn parse_entry_id(raw: &[u8], charset: Option<&str>) -> ParsedEntryId {
 fn parse_one_off(body: &[u8], charset: Option<&str>) -> Option<ParsedEntryId> {
     let version = u16::from_le_bytes(body.get(0..2)?.try_into().ok()?);
     let flags = u16::from_le_bytes(body.get(2..4)?.try_into().ok()?);
-    if version != 0 {
+    if version != 0 || flags & ONE_OFF_RESERVED != 0 {
         return None;
     }
     let mut rest = &body[4..];
@@ -128,7 +146,7 @@ fn parse_one_off(body: &[u8], charset: Option<&str>) -> Option<ParsedEntryId> {
             (text, &rest[end * 2 + 2..])
         } else {
             let end = rest.iter().position(|byte| *byte == 0)?;
-            let (text, had_errors) = decode_string8_with_status(&rest[..end], charset);
+            let (text, had_errors) = decode_string8_exact(&rest[..end], charset);
             if had_errors {
                 return None;
             }
@@ -186,6 +204,8 @@ pub struct IdentitySources {
     pub email_address: Option<(String, &'static str)>,
     pub address_type: Option<(String, &'static str)>,
     pub entry_id: Option<(ParsedEntryId, &'static str)>,
+    /// Address properties that are present but cannot be read.
+    pub unreadable: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,8 +217,20 @@ pub struct AddressResolution {
     pub evidence: String,
     /// A native address and its type named only by an EntryID, for an
     /// identity whose PST stores no native address property: the X.500 DN of
-    /// an Address Book EntryID (`EX`), or a one-off EntryID's own address.
-    pub entry_id_native_address: Option<(String, String)>,
+    /// an Address Book EntryID (`EX`), or a one-off EntryID's own address and
+    /// type, if any. None when a stored address type contradicts it.
+    pub entry_id_native_address: Option<(String, Option<String>)>,
+}
+
+/// Whether two SMTP addresses name one mailbox: the local part as stored,
+/// the domain in any case ([RFC 5321] 2.4).
+fn same_mailbox(left: &str, right: &str) -> bool {
+    match (left.rsplit_once('@'), right.rsplit_once('@')) {
+        (Some((left_local, left_domain)), Some((right_local, right_domain))) => {
+            left_local == right_local && left_domain.eq_ignore_ascii_case(right_domain)
+        }
+        _ => left == right,
+    }
 }
 
 /// Resolve one identity. `None` means the identity is absent: no name and no
@@ -215,15 +247,57 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
                 ..
             },
             name,
-        )) if !email_address.trim().is_empty() => Some((address_type, email_address.trim(), *name)),
+        )) if !email_address.trim().is_empty() => {
+            Some((address_type.trim(), email_address.trim(), *name))
+        }
         _ => None,
     };
-
-    // SMTP candidates, in precedence order.
-    let mut smtp = Vec::new();
-    if let Some((address, name)) = &sources.smtp_address {
-        smtp.push((address.clone(), SMTP_STORED_DIRECTLY, name.to_string()));
+    let (entry_native, type_conflict) = entry_id_native(sources);
+    // Notes on sources that were present but not used, in a fixed order.
+    let mut notes = Vec::new();
+    if type_conflict {
+        if let Some((_, name)) = &sources.entry_id {
+            notes.push(format!("entry_id_type_conflict={name}"));
+        }
     }
+
+    // SMTP candidates, in precedence order. MAPI's placeholder is not one.
+    let mut smtp = Vec::new();
+    match &sources.smtp_address {
+        Some((address, name)) if address.eq_ignore_ascii_case(SMTP_PLACEHOLDER) => {
+            notes.push(format!("placeholder={name}"))
+        }
+        Some((address, name)) => {
+            smtp.push((address.clone(), SMTP_STORED_DIRECTLY, name.to_string()))
+        }
+        None => {}
+    }
+    if !sources.unreadable.is_empty() {
+        notes.push(format!("unreadable={}", sources.unreadable.join(",")));
+    }
+    // The EntryID is evidence whenever it supplies the native address.
+    let entry_source = entry_native.as_ref().and_then(|_| {
+        let (entry_id, name) = sources.entry_id.as_ref()?;
+        Some(format!("{name}:{}", entry_id.evidence_kind()))
+    });
+    let finish = |status, evidence: String, smtp_address: Option<String>, conflicting: &[&str]| {
+        let mut evidence = match &entry_source {
+            Some(entry) if !evidence.contains(entry.as_str()) => format!("{evidence}+{entry}"),
+            _ => evidence,
+        };
+        if !conflicting.is_empty() {
+            evidence.push_str(&format!("; conflicting={}", conflicting.join(",")));
+        }
+        for note in &notes {
+            evidence.push_str(&format!("; {note}"));
+        }
+        Some(AddressResolution {
+            smtp_address,
+            status,
+            evidence,
+            entry_id_native_address: entry_native.clone(),
+        })
+    };
     if let (Some((address, email)), true) = (&sources.email_address, typed("SMTP")) {
         let type_name = stored_type.map(|(_, name)| *name).unwrap_or_default();
         smtp.push((
@@ -244,30 +318,18 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
     if let Some((address, status, evidence)) = smtp.first() {
         let conflicting: Vec<&str> = smtp[1..]
             .iter()
-            .filter(|(other, _, _)| !other.eq_ignore_ascii_case(address))
+            .filter(|(other, _, _)| !same_mailbox(other, address))
             .map(|(_, _, evidence)| evidence.as_str())
             .collect();
-        let evidence = if conflicting.is_empty() {
-            evidence.clone()
-        } else {
-            format!("{evidence}; conflicting={}", conflicting.join(","))
-        };
-        return Some(AddressResolution {
-            smtp_address: Some(address.clone()),
+        return finish(
             status,
-            evidence,
-            entry_id_native_address: entry_id_native(sources),
-        });
+            evidence.clone(),
+            Some(address.clone()),
+            &conflicting,
+        );
     }
 
-    let native = |status, evidence: String| {
-        Some(AddressResolution {
-            smtp_address: None,
-            status,
-            evidence,
-            entry_id_native_address: entry_id_native(sources),
-        })
-    };
+    let native = |status, evidence: String| finish(status, evidence, None, &[]);
     if let Some((_, email)) = &sources.email_address {
         return match stored_type {
             Some((value, type_name)) => native(
@@ -303,23 +365,32 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
             ParsedEntryId::OtherProvider => {
                 native(EXTERNAL_DIRECTORY_ENRICHMENT_REQUIRED, evidence)
             }
-            ParsedEntryId::Malformed | ParsedEntryId::Unreadable => native(UNRESOLVED, evidence),
+            ParsedEntryId::Contact | ParsedEntryId::Malformed | ParsedEntryId::Unreadable => {
+                native(UNRESOLVED, evidence)
+            }
         };
     }
-    if sources.named || sources.address_type.is_some() {
+    if sources.named
+        || sources.address_type.is_some()
+        || sources.smtp_address.is_some()
+        || !sources.unreadable.is_empty()
+    {
         return native(UNRESOLVED, "none".to_string());
     }
     None
 }
 
-/// The native address an EntryID names, when no native address is stored.
-fn entry_id_native(sources: &IdentitySources) -> Option<(String, String)> {
+/// The native address and type an EntryID names, when no native address is
+/// stored; and whether a stored address type contradicts the EntryID, which
+/// then fills nothing.
+#[allow(clippy::type_complexity)]
+fn entry_id_native(sources: &IdentitySources) -> (Option<(String, Option<String>)>, bool) {
     if sources.email_address.is_some() {
-        return None;
+        return (None, false);
     }
-    match &sources.entry_id {
+    let named = match &sources.entry_id {
         Some((ParsedEntryId::AddressBook { x500_dn, .. }, _)) => {
-            Some((x500_dn.clone(), "EX".to_string()))
+            Some((x500_dn.clone(), Some("EX".to_string())))
         }
         Some((
             ParsedEntryId::OneOff {
@@ -328,8 +399,21 @@ fn entry_id_native(sources: &IdentitySources) -> Option<(String, String)> {
                 ..
             },
             _,
-        )) => Some((clean(email_address.clone())?, clean(address_type.clone())?)),
+        )) => clean(email_address.clone()).map(|address| (address, clean(address_type.clone()))),
         _ => None,
+    };
+    match (named, &sources.address_type) {
+        (Some((address, kind)), Some((stored, _))) => {
+            if kind
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case(stored))
+            {
+                (Some((address, kind)), false)
+            } else {
+                (None, true)
+            }
+        }
+        (named, _) => (named, false),
     }
 }
 
@@ -404,19 +488,34 @@ pub fn resolve_message_identity(
         let (id, name) = identity.entry_id;
         properties
             .value((u32::from(id) << 16) | PT_BINARY)
-            .map(|value| match (&value.decoded, value.status.as_str()) {
-                (_, UNRESOLVED_REFERENCE_STATUS) => ParsedEntryId::Unreadable,
-                (Some(MapiValue::Binary(bytes)), _) => parse_entry_id(bytes, charset),
-                _ => parse_entry_id(&value.raw, charset),
+            .and_then(|value| match (&value.decoded, value.status.as_str()) {
+                (_, UNRESOLVED_REFERENCE_STATUS) => Some(ParsedEntryId::Unreadable),
+                // An empty EntryID is no EntryID.
+                (Some(MapiValue::Binary(bytes)), _) => {
+                    (!bytes.is_empty()).then(|| parse_entry_id(bytes, charset))
+                }
+                _ => (!value.raw.is_empty()).then(|| parse_entry_id(&value.raw, charset)),
             })
             .map(|parsed| (parsed, name))
     };
+    let base = u32::from(identity.smtp_address.0) << 16;
+    let unreadable = [base | PT_UNICODE, base | PT_STRING8]
+        .iter()
+        .any(|tag| {
+            properties
+                .value(*tag)
+                .is_some_and(|value| value.status == UNRESOLVED_REFERENCE_STATUS)
+        })
+        .then_some(identity.smtp_address.1)
+        .into_iter()
+        .collect();
     resolve(&IdentitySources {
         named: context_string(properties, identity.name, charset).is_some(),
         smtp_address: string(identity.smtp_address),
         email_address: string(identity.email_address),
         address_type: string(identity.address_type),
         entry_id,
+        unreadable,
     })
 }
 
@@ -677,7 +776,7 @@ mod tests {
         // The DN is kept: the EntryID is the only place the PST stores it.
         assert_eq!(
             resolve(&identity).unwrap().entry_id_native_address,
-            Some(("/O=ORG/CN=ANN".to_string(), "EX".to_string()))
+            Some(("/O=ORG/CN=ANN".to_string(), Some("EX".to_string())))
         );
 
         let mut identity = sources();
@@ -709,17 +808,210 @@ mod tests {
         let mut identity = sources();
         identity.smtp_address = Some(("ann@example.test".into(), "PidTagSmtpAddress"));
         identity.entry_id = Some((
+            parse_entry_id(&one_off(false, "Ann", "SMTP", "ann@EXAMPLE.test"), None),
+            "PidTagEntryId",
+        ));
+        // Only the domain is compared in any case; the EntryID also names
+        // the native address the record keeps.
+        assert_eq!(
+            resolution(&identity).2,
+            "PidTagSmtpAddress+PidTagEntryId:one_off"
+        );
+        identity.entry_id = Some((
             parse_entry_id(&one_off(false, "Ann", "SMTP", "ANN@example.test"), None),
             "PidTagEntryId",
         ));
-        assert_eq!(resolution(&identity).2, "PidTagSmtpAddress");
+        assert_eq!(
+            resolution(&identity).2,
+            "PidTagSmtpAddress+PidTagEntryId:one_off; conflicting=PidTagEntryId:one_off"
+        );
         identity.entry_id = Some((
             parse_entry_id(&one_off(false, "Ann", "SMTP", "bob@example.test"), None),
             "PidTagEntryId",
         ));
         assert_eq!(
             resolution(&identity).2,
-            "PidTagSmtpAddress; conflicting=PidTagEntryId:one_off"
+            "PidTagSmtpAddress+PidTagEntryId:one_off; conflicting=PidTagEntryId:one_off"
+        );
+    }
+
+    #[test]
+    fn rejects_reserved_one_off_flags_and_bytes_outside_the_code_page() {
+        for reserved in [0x2000u16, 0x0080, 0x0100] {
+            let mut raw = one_off(true, "Ann", "SMTP", "ann@example.test");
+            raw[22..24].copy_from_slice(&(0x8001 | reserved).to_le_bytes());
+            assert_eq!(parse_entry_id(&raw, None), ParsedEntryId::Malformed);
+        }
+        // Outlook's usual flags: Unicode, no lookup, no rich text.
+        let mut raw = one_off(true, "Ann", "SMTP", "ann@example.test");
+        raw[22..24].copy_from_slice(&0x9001u16.to_le_bytes());
+        assert!(matches!(
+            parse_entry_id(&raw, None),
+            ParsedEntryId::OneOff { .. }
+        ));
+        // 8-bit strings must decode exactly in the code page.
+        let mut invalid = one_off(false, "Ann", "SMTP", "ann@example.test");
+        invalid[24..26].copy_from_slice(&[0xff, 0xfe]);
+        assert_eq!(
+            parse_entry_id(&invalid, Some("utf-8")),
+            ParsedEntryId::Malformed
+        );
+    }
+
+    #[test]
+    fn a_contact_entry_id_is_not_a_directory() {
+        let mut raw = vec![0; 4];
+        raw.extend(CONTACT_PROVIDER);
+        raw.extend([1, 2, 3, 4]);
+        let mut identity = sources();
+        identity.entry_id = Some((parse_entry_id(&raw, None), "PidTagEntryId"));
+        assert_eq!(
+            resolution(&identity),
+            (None, UNRESOLVED, "PidTagEntryId:contact".into())
+        );
+    }
+
+    #[test]
+    fn an_entry_id_fills_only_an_address_its_stored_type_agrees_with() {
+        // An Address Book DN under a stored SMTP type.
+        let mut identity = sources();
+        identity.address_type = Some(("SMTP".into(), "PidTagAddressType"));
+        identity.entry_id = Some((
+            parse_entry_id(&address_book("/O=ORG/CN=ANN"), None),
+            "PidTagEntryId",
+        ));
+        let resolved = resolve(&identity).unwrap();
+        assert_eq!(resolved.entry_id_native_address, None);
+        assert_eq!(
+            resolved.evidence,
+            "PidTagEntryId:address_book; entry_id_type_conflict=PidTagEntryId"
+        );
+        // An SMTP one-off under a stored EX type still gives its SMTP
+        // address, but no native pair.
+        identity.address_type = Some(("EX".into(), "PidTagAddressType"));
+        identity.entry_id = Some((
+            parse_entry_id(&one_off(true, "Ann", "SMTP", "ann@example.test"), None),
+            "PidTagEntryId",
+        ));
+        let resolved = resolve(&identity).unwrap();
+        assert_eq!(resolved.smtp_address.as_deref(), Some("ann@example.test"));
+        assert_eq!(resolved.entry_id_native_address, None);
+        // A matching type, in any case, fills it.
+        identity.address_type = Some(("smtp".into(), "PidTagAddressType"));
+        assert_eq!(
+            resolve(&identity).unwrap().entry_id_native_address,
+            Some(("ann@example.test".to_string(), Some("SMTP".to_string())))
+        );
+        // A one-off with no type fills the address with no type.
+        let mut identity = sources();
+        identity.entry_id = Some((
+            parse_entry_id(&one_off(true, "Ann", "", "ann@example.test"), None),
+            "PidTagEntryId",
+        ));
+        let resolved = resolve(&identity).unwrap();
+        assert_eq!(resolved.status, NATIVE_ADDRESS_ONLY);
+        assert_eq!(
+            resolved.entry_id_native_address,
+            Some(("ann@example.test".to_string(), None))
+        );
+        // A stored SMTP address names the EntryID that supplies the DN.
+        let mut identity = sources();
+        identity.smtp_address = Some(("ann@example.test".into(), "PidTagSmtpAddress"));
+        identity.entry_id = Some((
+            parse_entry_id(&address_book("/O=ORG/CN=ANN"), None),
+            "PidTagEntryId",
+        ));
+        assert_eq!(
+            resolution(&identity).2,
+            "PidTagSmtpAddress+PidTagEntryId:address_book"
+        );
+    }
+
+    #[test]
+    fn mapis_placeholder_and_unreadable_properties_are_noted_not_used() {
+        let mut identity = sources();
+        identity.smtp_address = Some(("Unknown".into(), "PidTagSenderSmtpAddress"));
+        identity.entry_id = Some((
+            parse_entry_id(&one_off(true, "Ann", "SMTP", "ann@example.test"), None),
+            "PidTagSenderEntryId",
+        ));
+        assert_eq!(
+            resolution(&identity),
+            (
+                Some("ann@example.test".to_string()),
+                SMTP_DERIVED_FROM_ENTRYID,
+                "PidTagSenderEntryId:one_off; placeholder=PidTagSenderSmtpAddress".into()
+            )
+        );
+        let identity = IdentitySources {
+            unreadable: vec!["PidTagSenderSmtpAddress"],
+            ..IdentitySources::default()
+        };
+        assert_eq!(
+            resolution(&identity),
+            (
+                None,
+                UNRESOLVED,
+                "none; unreadable=PidTagSenderSmtpAddress".into()
+            )
+        );
+    }
+
+    fn property(tag: u32, raw: Vec<u8>, decoded: Option<MapiValue>, status: &str) -> PropertyValue {
+        PropertyValue {
+            tag,
+            name: String::new(),
+            raw,
+            decoded,
+            status: status.to_string(),
+        }
+    }
+
+    #[test]
+    fn message_identities_read_their_own_properties() {
+        let entry = one_off(true, "Ann", "SMTP", "ann@example.test");
+        let context = |values: Vec<PropertyValue>| {
+            PropertyContext::from_values(
+                values.into_iter().map(|value| (value.tag, value)).collect(),
+            )
+        };
+        let properties = context(vec![
+            property(
+                0x0c19_0102,
+                entry.clone(),
+                Some(MapiValue::Binary(entry)),
+                "decoded",
+            ),
+            property(0x5d01_001f, Vec::new(), None, UNRESOLVED_REFERENCE_STATUS),
+        ]);
+        let resolved = resolve_message_identity(&properties, SENDER, None).unwrap();
+        assert_eq!(resolved.smtp_address.as_deref(), Some("ann@example.test"));
+        assert_eq!(
+            resolved.evidence,
+            "PidTagSenderEntryId:one_off; unreadable=PidTagSenderSmtpAddress"
+        );
+        // An EntryID that cannot be read is unreadable; an empty one is absent.
+        let properties = context(vec![property(
+            0x0041_0102,
+            Vec::new(),
+            None,
+            UNRESOLVED_REFERENCE_STATUS,
+        )]);
+        assert_eq!(
+            resolve_message_identity(&properties, SENT_REPRESENTING, None)
+                .unwrap()
+                .evidence,
+            "PidTagSentRepresentingEntryId:unreadable"
+        );
+        let properties = context(vec![property(
+            0x0041_0102,
+            Vec::new(),
+            Some(MapiValue::Binary(Vec::new())),
+            "decoded",
+        )]);
+        assert_eq!(
+            resolve_message_identity(&properties, SENT_REPRESENTING, None),
+            None
         );
     }
 }
