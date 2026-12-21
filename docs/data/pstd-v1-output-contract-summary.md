@@ -139,10 +139,10 @@ and `*_address_type`) stay as stored: an Exchange X.500 address is never replace
 When an identity stores no native address, the one its EntryID names fills them:
 an Address Book EntryID's X.500 DN with type `EX`, or a one-off EntryID's address
 and its type (none if the one-off gives none); the evidence then names the EntryID.
-It fills nothing when a stored address type contradicts the EntryID's, which the
-evidence notes as `; entry_id_type_conflict=<property>` (also when a native address
-is stored); an identity known only from such an EntryID, or from one whose stored
-address type cannot be read, is `unresolved`. A recipient row uses
+It fills nothing, and a one-off gives no SMTP address (rule 3 below), when a stored
+address type contradicts the EntryID's or cannot be read. The evidence notes a
+contradiction as `; entry_id_type_conflict=<property>` (also when a native address
+is stored), and an identity known only from such an EntryID is `unresolved`. A recipient row uses
 `PidTagRecipientEntryId` when `PidTagEntryId` is absent, malformed or unreadable.
 An empty EntryID or blank address property is absent.
 The SMTP address is chosen in this order:
@@ -180,8 +180,8 @@ reserved flag bits or 8-bit strings that do not decode exactly in the code page,
 is malformed and resolves nothing. The RFC 822 profiles write the resolved SMTP
 sender in `From`, falling back to the stored address. The MSG profile writes a
 recipient's `PidTagAddressType` and `PidTagEmailAddress` as the stored pair (or
-`SMTP` with the SMTP address when no native address exists) and the resolved
-address as `PidTagSmtpAddress`. A message whose recipient address or address-type
+`SMTP` with the SMTP address when no native address exists; a stored type with no
+stored address is not written) and the resolved address as `PidTagSmtpAddress`. A message whose recipient address or address-type
 cell cannot be read exposes no recipient rows, like any other unreadable recipient
 cell; an unreadable EntryID cell is recorded as `PidTagEntryId:unreadable` (or
 `PidTagRecipientEntryId:unreadable`) evidence.

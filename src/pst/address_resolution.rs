@@ -319,7 +319,9 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
             format!("{email}+{type_name}"),
         ));
     }
-    if let Some((address_type, address, name)) = one_off {
+    // A one-off the stored type contradicts, or may, gives no address.
+    let one_off_trusted = !type_conflict && !sources.address_type_unreadable;
+    if let (Some((address_type, address, name)), true) = (one_off, one_off_trusted) {
         if address_type.eq_ignore_ascii_case("SMTP") {
             smtp.push((
                 address.to_string(),
@@ -566,7 +568,12 @@ fn context_string(properties: &PropertyContext, id: u16, charset: Option<&str>) 
     let text = if let Some(value) = readable(base | PT_UNICODE) {
         match decoded(value) {
             Some(text) => text,
-            None if !value.raw.len().is_multiple_of(2) => return None,
+            // Bytes that are not whole characters give no value; an 8-bit
+            // twin may still.
+            None if !value.raw.len().is_multiple_of(2) => {
+                let value = readable(base | PT_STRING8)?;
+                decoded(value).unwrap_or_else(|| decode_string8_with_status(&value.raw, charset).0)
+            }
             None => utf16le_lossy(&value.raw, true),
         }
     } else {
@@ -929,23 +936,32 @@ mod tests {
             resolved.evidence,
             "PidTagEntryId:address_book; entry_id_type_conflict=PidTagEntryId"
         );
-        // An SMTP one-off under a stored EX type still gives its SMTP
-        // address, but no native pair.
+        // An SMTP one-off under a stored EX type gives no address either.
         identity.address_type = Some(("EX".into(), "PidTagAddressType"));
         identity.entry_id = Some((
             parse_entry_id(&one_off(true, "Ann", "SMTP", "ann@example.test"), None),
             "PidTagEntryId",
         ));
         let resolved = resolve(&identity).unwrap();
-        assert_eq!(resolved.smtp_address.as_deref(), Some("ann@example.test"));
-        assert_eq!(resolved.entry_id_native_address, None);
-        // The conflict is noted when a native address is stored, too.
+        assert_eq!(
+            (
+                resolved.smtp_address,
+                resolved.status,
+                resolved.entry_id_native_address
+            ),
+            (None, UNRESOLVED, None)
+        );
+        // With a stored native address, that address stands, and the
+        // conflict is noted.
         identity.email_address = Some(("/O=ORG/CN=ANN".into(), "PidTagEmailAddress"));
-        let resolved = resolve(&identity).unwrap();
-        assert_eq!(resolved.status, SMTP_DERIVED_FROM_ENTRYID);
-        assert!(resolved
-            .evidence
-            .ends_with("; entry_id_type_conflict=PidTagEntryId"));
+        assert_eq!(
+            resolution(&identity),
+            (
+                None,
+                NATIVE_EXCHANGE_ADDRESS_ONLY,
+                "PidTagEmailAddress+PidTagAddressType; entry_id_type_conflict=PidTagEntryId".into()
+            )
+        );
         identity.email_address = None;
         // A matching type, in any case, fills it.
         identity.address_type = Some(("smtp".into(), "PidTagAddressType"));
