@@ -1,5 +1,6 @@
 //! Local JSON-lines protocol over a Unix domain socket.
 use crate::{
+    ahead::Crew,
     query::{self, Access, BudgetExhausted, Index, Position},
     store::is_digest,
     Res,
@@ -95,6 +96,7 @@ struct Service {
     lease: Duration,
     /// Index bytes one request may read.
     read_budget: u64,
+    crew: Arc<Crew>,
     latest: Mutex<Option<Arc<Generation>>>,
     connections: AtomicU64,
     requests: AtomicU64,
@@ -127,7 +129,7 @@ impl Service {
         }
         let generation = Arc::new(Generation {
             digest: digest.to_owned(),
-            index: query::load(&self.root, digest)?,
+            index: query::load(&self.root, digest, self.crew.clone())?,
         });
         *latest = Some(generation.clone());
         Ok(generation)
@@ -198,7 +200,7 @@ impl Service {
                         current
                     } else {
                         Arc::new(Generation {
-                            index: query::load(&self.root, &digest)?,
+                            index: query::load(&self.root, &digest, self.crew.clone())?,
                             digest,
                         })
                     };
@@ -385,6 +387,7 @@ pub(crate) fn run(
     socket: &Path,
     lease: Duration,
     read_budget: u64,
+    read_ahead: usize,
 ) -> Res<()> {
     let listener = UnixListener::bind(socket)?;
     fs::set_permissions(socket, Permissions::from_mode(0o600))?;
@@ -393,6 +396,7 @@ pub(crate) fn run(
         state,
         lease,
         read_budget,
+        crew: Arc::new(Crew::new(read_ahead)),
         latest: Mutex::new(None),
         connections: AtomicU64::new(0),
         requests: AtomicU64::new(0),

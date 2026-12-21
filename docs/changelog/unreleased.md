@@ -10,6 +10,15 @@ One 240 GiB node on Snowpark Container Services answered all 18,078 test searche
 size and were refused. Starting from suspended takes about 4.5 minutes. See
 [45M messages on one node](../operations/search-index-45m-spcs.md).
 
+## Searches read the index from disk in parallel (#700, #701)
+
+`mail-index serve` searches coming index parts on up to 32 extra threads while reads wait for
+storage. With a 15M-message index over four times larger than memory, cold p99 for one client fell
+from 1,314 to 106 ms, and 50 searches/s from a simulated network disk finished within one second
+after a short warm-up, but for one of 1,984. Results, read counts and warm speed do not change.
+`--read-ahead` sets the number of threads and `--read-budget-mib` the index bytes one search may
+read. See [search service load](../operations/search-service-load.md#searching-from-disk-with-read-ahead-700-701).
+
 ## Block volume settings measured, and a plan to split the search index
 
 On Snowpark Container Services, raising a 20 GiB block volume from the default 3,000 to 10,000

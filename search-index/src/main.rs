@@ -1,4 +1,5 @@
 //! Builds, compacts and checks immutable email search indexes. See CONTRACT.md.
+mod ahead;
 mod bits;
 mod build;
 mod compact;
@@ -25,7 +26,8 @@ const USAGE: &str = "usage:
   mail-index compact --root DIR --manifest SHA --run ID [--small-docs N] [--threads N] [--memory-mb N]
   mail-index query   --root DIR --manifest SHA --queries FILE
   mail-index list    --root DIR --manifest SHA
-  mail-index serve   --root DIR --state DIR --socket PATH [--lease-seconds N] [--read-budget-mib N]";
+  mail-index serve   --root DIR --state DIR --socket PATH [--lease-seconds N]
+                     [--read-budget-mib N] [--read-ahead N]";
 
 /// Limits for building and compaction.
 pub struct Options {
@@ -135,6 +137,7 @@ fn run() -> Res<()> {
                 "socket",
                 "lease-seconds",
                 "read-budget-mib",
+                "read-ahead",
             ];
             let args = Args::parse(rest, &names)?;
             return service::run(
@@ -143,6 +146,7 @@ fn run() -> Res<()> {
                 std::path::Path::new(args.get("socket")?),
                 std::time::Duration::from_secs(args.number("lease-seconds", 60, 1)?.min(60) as u64),
                 (args.number("read-budget-mib", 128, 1)?.min(1 << 20) as u64) << 20,
+                args.number("read-ahead", 32, 0)?.min(256),
             );
         }
         "help" | "--help" | "-h" => {
