@@ -167,7 +167,10 @@ fn balanced_groups(input: &[u8]) -> bool {
 
 #[derive(Clone, Copy)]
 struct HtmlState {
+    /// Inside a destination whose text is never HTML.
     skip: bool,
+    /// `\htmlrtf` is on: RTF-only content, until `\htmlrtf0`.
+    htmlrtf: bool,
     htmltag: bool,
     ignorable: bool,
 }
@@ -183,35 +186,51 @@ const SKIP_DESTINATIONS: &[&str] = &[
     "generator",
 ];
 
-/// Whether the RTF header, the control words before the first group or text,
-/// includes `\fromhtml1` ([MS-OXRTFEX] 2.1.3.1.1).
-fn header_says_fromhtml(input: &[u8]) -> bool {
-    let mut index = 1usize;
+/// The RTF header of an HTML-encapsulating document ([MS-OXRTFEX] 2.1.3.1.1):
+/// whether it starts `{\rtf1` and its control words before the first group,
+/// text or binary data include exactly `\fromhtml1`; and its `\ansicpg`.
+fn fromhtml_header(input: &[u8]) -> Option<Option<i32>> {
+    if input.first() != Some(&b'{') {
+        return None;
+    }
+    let (_, _, mut index) = read_control(input, 1)?;
+    if input.get(1..index)?.trim_ascii_end() != b"\\rtf1" {
+        return None;
+    }
+    let (mut fromhtml, mut code_page) = (false, None);
     while let Some(byte) = input.get(index) {
         match byte {
-            b'\\' => match read_control(input, index) {
-                Some((word, number, next)) if word.bytes().all(|b| b.is_ascii_alphabetic()) => {
-                    if word == "fromhtml" && number == Some(1) {
-                        return true;
-                    }
-                    index = next;
+            // Only control words; an escaped character is text.
+            b'\\' if input.get(index + 1).is_some_and(u8::is_ascii_alphabetic) => {
+                let (word, number, next) = read_control(input, index)?;
+                if word == "bin" {
+                    break;
                 }
-                _ => return false,
-            },
+                match word.as_str() {
+                    "fromhtml" => {
+                        fromhtml |= input.get(index..next)?.trim_ascii_end() == b"\\fromhtml1"
+                    }
+                    "ansicpg" => code_page = number,
+                    _ => {}
+                }
+                index = next;
+            }
             b'\r' | b'\n' => index += 1,
-            _ => return false,
+            _ => break,
         }
     }
-    false
+    fromhtml.then_some(code_page)
 }
 
 fn recover_fromhtml(input: &[u8]) -> Option<String> {
-    if !input.starts_with(b"{\\rtf") || !header_says_fromhtml(input) {
-        return None;
-    }
+    // Escaped bytes are read as Windows-1252 only, so another code page
+    // recovers nothing rather than the wrong characters.
+    let code_page = fromhtml_header(input)?;
+    let cp1252 = code_page.is_none_or(|page| page == 1252);
     let mut output = String::new();
     let mut stack = vec![HtmlState {
         skip: false,
+        htmlrtf: false,
         htmltag: false,
         ignorable: false,
     }];
@@ -243,24 +262,32 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     }
                     continue;
                 }
+                let text = !state.skip && !state.htmlrtf;
                 match word.as_str() {
                     "*" => state.ignorable = true,
                     "htmltag" => {
                         state.htmltag = true;
                         state.skip = false;
+                        state.htmlrtf = false;
                     }
-                    "htmlrtf" => state.skip = true,
-                    "par" | "line" if !state.skip => output.push('\n'),
-                    "tab" if !state.skip => output.push('\t'),
-                    "hex" if !state.skip => output.push(cp1252_char(number? as u8)?),
-                    "{" | "}" | "\\" if !state.skip => output.push_str(&word),
+                    "htmlrtf" => state.htmlrtf = number != Some(0),
+                    "par" | "line" if text => output.push('\n'),
+                    "tab" if text => output.push('\t'),
+                    "hex" if text && !cp1252 => return None,
+                    "hex" if text => output.push(cp1252_char(number? as u8)?),
+                    "{" | "}" | "\\" if text => output.push_str(&word),
                     destination if SKIP_DESTINATIONS.contains(&destination) => state.skip = true,
                     _ if state.ignorable && !state.htmltag => state.skip = true,
                     _ => {}
                 }
             }
             byte => {
-                if !stack.last()?.skip && byte != b'\r' && byte != b'\n' {
+                let state = stack.last()?;
+                if !state.skip && !state.htmlrtf && byte != b'\r' && byte != b'\n' {
+                    // RTF text is 7-bit; other bytes are escaped.
+                    if !byte.is_ascii() {
+                        return None;
+                    }
                     output.push(byte as char);
                 }
                 index += 1;
@@ -283,6 +310,9 @@ fn read_control(input: &[u8], start: usize) -> Option<(String, Option<i32>, usiz
     }
     if first == b'\'' {
         let hex = std::str::from_utf8(input.get(index + 1..index + 3)?).ok()?;
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
         return Some((
             "hex".to_string(),
             Some(i32::from(u8::from_str_radix(hex, 16).ok()?)),
@@ -544,13 +574,43 @@ mod tests {
         assert!(validate(b"{\\rtf1{\\*\\htmltag <b>}x \\fromhtml1}")
             .recovered_html
             .is_none());
-        assert!(validate(b"{\\rtf1 \\bin10 \\fromhtml1}")
-            .recovered_html
-            .is_none());
         let with_binary = b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}{\\*\\htmltag \\bin3 <i>}x}";
         assert_eq!(
             validate(with_binary).recovered_html.as_deref(),
             Some("<b>x")
+        );
+        // Only the exact header tokens count; binary data or text ends the
+        // header.
+        for header in [
+            &b"{\\rtf1 \\bin10 \\fromhtml1{\\*\\htmltag <b>}x}"[..],
+            b"{\\rtf1\\'41\\fromhtml1{\\*\\htmltag <b>}x}",
+            b"{\\rtf1\\fromhtml01{\\*\\htmltag <b>}x}",
+            b"{\\rtf0\\fromhtml1{\\*\\htmltag <b>}x}",
+        ] {
+            assert!(validate(header).recovered_html.is_none());
+        }
+        // `\htmlrtf0` ends RTF-only content.
+        assert_eq!(
+            validate(
+                b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}\\htmlrtf x\\htmlrtf0 y{\\*\\htmltag </b>}}"
+            )
+            .recovered_html
+            .as_deref(),
+            Some("<b>y</b>")
+        );
+        // Escaped bytes are read only as Windows-1252, and raw 8-bit text is
+        // not RTF.
+        let cyrillic = b"{\\rtf1\\ansicpg1251\\fromhtml1{\\*\\htmltag <b>}\\'c0}";
+        assert!(validate(cyrillic).recovered_html.is_none());
+        let latin = b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>}\\'c0}";
+        assert_eq!(validate(latin).recovered_html.as_deref(), Some("<b>\u{c0}"));
+        assert!(validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}\xc0}")
+            .recovered_html
+            .is_none());
+        // A malformed hex escape is not a byte.
+        assert_eq!(
+            validate(b"{\\rtf1 \\'+a}").status,
+            "rtf_invalid_unbalanced_groups"
         );
         // A compressed `\fromhtml1` body.
         let text = b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}x}";
