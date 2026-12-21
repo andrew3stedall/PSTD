@@ -171,7 +171,7 @@ struct HtmlState {
     skip: bool,
     /// `\htmlrtf` is on: RTF-only content, until `\htmlrtf0`.
     htmlrtf: bool,
-    htmltag: bool,
+    /// Just after a group's `\*`: the next token must name its destination.
     ignorable: bool,
     /// Nothing but line breaks since the group's `{`.
     group_start: bool,
@@ -243,7 +243,6 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
     let mut stack = vec![HtmlState {
         skip: false,
         htmlrtf: false,
-        htmltag: false,
         ignorable: false,
         group_start: false,
     }];
@@ -261,18 +260,19 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
         }
         match input[index] {
             b'{' => {
+                let parent = stack.last_mut()?;
+                if parent.ignorable {
+                    return None;
+                }
                 // The enclosing group is past its start once it holds a group.
-                stack.last_mut()?.group_start = false;
-                let mut state = *stack.last()?;
-                // A group inside a tag is not itself a tag.
-                state.ignorable = false;
-                state.htmltag = false;
+                parent.group_start = false;
+                let mut state = *parent;
                 state.group_start = true;
                 stack.push(state);
                 index += 1;
             }
             b'}' => {
-                if stack.len() == 1 {
+                if stack.len() == 1 || stack.last()?.ignorable {
                     return None;
                 }
                 stack.pop();
@@ -283,6 +283,22 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                 index = next;
                 let state = stack.last_mut()?;
                 let group_start = std::mem::take(&mut state.group_start);
+                if std::mem::take(&mut state.ignorable) {
+                    // `{\*` names its destination at once: a tag ends
+                    // RTF-only content, but not a destination that is never
+                    // HTML; any other destination is skipped.
+                    match word.as_str() {
+                        "htmltag" => state.htmlrtf = false,
+                        "bin" => return None,
+                        destination
+                            if destination.starts_with(|c: char| c.is_ascii_alphabetic()) =>
+                        {
+                            state.skip = true
+                        }
+                        _ => return None,
+                    }
+                    continue;
+                }
                 if word == "bin" {
                     // Binary data, never text or controls.
                     index = index.checked_add(usize::try_from(number?).ok()?)?;
@@ -296,14 +312,8 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     // `\*` marks a destination only at the start of a group.
                     "*" if !group_start => return None,
                     "*" => state.ignorable = true,
-                    // A `{\*\htmltag` group ends RTF-only content, but not a
-                    // destination that is never HTML; a bare `\htmltag` is
-                    // malformed.
-                    "htmltag" if !state.ignorable => return None,
-                    "htmltag" => {
-                        state.htmltag = true;
-                        state.htmlrtf = false;
-                    }
+                    // `\htmltag` outside `{\*\htmltag` is malformed.
+                    "htmltag" => return None,
                     "htmlrtf" => state.htmlrtf = number != Some(0),
                     "par" | "line" | "\r" | "\n" if text => output.push('\n'),
                     "tab" if text => output.push('\t'),
@@ -321,13 +331,15 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                         return None
                     }
                     destination if SKIP_DESTINATIONS.contains(&destination) => state.skip = true,
-                    _ if state.ignorable && !state.htmltag => state.skip = true,
                     _ => {}
                 }
             }
             byte => {
                 let state = stack.last_mut()?;
                 if byte != b'\r' && byte != b'\n' {
+                    if state.ignorable {
+                        return None;
+                    }
                     state.group_start = false;
                 }
                 if !state.skip && !state.htmlrtf && byte != b'\r' && byte != b'\n' {
@@ -723,6 +735,16 @@ mod tests {
                 .as_deref(),
             Some("<b>a{b}c")
         );
+        // `{\*` must name its destination at once, and `\htmltag` is a tag
+        // only there.
+        for malformed in [
+            &b"{\\rtf1\\fromhtml1{\\*\\htmltag <p>\\htmlrtf hidden\\htmltag64 visible}}"[..],
+            b"{\\rtf1\\fromhtml1{\\*\\htmltag <p>}{\\* hello}}",
+            b"{\\rtf1\\fromhtml1{\\*\\htmltag <p>}{\\*{}\\htmltag <b>}}",
+            b"{\\rtf1\\fromhtml1{\\*\\htmltag <p>}{\\*\\'41}}",
+        ] {
+            assert!(validate(malformed).recovered_html.is_none());
+        }
         // `\*` is not a destination mark inside a group, even after a
         // nested group.
         assert!(
@@ -743,11 +765,11 @@ mod tests {
         );
         assert_eq!(
             validate(
-                b"{\\rtf1\\fromhtml1{\\*\\htmltag <p>}a\\\r\nb\\\nc\\-d\\_e\\lquote f\\zwbo g}"
+                b"{\\rtf1\\fromhtml1{\\*\\htmltag <p>}a\\\r\nb\\\nc\\-d\\_e\\lquote f\\zwbo g\\zwnbo h}"
             )
             .recovered_html
             .as_deref(),
-            Some("<p>a\nb\nc\u{ad}d\u{2011}e\u{2018}f\u{200b}g")
+            Some("<p>a\nb\nc\u{ad}d\u{2011}e\u{2018}f\u{200b}g\u{feff}h")
         );
         // Special characters are decoded.
         assert_eq!(
