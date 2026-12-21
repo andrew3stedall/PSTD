@@ -669,7 +669,7 @@ For 6 threads, `--binary` named a script that runs `taskset -c 0-2,6-8 mail-inde
 
 ## Less to read from disk (#702)
 
-The first run of the 45M index from a block volume failed: at 50 searches/s, about two thirds of
+The first run of the 45M index from a block volume failed: at 50 searches/s, 70% or more of
 all searches took over a second on nodes with 6 and with 14 vCPU. Three causes, each found by
 measuring on those nodes and on the 15M index here:
 
@@ -688,7 +688,8 @@ searches, two rounds each:
 | First two changes | 137, 145 | 246, 245 | 2.5, 2.5 | 60, 60 |
 | With `--preload-mib 4000` | 90, 88 | 189, 210 | 1.1, 1.1 | 53, 53 |
 
-Results at 45M, same index and volume, 6,013 searches at 50/s for 120 s:
+Results at 45M on a volume with 30,000 IOPS and 1,200 MiB/s, 6,013 searches at 50/s for 120 s, after
+5 warm-up searches:
 
 | Node | Preload | Before: over 1 s | After: over 1 s | After: slowest ms |
 |---|---:|---:|---:|---:|
