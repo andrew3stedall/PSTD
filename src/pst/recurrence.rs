@@ -223,6 +223,17 @@ fn parse_pattern(cursor: &mut Cursor<'_>) -> Result<RecurrencePattern, &'static 
     {
         return Err("instance_date_not_midnight");
     }
+    let start_date = cursor.u32()?;
+    let end_date = cursor.u32()?;
+    // So are the series' dates; without an end date, EndDate is a sentinel
+    // or a computed value that no rule uses.
+    if !start_date.is_multiple_of(1440) {
+        return Err("start_date");
+    }
+    if end == RecurrenceEnd::AfterDate && (!end_date.is_multiple_of(1440) || end_date < start_date)
+    {
+        return Err("end_date");
+    }
     Ok(RecurrencePattern {
         frequency,
         pattern,
@@ -235,8 +246,8 @@ fn parse_pattern(cursor: &mut Cursor<'_>) -> Result<RecurrencePattern, &'static 
         first_day_of_week,
         deleted_instance_dates,
         modified_instance_dates,
-        start_date: cursor.u32()?,
-        end_date: cursor.u32()?,
+        start_date,
+        end_date,
     })
 }
 
@@ -436,8 +447,9 @@ fn transition(bytes: &[u8]) -> Result<Option<TransitionRule>, &'static str> {
     }))
 }
 
-/// The largest bias magnitude accepted, in minutes: a day.
-const MAX_BIAS_MINUTES: i32 = 24 * 60;
+/// The largest UTC offset accepted, in minutes: an RFC 5545 UTC-OFFSET has
+/// hours 00-23.
+const MAX_OFFSET_MINUTES: u32 = 24 * 60 - 1;
 
 pub fn parse_time_zone_struct(bytes: &[u8]) -> Result<TimeZoneRule, &'static str> {
     if bytes.len() != 48 {
@@ -450,8 +462,11 @@ pub fn parse_time_zone_struct(bytes: &[u8]) -> Result<TimeZoneRule, &'static str
         return Err("time_zone_year_mismatch");
     }
     let (bias, standard_bias, daylight_bias) = (i32_at(0), i32_at(4), i32_at(8));
-    let in_range = |minutes: i32| (-MAX_BIAS_MINUTES..=MAX_BIAS_MINUTES).contains(&minutes);
-    if !(in_range(bias) && in_range(standard_bias) && in_range(daylight_bias)) {
+    let in_range = |extra: i32| {
+        bias.checked_add(extra)
+            .is_some_and(|total| total.unsigned_abs() <= MAX_OFFSET_MINUTES)
+    };
+    if !(in_range(standard_bias) && in_range(daylight_bias)) {
         return Err("time_zone_bias");
     }
     // lBias, lStandardBias, lDaylightBias, wStandardYear, stStandardDate,
@@ -485,42 +500,54 @@ pub fn transition_in(year: i32, rule: TransitionRule) -> Option<NaiveDateTime> {
 }
 
 impl TimeZoneRule {
-    /// Whether a local wall time is in daylight time. The transitions are
-    /// local times: a time in the repeated hour before the change back to
-    /// standard time, or in the skipped hour, counts as daylight time.
-    fn in_daylight(&self, local: NaiveDateTime) -> Option<bool> {
+    /// The yearly transitions around `year`: the local time each happens, in
+    /// the offset it leaves, with the bias before and after it.
+    fn transitions(&self, year: i32) -> Option<Vec<(NaiveDateTime, i32, i32)>> {
         let (Some(standard), Some(daylight)) = (self.standard, self.daylight) else {
-            return Some(false);
+            return Some(Vec::new());
         };
-        let year = local.year();
-        let to_daylight = transition_in(year, daylight)?;
-        let to_standard = transition_in(year, standard)?;
-        Some(if to_daylight < to_standard {
-            local >= to_daylight && local < to_standard
-        } else {
-            local >= to_daylight || local < to_standard
-        })
-    }
-
-    /// UTC for a local wall time.
-    pub fn to_utc(&self, local: NaiveDateTime) -> Option<NaiveDateTime> {
-        let bias = if self.in_daylight(local)? {
-            self.bias + self.daylight_bias
-        } else {
-            self.bias + self.standard_bias
-        };
-        local.checked_add_signed(Duration::minutes(i64::from(bias)))
-    }
-
-    /// The local wall time of a UTC instant: the daylight reading when that
-    /// reading is in daylight time, otherwise the standard reading.
-    pub fn to_local(&self, utc: NaiveDateTime) -> Option<NaiveDateTime> {
-        let daylight =
-            utc.checked_sub_signed(Duration::minutes(i64::from(self.bias + self.daylight_bias)))?;
-        if self.daylight.is_some() && self.in_daylight(daylight)? {
-            return Some(daylight);
+        let standard_bias = self.bias + self.standard_bias;
+        let daylight_bias = self.bias + self.daylight_bias;
+        let mut transitions = Vec::with_capacity(6);
+        for year in year - 1..=year + 1 {
+            transitions.push((transition_in(year, daylight)?, standard_bias, daylight_bias));
+            transitions.push((transition_in(year, standard)?, daylight_bias, standard_bias));
         }
-        utc.checked_sub_signed(Duration::minutes(i64::from(self.bias + self.standard_bias)))
+        transitions.sort_unstable();
+        Some(transitions)
+    }
+
+    /// The bias in force once every transition that `happened` accepts has.
+    fn bias_after(
+        &self,
+        year: i32,
+        happened: impl Fn(NaiveDateTime, i32, i32) -> bool,
+    ) -> Option<Duration> {
+        let bias = self
+            .transitions(year)?
+            .into_iter()
+            .rev()
+            .find(|(at, before, after)| happened(*at, *before, *after))
+            .map_or(self.bias + self.standard_bias, |(_, _, after)| after);
+        Some(Duration::minutes(i64::from(bias)))
+    }
+
+    /// UTC for a local wall time. As RFC 5545 3.3.5 reads one, a repeated time
+    /// is its first occurrence, and a skipped time keeps the offset before the
+    /// gap.
+    pub fn to_utc(&self, local: NaiveDateTime) -> Option<NaiveDateTime> {
+        let bias = self.bias_after(local.year(), |at, before, after| {
+            local >= at + Duration::minutes(i64::from((before - after).max(0)))
+        })?;
+        local.checked_add_signed(bias)
+    }
+
+    /// The local wall time of a UTC instant.
+    pub fn to_local(&self, utc: NaiveDateTime) -> Option<NaiveDateTime> {
+        let bias = self.bias_after(utc.year(), |at, before, _| {
+            utc >= at + Duration::minutes(i64::from(before))
+        })?;
+        utc.checked_sub_signed(bias)
     }
 }
 
@@ -596,7 +623,7 @@ pub fn rrule(
             }
             match month_pattern {
                 // A day past the month's end is the month's last day.
-                Pattern::Month { day: 31 } | Pattern::MonthEnd { .. } => {
+                Pattern::Month { day: 31 } | Pattern::MonthEnd { day: 31 } => {
                     parts.push("BYMONTHDAY=-1".to_string())
                 }
                 Pattern::Month { day } if (1..=28).contains(&day) => {
@@ -752,6 +779,13 @@ pub(crate) mod tests {
             "2016-11-08 08:00",
             "2016-12-13 17:00",
             "2016-07-05 17:30",
+            // The last standard hour before the clocks go forward, the first
+            // daylight minute, and both sides of the year's end.
+            "2016-03-13 01:30",
+            "2016-03-13 03:00",
+            "2016-11-06 02:00",
+            "2016-12-31 23:30",
+            "2017-01-01 00:30",
         ] {
             assert_eq!(
                 zone.to_local(zone.to_utc(at(local)).unwrap()),
@@ -762,6 +796,23 @@ pub(crate) mod tests {
             zone.to_local(at("2016-07-06 00:30")),
             Some(at("2016-07-05 17:30"))
         );
+        assert_eq!(
+            zone.to_utc(at("2016-03-13 01:30")),
+            Some(at("2016-03-13 09:30"))
+        );
+        // A skipped time keeps the offset before the gap, so it names 03:30.
+        assert_eq!(
+            zone.to_utc(at("2016-03-13 02:30")),
+            Some(at("2016-03-13 10:30"))
+        );
+        assert_eq!(
+            zone.to_local(at("2016-03-13 10:30")),
+            Some(at("2016-03-13 03:30"))
+        );
+        // Both occurrences of the repeated hour read as 01:30.
+        for utc in ["2016-11-06 08:30", "2016-11-06 09:30"] {
+            assert_eq!(zone.to_local(at(utc)), Some(at("2016-11-06 01:30")));
+        }
     }
 
     #[test]
@@ -786,6 +837,15 @@ pub(crate) mod tests {
             with(42, first_deleted + 1),
             Some("instance_date_not_midnight")
         );
+        // Series dates that are not midnights, and an end before the start.
+        let start_date = u32::from_le_bytes(good[66..70].try_into().unwrap());
+        assert_eq!(with(66, start_date + 60), Some("start_date"));
+        for end_date in [start_date + 1441, start_date - 1440] {
+            let mut ends = good.clone();
+            ends[26..30].copy_from_slice(&0x2021u32.to_le_bytes());
+            ends[70..74].copy_from_slice(&end_date.to_le_bytes());
+            assert_eq!(parse_appointment_recurrence(&ends).err(), Some("end_date"));
+        }
         // StartTimeOffset past the day, and an end before the start.
         assert_eq!(with(82, 1440), Some("time_offset"));
         assert_eq!(with(86, 0), Some("time_offset"));
@@ -886,6 +946,22 @@ pub(crate) mod tests {
             )),
             Ok("FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=28,29,30;BYSETPOS=-1".to_string())
         );
+        // Only day 31 is known to mean the month's end.
+        let month_end = |day| {
+            rule(&series(
+                Frequency::Monthly,
+                Pattern::MonthEnd { day },
+                1,
+                RecurrenceEnd::Never,
+            ))
+        };
+        assert_eq!(
+            month_end(31),
+            Ok("FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=-1".to_string())
+        );
+        for day in [0, 30, 999] {
+            assert_eq!(month_end(day), Err("month_pattern"));
+        }
         assert_eq!(
             rule(&series(
                 Frequency::Weekly,
@@ -961,6 +1037,12 @@ pub(crate) mod tests {
         let mut huge = good.clone();
         huge[0..4].copy_from_slice(&i32::MAX.to_le_bytes());
         assert_eq!(parse_time_zone_struct(&huge), Err("time_zone_bias"));
+        // Biases are checked together: -23:59 is an offset, -24:00 is not.
+        let mut day = good.clone();
+        day[0..4].copy_from_slice(&1439i32.to_le_bytes());
+        assert!(parse_time_zone_struct(&day).is_ok());
+        day[4..8].copy_from_slice(&1i32.to_le_bytes());
+        assert_eq!(parse_time_zone_struct(&day), Err("time_zone_bias"));
         let mut seconds = good;
         seconds[26] = 60; // stStandardDate.wSecond
         assert_eq!(
@@ -994,7 +1076,14 @@ pub(crate) mod tests {
             sydney.to_utc(at("2016-07-05 08:00")),
             Some(at("2016-07-04 22:00"))
         );
-        for local in ["2016-01-05 08:00", "2016-07-05 08:00", "2016-12-25 23:30"] {
+        for local in [
+            "2016-01-05 08:00",
+            "2016-07-05 08:00",
+            "2016-12-25 23:30",
+            "2016-10-02 01:30",
+            "2016-12-31 23:30",
+            "2017-01-01 00:30",
+        ] {
             assert_eq!(
                 sydney.to_local(sydney.to_utc(at(local)).unwrap()),
                 Some(at(local))

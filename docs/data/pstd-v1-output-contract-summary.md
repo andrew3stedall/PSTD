@@ -261,12 +261,15 @@ a shorter month, as in Outlook. Status fields say what was decoded:
   or `alarm_unavailable` (with `; reason=name_to_id_map_unavailable` without the map).
 
 A pattern is rejected as malformed when a value is outside its [MS-OXOCAL] range:
-a zero occurrence count, an instance date that is not a midnight, a start offset
+a zero occurrence count, a series or instance date that is not a midnight, an end
+date before the start date, a start offset
 past the day or an end before the start, an exception ending before it starts,
 or a moved occurrence that does not name a deleted instance at the series' start
 time and start on a modified date (or names the same instance as another). A
 series whose exceptions cannot be placed gets no rule.
-A time-zone struct needs biases within a day and its repeated years to agree.
+A time-zone struct needs UTC offsets under 24 hours and its repeated years to agree.
+A local time that a clock change skips keeps the offset from before the change, and
+a repeated one is its first occurrence, as in RFC 5545.
 An empty global object ID is absent.
 
 A malformed recurrence blob never drops the item: its times and raw bytes remain.
