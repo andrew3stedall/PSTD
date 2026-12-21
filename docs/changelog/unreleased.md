@@ -12,9 +12,13 @@ and `pstd-eml` marks its RTF attachment available. The existing recovery of HTML
 `\fromhtml1` RTF now also applies to compressed bodies, so a message with such a body and
 no HTML body gains a derived `text/html` part. A compressed body must end with its end
 marker at exactly its raw size, and may only copy from dictionary slots already
-written. HTML is recovered only when the RTF starts `{\rtf1` and `\fromhtml1` is a control word in
-its header, `\binN` data is never read as markup, `\htmlrtf0` ends RTF-only content, and
-escaped bytes are read as Windows-1252 only, so another `\ansicpg` recovers nothing. A malformed control escape makes RTF invalid. Uncompressed RTF is accepted with either raw size and
+written. HTML is recovered only when the RTF starts `{\rtf1`, `\fromhtml1` is one of the first ten
+tokens of its header and `\fromtext` is not, and nothing follows the document's group.
+`\binN` data is never read as markup, `\htmlrtf0` ends RTF-only content, and an
+`\htmltag` inside a font table or other non-HTML destination stays hidden. Escaped bytes
+are read as Windows-1252 only, so another document code page (`\ansicpg`, `\mac`, `\pc`
+or `\pca`) recovers nothing; a font's own `\fcharset` is not considered. A `\uN` Unicode
+character, which is not decoded yet, also recovers nothing. A malformed control escape makes RTF invalid. Uncompressed RTF is accepted with either raw size and
 any CRC, as [MS-OXRTFCP] says readers ignore it. An escaped brace or `\binN` data in RTF
 no longer counts as a group. The stored body bytes in `bodies/` are unchanged.
 
