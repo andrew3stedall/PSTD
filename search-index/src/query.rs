@@ -1,5 +1,6 @@
 //! The reference reader: parses queries, searches parts newest first, prints hits.
 use crate::{
+    ahead::{Ahead, Crew, End, Work},
     bits::Fields,
     flow::{lock, parallel},
     part::*,
@@ -1150,6 +1151,62 @@ pub(crate) struct Index {
     part_routes: Vec<Vec<(usize, usize)>>,
     /// Parts by their newest message.
     order: Vec<usize>,
+    crew: Arc<Crew>,
+}
+
+/// One search over the parts of an index.
+struct Hunt<'a> {
+    index: &'a Index,
+    query: &'a Query,
+    access: Option<&'a Access<'a>>,
+    /// Parts to search, and whether each part of the index is among them.
+    visit: Vec<usize>,
+    in_range: Vec<bool>,
+    has_filters: bool,
+}
+
+impl Hunt<'_> {
+    fn newest(&self, place: usize) -> Age {
+        let entry = self.index.manifest.packs[self.visit[place]].part.as_ref();
+        age(entry.and_then(|p| p.newest))
+    }
+}
+
+impl Work for Hunt<'_> {
+    /// Age of the last hit of a full page.
+    type Cutoff = Option<Age>;
+    type Found = Vec<Candidate>;
+
+    fn places(&self) -> usize {
+        self.visit.len()
+    }
+
+    fn routes(&self, place: usize) -> &[(usize, usize)] {
+        match self.has_filters {
+            true => &self.index.part_routes[self.visit[place]],
+            false => &[],
+        }
+    }
+
+    /// Later parts matter only if they hold something as new as the last hit.
+    fn beyond(&self, place: usize, cutoff: Option<Age>) -> bool {
+        cutoff.is_some_and(|c| self.newest(place) > c)
+    }
+
+    fn route(&self, route: usize, reads: &Reads) -> Res<u64> {
+        let slot = &self.index.routings[route];
+        self.index.route(slot, self.query, &self.in_range, reads)
+    }
+
+    fn search(&self, place: usize, cutoff: Option<Age>, reads: &Reads) -> Res<Vec<Candidate>> {
+        let i = self.visit[place];
+        let part = self.index.open(i, reads)?;
+        let view = View { part: &part, reads };
+        let mut found = vec![];
+        self.index
+            .search_part(self.query, i, view, (cutoff, self.access), &mut found)?;
+        Ok(found)
+    }
 }
 
 impl Index {
@@ -1270,6 +1327,7 @@ impl Index {
         let reads = Reads::default();
         let part_count = self.manifest.part_count();
         let mut in_range = vec![false; part_count];
+        let mut visit = vec![];
         for &i in &self.order {
             let Some(entry) = &self.manifest.packs[i].part else {
                 continue;
@@ -1286,55 +1344,22 @@ impl Index {
                 }
             }
             in_range[i] = true;
+            visit.push(i);
         }
         let has_filters = !q.facets.is_empty()
             || !q.text.is_empty()
             || q.files
                 .as_ref()
                 .is_some_and(|f| !f.facets.is_empty() || !f.text.is_empty());
-        let mut route_masks = vec![None; self.routings.len()];
-        let mut found: Vec<Candidate> = vec![];
-        'parts: for &i in &self.order {
-            if !in_range[i] {
-                continue;
-            }
-            let Some(entry) = &self.manifest.packs[i].part else {
-                continue;
-            };
-            // Later parts matter only if they hold something as new as the last hit.
-            let cutoff = found.get(q.limit - 1).map(|c| c.age);
-            if cutoff.is_some_and(|c| age(entry.newest) > c) {
-                break;
-            }
-            if has_filters {
-                for &(route, slot) in &self.part_routes[i] {
-                    let mask = match route_masks[route] {
-                        Some(mask) => mask,
-                        None => *route_masks[route].insert(self.route(
-                            &self.routings[route],
-                            q,
-                            &in_range,
-                            &reads,
-                        )?),
-                    };
-                    if (mask >> slot) & 1 == 0 {
-                        continue 'parts;
-                    }
-                }
-            }
-            let part = self.open(i, &reads)?;
-            self.search_part(
-                q,
-                i,
-                View {
-                    part: &part,
-                    reads: &reads,
-                },
-                (cutoff, access),
-                &mut found,
-            )?;
-            found.sort_by_key(|c| c.age);
-        }
+        let hunt = Hunt {
+            index: self,
+            query: q,
+            access,
+            visit,
+            in_range,
+            has_filters,
+        };
+        let mut found = self.hunt(&hunt, &reads)?;
         // Messages sent at the time of the last hit compete by key.
         if let Some(last) = found.get(q.limit - 1).map(|c| c.age) {
             found.retain(|c| c.age <= last);
@@ -1358,6 +1383,43 @@ impl Index {
                 reads: reads.count.get(),
                 bytes: reads.bytes.get(),
             },
+        })
+    }
+
+    /// Candidates for the hits, newest first.
+    fn hunt(&self, hunt: &Hunt, reads: &Reads) -> Res<Vec<Candidate>> {
+        let limit = hunt.query.limit;
+        let mut masks = vec![None; self.routings.len()];
+        let mut found: Vec<Candidate> = vec![];
+        let ahead = Ahead::new(hunt, &self.crew, masks.len(), None);
+        std::thread::scope(|scope| {
+            let _end = End(&ahead);
+            'parts: for place in 0..hunt.places() {
+                let cutoff = found.get(limit - 1).map(|c| c.age);
+                if hunt.beyond(place, cutoff) {
+                    break;
+                }
+                ahead.set_cutoff(cutoff);
+                for &(route, slot) in hunt.routes(place) {
+                    let mask = match masks[route] {
+                        Some(mask) => mask,
+                        None => *masks[route].insert(ahead.route(scope, route, reads)?),
+                    };
+                    if (mask >> slot) & 1 == 0 {
+                        continue 'parts;
+                    }
+                }
+                found.append(&mut ahead.search(scope, place, cutoff, reads)?);
+                found.sort_by_key(|c| c.age);
+                // The count only grows, so the request cannot succeed any more.
+                if hunt
+                    .access
+                    .is_some_and(|a| reads.bytes.get() > a.byte_budget)
+                {
+                    return Err(BudgetExhausted.into());
+                }
+            }
+            Ok(found)
         })
     }
 
@@ -1592,7 +1654,7 @@ fn answer(index: &Index, line: &[u8]) -> Res<Vec<u8>> {
     Ok(out)
 }
 
-pub(crate) fn load(root: &Path, digest: &str) -> Res<Index> {
+pub(crate) fn load(root: &Path, digest: &str, crew: Arc<Crew>) -> Res<Index> {
     let manifest = Manifest::load(root, digest)?;
     let newest = |i: usize| manifest.packs[i].part.as_ref().map(|p| age(p.newest));
     let live = |i: &usize| {
@@ -1626,12 +1688,13 @@ pub(crate) fn load(root: &Path, digest: &str) -> Res<Index> {
         routings,
         part_routes,
         order,
+        crew,
         manifest,
     })
 }
 
 pub fn run(root: &Path, digest: &str, queries: &Path) -> Res<()> {
-    let index = load(root, digest)?;
+    let index = load(root, digest, Arc::default())?;
     let file = File::open(queries).map_err(|e| format!("cannot read the queries: {e}"))?;
     let mut lines = BufReader::new(file).split(b'\n');
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());

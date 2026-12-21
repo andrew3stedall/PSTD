@@ -13,7 +13,10 @@ use std::{
     ops::Range,
     os::unix::fs::FileExt,
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 /// Bounded, thread-safe cache of CRC-verified 4 KiB pack pages.
@@ -98,6 +101,20 @@ pub struct PackRef {
     pub footer_crc: u32,
 }
 
+/// Tells threads that nobody needs their work any more.
+#[derive(Clone, Default)]
+pub struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    pub fn set(&self) {
+        self.0.store(true, Relaxed);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Relaxed)
+    }
+}
+
 /// Range reads needed by one query. Structures that other queries already loaded count
 /// as well, so the numbers do not depend on timing.
 #[derive(Default)]
@@ -109,12 +126,44 @@ pub struct Reads {
     /// The pack whose checksum pages in `tables` were counted.
     table_pack: Cell<u64>,
     tables: Cell<u64>,
+    stop: Option<Stop>,
 }
 
 impl Reads {
     pub fn add(&self, count: u64, bytes: u64) {
         self.count.set(self.count.get() + count);
         self.bytes.set(self.bytes.get() + bytes);
+    }
+
+    /// Counts reads whose results nobody needs after `stop`.
+    pub fn until(stop: &Stop) -> Self {
+        Self {
+            stop: Some(stop.clone()),
+            ..Self::default()
+        }
+    }
+
+    /// Fails once the results are not needed any more.
+    pub fn check(&self) -> Res<()> {
+        match &self.stop {
+            Some(stop) if stop.is_set() => Err("stopped".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Adds the reads of the next part, as if they had been counted here.
+    pub fn absorb_part(&self, next: &Reads) {
+        self.absorb(next);
+        self.seen.set(next.seen.get());
+    }
+
+    /// Adds other reads that came next.
+    pub fn absorb(&self, next: &Reads) {
+        self.add(next.count.get(), next.bytes.get());
+        if next.table_pack.get() != 0 {
+            self.table_pack.set(next.table_pack.get());
+            self.tables.set(next.tables.get());
+        }
     }
 
     /// Starts work on a part.
@@ -268,6 +317,7 @@ impl Pack {
 
     /// Reads part of a section.
     pub fn read(&self, s: Section, start: u64, end: u64, reads: &Reads) -> Res<Span> {
+        reads.check()?;
         let (base, limit) = self.footer.section(s);
         if start > end || end > limit - base {
             return Err(damaged());

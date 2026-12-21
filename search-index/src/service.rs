@@ -1,5 +1,6 @@
 //! Local JSON-lines protocol over a Unix domain socket.
 use crate::{
+    ahead::Crew,
     query::{self, Access, BudgetExhausted, Index, Position},
     store::is_digest,
     Res,
@@ -93,6 +94,7 @@ struct Service {
     root: PathBuf,
     state: PathBuf,
     lease: Duration,
+    crew: Arc<Crew>,
     latest: Mutex<Option<Arc<Generation>>>,
     connections: AtomicU64,
     requests: AtomicU64,
@@ -125,7 +127,7 @@ impl Service {
         }
         let generation = Arc::new(Generation {
             digest: digest.to_owned(),
-            index: query::load(&self.root, digest)?,
+            index: query::load(&self.root, digest, self.crew.clone())?,
         });
         *latest = Some(generation.clone());
         Ok(generation)
@@ -196,7 +198,7 @@ impl Service {
                         current
                     } else {
                         Arc::new(Generation {
-                            index: query::load(&self.root, &digest)?,
+                            index: query::load(&self.root, &digest, self.crew.clone())?,
                             digest,
                         })
                     };
@@ -377,13 +379,20 @@ impl Service {
     }
 }
 
-pub(crate) fn run(root: PathBuf, state: PathBuf, socket: &Path, lease: Duration) -> Res<()> {
+pub(crate) fn run(
+    root: PathBuf,
+    state: PathBuf,
+    socket: &Path,
+    lease: Duration,
+    read_ahead: usize,
+) -> Res<()> {
     let listener = UnixListener::bind(socket)?;
     fs::set_permissions(socket, Permissions::from_mode(0o600))?;
     let service = Arc::new(Service {
         root,
         state,
         lease,
+        crew: Arc::new(Crew::new(read_ahead)),
         latest: Mutex::new(None),
         connections: AtomicU64::new(0),
         requests: AtomicU64::new(0),

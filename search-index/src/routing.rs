@@ -435,6 +435,7 @@ impl RoutingPack {
 
     /// Returns a bitmask of the parts in this group (`0..self.parts`) that may contain `item`.
     pub fn may_have(&self, kind: FilterKind, item: &[u8], reads: &Reads) -> Res<u64> {
+        reads.check()?;
         let (base, buckets) = match kind {
             FilterKind::Word => (8u64, self.word_buckets),
             FilterKind::Facet => (
