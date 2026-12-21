@@ -17,7 +17,10 @@ about 440 requests/s. See [search speed on Snowpark Container Services](../opera
 1M-message export builds an index that matches a local build of the same corpus in listing
 and in all 380 seeded query results. Snowflake 10.44 wrote `NUMBER` columns as Parquet
 decimals that the builder rejects, so the export now casts each integer through its range
-type to `BIGINT`. A plain `INT` cast would have wrapped values silently. See
+type to `BIGINT`. A plain `INT` cast would have wrapped values silently. A delta of 60,000
+edits, deletes and new mail, half of it undated, exported from the same tables also builds
+the same index as the local delta. `gen_corpus delta` takes an optional count of undated new
+messages. See
 [search index export from Snowflake](../operations/search-index-snowflake-export.md).
 
 ## Named properties keep their identity across PSTs (#602)
