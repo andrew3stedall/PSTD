@@ -189,6 +189,71 @@ attachment references so a consumer can retrieve or materialize them independent
 The public `pstd::output::reconstruction::reconstruct_email` helper accepts one row
 and separately retrieved attachment payloads and returns deterministic EML bytes.
 
+### Folders, deleted items and counts
+
+`folders.jsonl` carries each folder's own counts: `item_count_total`
+(`PidTagContentCount`), `item_count_unread`, `item_count_associated`
+(`PidTagAssociatedContentCount`) and `has_subfolders`, each `null` when the folder does
+not record it. `has_subfolders` is `null` unless the stored Boolean byte is 0 or 1.
+`child_folder_count` is the number of distinct decoded child folders.
+
+Deleted Items is the folder the message store names in `PidTagIpmWastebasketEntryId`,
+accepted only when the property is `PtypBinary`, the EntryID's provider UID equals the
+store's `PidTagRecordKey`, and its NID is a normal folder other than the root folder
+and the folder named by `PidTagIpmSubtreeEntryId`, which must itself be a valid EntryID
+of the same store naming a folder other than the root folder
+(`ipm_subtree_root_folder`). The node index must hold one root folder and one entry for
+the IPM subtree, whose parent is that root folder, and the wastebasket must be a decoded
+folder strictly below the IPM subtree folder, each decoded once and not repeated in the
+node index. The node index must have been read whole: no page limit reached and no
+damaged page (`node_index_incomplete`). That folder has `folder_role: "deleted_items"`; a folder
+name is never used, so a localized name such as `Éléments supprimés` is found too.
+Folder envelopes in that subtree, and normal messages in it, have
+`visibility: "deleted"` in `items.jsonl`, as do messages embedded in them at any
+depth; associated items stay `associated`. Unless
+`--include-deleted` is set, a deleted item's `routing_status` is `filtered_deleted`
+whatever the `-t` filter, and named output profiles (EML, mbox, vCard, iCalendar and
+the rest) do not write it. Canonical `data/*.jsonl` records are never dropped, and
+attachment files written by `--attachment-storage disk` or `both` are canonical too,
+so neither `-t` nor `--include-deleted` filters them. This is
+logical Deleted Items membership, not recovery of physically deleted PST records. A
+folder recorded twice, or below one, is never marked deleted. A folder node that
+appears more than once anywhere in the node index is not nested under a parent and
+can never be Deleted Items (info diagnostic `folder_node_duplicated`). A normal message that
+a deleted folder's contents table lists, but any of whose node-index entries (the whole
+index, past the inventory cap too) names no parent, a zero parent or a folder outside
+Deleted Items, is not marked deleted either (`message_parent_node_conflict` in its
+`provenance_status`, and an info diagnostic). The store's property context is read only
+when the block index was read whole and repeats no block (`block_index_ambiguous`), its node and property IDs are unique and its heap
+was read structurally. When the store has no wastebasket, or it cannot
+be trusted, nothing is marked deleted and an info diagnostic (`wastebasket_absent`,
+`wastebasket_unverified`, `wastebasket_folder_not_decoded`,
+`wastebasket_folder_ambiguous` or `wastebasket_outside_ipm_subtree`) says why.
+
+This differs from readpst on purpose. readpst 0.6.76 skips, without `-D`, any folder
+whose display name case-insensitively equals `Deleted Items`, with its subtree (read
+from its source, not run). So readpst writes a localized wastebasket such as
+`Éléments supprimés`, which PSTD skips, and skips a user folder named `Deleted Items`
+that is not the store's wastebasket, which PSTD writes.
+
+Each `item_routing_counts.jsonl` row adds `associated_item_count` and
+`deleted_item_count`, which count envelopes like `item_count`, and `count_status`,
+which compares distinct decoded source nodes with the folder's own counts, and
+`has_subfolders` with whether any child folder was decoded. Unread counts are reported
+but not yet reconciled. A folder key recorded by more than one folder, or whose
+node repeats in the node index, has one row, `not_reconciled_duplicate_folder`. The synthetic root's `child_folder_count` counts
+every discovered folder:
+
+```text
+counts_reconciled; content=matched; associated=matched; subfolders=matched
+counts_partially_reconciled; content=matched; associated=source_unavailable; subfolders=source_unavailable
+counts_differ; content=matched; associated=source_228_decoded_0; subfolders=matched
+counts_differ; content=matched; associated=matched; subfolders=source_true_decoded_0
+counts_unavailable; content=source_unavailable; associated=source_unavailable; subfolders=source_unavailable
+not_applicable_root | not_applicable_search_folder | not_applicable_no_folder_record
+not_reconciled_duplicate_folder
+```
+
 ### Property evidence
 
 `data/evidence.jsonl` keeps one `evidence_kind=property` row per source property of

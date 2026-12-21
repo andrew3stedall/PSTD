@@ -349,6 +349,19 @@ pub struct FolderRecord {
     pub item_count_total: Option<u64>,
     pub child_folder_count: Option<u64>,
     pub status: String,
+    /// `PidTagContentUnreadCount` from the folder's own properties.
+    #[serde(default)]
+    pub item_count_unread: Option<u64>,
+    /// `PidTagAssociatedContentCount` from the folder's own properties.
+    #[serde(default)]
+    pub item_count_associated: Option<u64>,
+    /// `PidTagSubfolders` from the folder's own properties.
+    #[serde(default)]
+    pub has_subfolders: Option<bool>,
+    /// A special-folder role proven by store evidence, such as
+    /// `deleted_items` for the store's wastebasket. Never inferred from a name.
+    #[serde(default)]
+    pub folder_role: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -420,6 +433,15 @@ pub struct ItemRoutingCountRecord {
     pub skipped_count: u64,
     pub unavailable_count: u64,
     pub failed_count: u64,
+    /// Items from associated (FAI) message nodes, included in `item_count`.
+    #[serde(default)]
+    pub associated_item_count: u64,
+    /// Items in the Deleted Items subtree, included in `item_count`.
+    #[serde(default)]
+    pub deleted_item_count: u64,
+    /// How the decoded counts compare with the folder's own count properties.
+    #[serde(default)]
+    pub count_status: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
