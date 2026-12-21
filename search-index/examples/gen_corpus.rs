@@ -321,7 +321,11 @@ fn main() -> Result<()> {
         "crowd" => ("bootstrap", None, vec![]),
         _ => return Err("bootstrap, delta or crowd".into()),
     };
-    let threads = std::thread::available_parallelism()?.get().min(6);
+    // GEN_THREADS raises the default of at most 6. The output does not depend on it.
+    let threads = match std::env::var("GEN_THREADS") {
+        Ok(n) => n.parse::<usize>()?.max(1),
+        Err(_) => std::thread::available_parallelism()?.get().min(6),
+    };
     let mut shards = vec![];
     for group in plan.chunks(threads).enumerate() {
         let (g, group) = group;
