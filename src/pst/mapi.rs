@@ -62,6 +62,8 @@ pub const PR_DISPLAY_NAME: u32 = 0x3001_001f;
 pub const PR_DISPLAY_NAME_A: u32 = 0x3001_001e;
 pub const PR_CONTENT_COUNT: u32 = 0x3602_0003;
 pub const PR_CONTENT_UNREAD: u32 = 0x3603_0003;
+pub const PR_SUBFOLDERS: u32 = 0x360a_000b;
+pub const PR_ASSOC_CONTENT_COUNT: u32 = 0x3617_0003;
 pub const PR_TRANSPORT_MESSAGE_HEADERS: u32 = 0x007d_001f;
 pub const PR_TRANSPORT_MESSAGE_HEADERS_A: u32 = 0x007d_001e;
 pub const PR_INTERNET_MESSAGE_ID: u32 = 0x1035_001f;
@@ -255,6 +257,16 @@ pub const SELECTED_PROPERTIES: &[MapiPropertyDef] = &[
     MapiPropertyDef {
         tag: PR_CONTENT_UNREAD,
         name: "content_unread",
+        value_type: MapiValueType::Integer32,
+    },
+    MapiPropertyDef {
+        tag: PR_SUBFOLDERS,
+        name: "subfolders",
+        value_type: MapiValueType::Boolean,
+    },
+    MapiPropertyDef {
+        tag: PR_ASSOC_CONTENT_COUNT,
+        name: "assoc_content_count",
         value_type: MapiValueType::Integer32,
     },
     MapiPropertyDef {
