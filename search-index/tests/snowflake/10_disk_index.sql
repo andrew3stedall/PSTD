@@ -38,7 +38,7 @@ CREATE SERVICE MAIL_INDEX_PUBLISH
 spec:
   containers:
   - name: bench
-    image: /mail_search/idx/bench_images/mail-index-bench:8
+    image: /mail_search/idx/bench_images/mail-index-bench:12
     command: ["python3", "-u", "/bench/tests/disk_index.py", "publish", "/data", "/stage"]
     env:
       SHARDS: "4500"
@@ -73,7 +73,8 @@ spec:
 $$;
 
 -- Part 2: after `published` appears in the log of part 1. The three services cost 0.91 credits an
--- hour together. Suspend each one when it logs `finished`.
+-- hour together. Suspend each one when it logs `finished`. The first run had no --preload-mib.
+-- The `slow` volume, and MAIL_INDEX_DISK_HM with 10,000 IOPS and 1,000 MiB/s, tested cheaper ones.
 CREATE SERVICE MAIL_INDEX_DISK_M
   IN COMPUTE POOL PSTD_DISK_M_POOL
   MIN_INSTANCES = 1 MAX_INSTANCES = 1
@@ -81,13 +82,14 @@ CREATE SERVICE MAIL_INDEX_DISK_M
 spec:
   containers:
   - name: bench
-    image: /mail_search/idx/bench_images/mail-index-bench:8
+    image: /mail_search/idx/bench_images/mail-index-bench:12
     command: ["python3", "-u", "/bench/tests/disk_index.py", "serve", "/stage", "fast=/fast", "slow=/slow"]
     env:
       COPY_THREADS: "32"
       DEADLINE_S: "5400"
       PHASES: "fast:50:120:5,fast:1:60:5,fast:25:60:5,fast:100:30:5,fast:50:30:0,slow:50:60:5"
       WAKE_PHASES: "fast:50:60:5"
+      SERVE: "--read-budget-mib 1024 --preload-mib 12000"
     resources:
       requests: {cpu: 4, memory: 18Gi}
       limits: {cpu: 6, memory: 22Gi}
@@ -121,13 +123,14 @@ CREATE SERVICE MAIL_INDEX_DISK_HM
 spec:
   containers:
   - name: bench
-    image: /mail_search/idx/bench_images/mail-index-bench:8
+    image: /mail_search/idx/bench_images/mail-index-bench:12
     command: ["python3", "-u", "/bench/tests/disk_index.py", "serve", "/stage", "fast=/fast"]
     env:
       COPY_THREADS: "32"
       DEADLINE_S: "5400"
       PHASES: "fast:50:120:5,fast:1:60:5,fast:25:60:5,fast:100:30:5,fast:50:30:0"
       WAKE_PHASES: "fast:50:60:5"
+      SERVE: "--read-budget-mib 1024 --preload-mib 32000"
     resources:
       requests: {cpu: 4, memory: 44Gi}
       limits: {cpu: 6, memory: 50Gi}
@@ -156,13 +159,14 @@ CREATE SERVICE MAIL_INDEX_DISK_SL
 spec:
   containers:
   - name: bench
-    image: /mail_search/idx/bench_images/mail-index-bench:8
+    image: /mail_search/idx/bench_images/mail-index-bench:12
     command: ["python3", "-u", "/bench/tests/disk_index.py", "serve", "/stage", "fast=/fast"]
     env:
       COPY_THREADS: "32"
       DEADLINE_S: "5400"
       PHASES: "fast:50:120:5,fast:1:60:5,fast:25:60:5,fast:100:30:5,fast:50:30:0"
       WAKE_PHASES: "fast:50:60:5"
+      SERVE: "--read-budget-mib 1024 --preload-mib 32000"
     resources:
       requests: {cpu: 11, memory: 44Gi}
       limits: {cpu: 14, memory: 50Gi}
