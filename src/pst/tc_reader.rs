@@ -6,8 +6,11 @@
 //! subnode whose data blocks each hold whole rows. Cells are addressed by
 //! column tag and are present only when the row's existence bitmap says so.
 //!
-//! The reader fails closed: a table whose heap, row index, row matrix or
-//! column layout disagree yields an error and no rows.
+//! The reader fails closed: a table whose heap, row index or row matrix
+//! disagree yields an error and no rows. A table it can read but whose column
+//! layout, row-matrix blocks or row count are not as [MS-PST] specifies keeps
+//! its indexed rows, and [`TcTable::structure_issue`] says why its cells are
+//! not evidence.
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -172,6 +175,7 @@ pub fn read_table(
     }
     let structure_issue = layout_issue
         .or(unreadable)
+        // An unknown block width has already failed loading any subnode matrix.
         .or_else(|| short_matrix_block(&matrix, row_size, source.reader.bid_width().ok()?))
         .or_else(|| {
             (slots.len() != index.len()).then(|| {
@@ -200,8 +204,10 @@ pub fn read_table(
             ))
         })?;
         // Every row starts with its dwRowID, which must match the row index.
-        // A short block or a gap would shift rows into the wrong slots.
-        if bytes.get(0..4) != Some(&row_id.to_le_bytes()[..]) {
+        // A short block or a gap would shift rows into the wrong slots. A
+        // table whose layout is not as specified may keep another column
+        // there; its rows are still read, but its cells are not evidence.
+        if bytes.get(0..4) != Some(&row_id.to_le_bytes()[..]) && structure_issue.is_none() {
             return Err(parse_error(format!(
                 "table row {row_index} does not carry row id 0x{row_id:x}"
             )));
@@ -228,15 +234,17 @@ const PID_TAG_LTP_ROW_VER: u32 = 0x67f3_0003;
 /// The first row-matrix block, other than the last, that does not hold as
 /// many whole rows as fit, which would shift later rows into earlier slots.
 /// [MS-PST] 2.3.4.4.1: rows fill each block's 8,176 bytes (Unicode) or 8,180
-/// bytes (ANSI). A matrix stored in the heap is one allocation.
+/// bytes (ANSI), and the bytes after the last whole row are unused. A matrix
+/// stored in the heap is one allocation.
 fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> Option<String> {
-    let capacity = if bid_width == 4 { 8180 } else { 8176 } / row_size * row_size;
+    let limit = if bid_width == 4 { 8180 } else { 8176 };
+    let rows = limit / row_size;
     let (_, full) = matrix.split_last()?;
     full.iter()
-        .position(|block| block.len() != capacity)
+        .position(|block| block.len() > limit || block.len() / row_size != rows)
         .map(|index| {
             format!(
-                "row matrix block {index} holds {} bytes, not {capacity}",
+                "row matrix block {index} holds {} bytes, not {rows} rows",
                 matrix[index].len()
             )
         })
@@ -1021,18 +1029,21 @@ mod tests {
     #[test]
     fn rejects_rows_that_do_not_carry_their_row_id_and_repeated_columns() {
         // Row index 0 is labelled 7, but the row in slot 0 carries 8.
-        let heap = heap_block(
-            &first_header(),
-            &[
-                tcinfo(0x80),
-                bth_header(0, 0x60),
-                pairs(&[(7, 0)]),
-                row(8, 1, 0, 0x80),
-            ],
-        );
-        let fixture = Fixture::new(&[(0x10, heap)]);
+        let fixture = Fixture::new(&[(
+            0x10,
+            one_block_table(ltp_tcinfo(0x80), &[(7, 0)], ltp_row(8, 1)),
+        )]);
         let error = read_table(fixture.source(), BlockId(0x10), None).unwrap_err();
         assert!(error.to_string().contains("does not carry row id 0x7"));
+        // A table laid out otherwise may keep another column there, so its
+        // row is read, but its cells are not evidence.
+        let fixture = Fixture::new(&[(
+            0x10,
+            one_block_table(tcinfo(0x80), &[(7, 0)], row(8, 1, 0, 0x80)),
+        )]);
+        let table = read_table(fixture.source(), BlockId(0x10), None).unwrap();
+        assert_eq!(table.u32(&table.rows[0], TAG_TYPE), Some(1));
+        assert!(table.structure_issue.is_some());
 
         let mut repeated = tcinfo(0x80);
         let name_tag = TAG_NAME.to_le_bytes();
@@ -1195,14 +1206,20 @@ mod tests {
         );
         assert_eq!(
             short_matrix_block(&[short.clone(), full.clone()], row, 8).as_deref(),
-            Some("row matrix block 0 holds 34 bytes, not 8160")
+            Some("row matrix block 0 holds 34 bytes, not 480 rows")
         );
+        // The unused bytes after the last whole row may be stored, but no more.
+        assert_eq!(
+            short_matrix_block(&[vec![0; 8176], short.clone()], row, 8),
+            None
+        );
+        assert!(short_matrix_block(&[vec![0; 8177], short.clone()], row, 8).is_some());
         // ANSI blocks hold 8,180 bytes.
         assert_eq!(
             short_matrix_block(&[full, short.clone()], row, 4).as_deref(),
-            Some("row matrix block 0 holds 8160 bytes, not 8177")
+            Some("row matrix block 0 holds 8160 bytes, not 481 rows")
         );
-        assert_eq!(short_matrix_block(&[vec![0; 8177], short], row, 4), None);
+        assert_eq!(short_matrix_block(&[vec![0; 8180], short], row, 4), None);
     }
 
     #[test]
