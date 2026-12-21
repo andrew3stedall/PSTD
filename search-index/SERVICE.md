@@ -61,7 +61,8 @@ page. The estimate counts, for each part a request searches, the part's footer, 
 A search that goes on past the first parts of the index searches coming parts on extra
 threads, so that slow storage answers many reads at once. `--read-ahead N` limits one search
 to N extra threads (32 by default, 0 for none) and all searches together to 8 times as many.
-It does not change results, read counts or budget errors.
+The threads stay idle while the page cache answers all reads. Results, read counts and budget
+errors do not depend on them.
 The listener supports up to 384 connections. `--lease-seconds` can shorten leases.
 
 ## Validation and benchmark
@@ -103,6 +104,7 @@ read volume was 84,016 bytes warm and 60,954.5 bytes during refresh.
 
 ### Concurrent load over large indexes
 
+`tests/service_offered.py` sends searches at a fixed rate, optionally with slower storage.
 `tests/service_load.py` measures latency, throughput, memory and storage reads
 with 1 to 64 concurrent clients over a built index, using the 300 seeded
 queries and checking every page against `mail-index query`. The method,

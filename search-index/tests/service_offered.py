@@ -115,6 +115,8 @@ def main():
     parser.add_argument("--rate", type=float, default=50)
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--read-delay-us", type=int, default=0)
+    parser.add_argument("--warm-up", type=int, default=0,
+                        help="searches to send first, each looking for a phrase in every part")
     parser.add_argument("--serve", default="", help="more options for `mail-index serve`")
     parser.add_argument("--binary", type=Path, default=EXE)
     args = parser.parse_args()
@@ -146,6 +148,11 @@ def main():
     try:
         if service.call("health").get("status") != "ready":
             raise SystemExit("service not ready")
+        started = time.monotonic()
+        for query in queries(0)["no_phrase"][:args.warm_up]:
+            if "page" not in service.call({"search": {"token": TOKEN, "query": query}}):
+                raise SystemExit("a warm-up search failed")
+        warm_up_s = time.monotonic() - started
         pid = service.process.pid
         before = int(proc_fields(pid, "io")["read_bytes"])
         ctx = multiprocessing.get_context("fork")
@@ -164,7 +171,7 @@ def main():
         service.stop()
     result = {
         "serve": args.serve, "read_delay_us": args.read_delay_us, "rate": args.rate, "seconds": args.seconds,
-        "planned": len(plan), "statuses": dict(collections.Counter(r[2] for r in rows)), **summary(rows),
+        "warm_up": args.warm_up, "warm_up_s": round(warm_up_s, 2), "planned": len(plan), "statuses": dict(collections.Counter(r[2] for r in rows)), **summary(rows),
         "second_half": summary([r for r in rows if r[5] > args.seconds / 2]),
         "storage_mb_per_search": round(read / 1e6 / len(rows), 2),
         "storage_reads_per_search": round(int.from_bytes((args.work / "count").read_bytes(), "little") / len(rows)),
