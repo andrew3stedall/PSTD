@@ -13,15 +13,19 @@ import random
 import shutil
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from threading import Thread
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Barrier, Thread
+from types import SimpleNamespace
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent.parent
 PROTOTYPE = HERE.parent / "prototypes" / "storage-search"
@@ -621,13 +625,16 @@ class Service(Base):
         path.write_text(content)
         path.replace(self.tmp / name)
 
-    def connect(self, lease=60):
+    def new_socket(self):
         # Keep the Unix socket path under the OS limit even in a deep checkout.
         directory = tempfile.TemporaryDirectory(prefix="mail-index-")
         self.addCleanup(directory.cleanup)
-        path = Path(directory.name) / "socket"
+        return Path(directory.name) / "socket"
+
+    def connect(self, lease=60, *options):
+        path = self.new_socket()
         process = subprocess.Popen([EXE, "serve", "--root", self.root, "--state",
-                                    self.tmp, "--socket", path, "--lease-seconds", str(lease)])
+                                    self.tmp, "--socket", path, "--lease-seconds", str(lease), *options])
         self.addCleanup(process.wait, timeout=10)
         self.addCleanup(process.terminate)
         client = socket.socket(socket.AF_UNIX)
@@ -649,7 +656,7 @@ class Service(Base):
             wire.flush()
             return json.loads(wire.readline())
 
-        self.socket_path = path
+        self.socket_path, self.service_pid = path, process.pid
         return request
 
     def test_publication_compaction_revocation_and_expiry(self):
@@ -714,6 +721,79 @@ class Service(Base):
         time.sleep(1.05)
         self.assertEqual(expiring("next", token="reader")["error"]["code"], "cursor_expired")
 
+    def test_read_budget(self):
+        # Each pair of words in the phrase is common, but the phrase never occurs, so its
+        # positions are read in every message.
+        pick = random.Random(1)
+        body = " ".join(pick.choice(["alpha beta", "beta alpha"]) + " gamma" * pick.randrange(1, 40)
+                        for _ in range(60000))
+        sha = self.build(self.export(self.spec([[message(f"m{i}", 1, body=[body]) for i in range(12)]])))
+        self.publish("policy.json", json.dumps({
+            "epoch": 1, "source_watermark": 1, "expires_unix": int(time.time()) + 120,
+            "grants": {"reader": ["t1"]}, "deleted": []}))
+        self.publish("current", sha)
+        query = {"body": {"phrase": "alpha beta alpha"}}
+        page = self.connect()("search", token="reader", query=query)["page"]
+        self.assertEqual(page["hits"], [])
+        self.assertGreater(page["stats"]["bytes"], 1 << 20)
+        tight = self.connect(60, "--read-budget-mib", "1")
+        self.assertEqual(tight("search", token="reader", query=query)["error"]["code"], "budget_exhausted")
+        self.assertIn("page", tight("search", token="reader", query={"scopes": ["t1"], "limit": 1}))
+
+    def test_read_ahead(self):
+        # Every delta adds parts, so searches have many parts to read ahead.
+        pick = random.Random(5)
+        words = "alpha beta gamma delta epsilon zeta".split()
+        sha = None
+        for run in range(24):
+            mail = [message(f"m{run}-{i}", seq=run + 1, scope=pick.choice(["t1", "t2"]),
+                            sent=pick.choice([None, pick.randrange(10**15)]),
+                            subject=" ".join(pick.choices(words, k=4)),
+                            body=[" ".join(pick.choices(words[:run % 7 or 1], k=300)) + f" only{run}"])
+                    for i in range(6)]
+            sha = self.build(self.export(self.spec([mail], sha, watermark=run + 1, run=f"r{run}")))
+        self.assertGreaterEqual(len(self.manifest(sha)["packs"]), 24)
+        self.publish("policy.json", json.dumps({
+            "epoch": 1, "source_watermark": 24, "expires_unix": int(time.time()) + 120,
+            "grants": {"reader": ["t1"], "both": ["t1", "t2"]}, "deleted": [["t1", "m3-1"]]}))
+        self.publish("current", sha)
+        queries = [{"scopes": ["t1"]}, {"scopes": ["t1", "t2"], "limit": 2}, {"body": {"all": ["only20"]}},
+                   {"body": {"all": ["absent"]}}, {"subject": {"all": ["alpha"]}, "limit": 7},
+                   {"body": {"phrase": "gamma beta alpha"}, "limit": 3}, {"body": {"phrase": "beta absent"}},
+                   {"body": {"ordered": {"text": "alpha zeta", "max_extra_words": 3}}}]
+
+        def answers(*options):
+            # Extra threads work only while reads wait for storage.
+            for path in (p for p in self.root.rglob("*") if p.is_file()):
+                with path.open("rb") as f:
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            request, out = self.connect(60, *options), []
+            for token in ("reader", "both"):
+                for query in queries:
+                    out.append(request("search", token=token, query=query))
+                    while out[-1]["cursor"]:
+                        out.append(request("next", token=token))
+            return out
+
+        want = answers("--read-ahead", "0")
+        self.assertTrue(all("page" in a for a in want))
+        self.assertGreater(sum(len(a["page"]["hits"]) for a in want), 500)
+        for _ in range(3):
+            self.assertEqual(answers(), want)
+        self.assertEqual(answers("--read-ahead", "1"), want)
+        for mib in ("1", "100"):
+            self.assertEqual(answers("--preload-mib", mib), want)
+
+        # The preload has read its sections before the socket opens. Without a readable
+        # generation the service still starts.
+        def bytes_read(*options):
+            self.connect(60, *options)
+            io = Path(f"/proc/{self.service_pid}/io").read_text()
+            return int(io.split("rchar: ")[1].split()[0])
+
+        self.assertGreater(bytes_read("--preload-mib", "1"), bytes_read() + 10_000)
+        self.publish("current", "0" * 64)
+        self.assertEqual(self.connect(60, "--preload-mib", "1")("health")["error"]["code"], "unavailable")
 
     def test_rest_and_mcp(self):
         sys.path.insert(0, str(HERE / "api"))
@@ -852,6 +932,54 @@ class Service(Base):
         call("search_mail", {"query": query, "cursor": short}, 410)
         server.gateway.rate = 0
         call("search_mail", {"query": query}, 429)
+
+    def test_gateway_answers_in_parallel(self):
+        sys.path.insert(0, str(HERE / "api"))
+        self.addCleanup(sys.path.remove, str(HERE / "api"))
+        from server import Gateway, Handler, Server, encode
+
+        # An index that answers only once every request of the group has reached it, so a
+        # gateway that sends them one after another never gets an answer.
+        group, page = 40, {"generation": "g", "coverage_warnings": [], "after": None, "page": {"hits": []}}
+        together = Barrier(group, timeout=4)
+
+        class Index(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.readline()
+                together.wait()
+                self.wfile.write(encode(page) + b"\n")
+
+        class Listener(socketserver.ThreadingUnixStreamServer):
+            request_queue_size = group
+            daemon_threads = True
+
+        def start(server):
+            self.addCleanup(server.server_close)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
+            return server
+
+        path = str(self.new_socket())
+        start(Listener(path, Index))
+        server = start(Server(("127.0.0.1", 0), Handler))
+
+        def search(_):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            try:
+                conn.request("POST", "/v1/search", encode({"query": {}}),
+                             {"Authorization": "Bearer reader", "Content-Type": "application/json"})
+                return conn.getresponse().status
+            finally:
+                conn.close()
+
+        server.gateway = Gateway(path, 60, group)
+        clock = SimpleNamespace(monotonic=lambda: 5.0)  # one budget window
+        with ThreadPoolExecutor(2 * group) as pool, mock.patch("server.time", clock):
+            statuses = Counter(pool.map(search, range(2 * group)))
+        # The budget is exact although all requests arrive at once.
+        self.assertEqual(statuses, {200: group, 429: group})
 
 
 
