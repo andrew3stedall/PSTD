@@ -20,7 +20,7 @@ CREATE SERVICE MAIL_INDEX_LARGE
 spec:
   containers:
   - name: bench
-    image: /mail_search/idx/bench_images/mail-index-bench:6
+    image: /mail_search/idx/bench_images/mail-index-bench:7
     command: ["python3", "-u", "/bench/tests/large_index.py", "/data"]
     env:
       SHARDS: "4500"
@@ -31,6 +31,7 @@ spec:
       DEADLINE_S: "9000"
       RATES: "50:120,100:60,200:30"
       WHILE_LOADING_S: "120"
+      READ_BUDGET_MIB: "1024"
     resources:
       requests: {cpu: 24, memory: 200Gi}
       limits: {cpu: 28, memory: 230Gi}

@@ -10,7 +10,7 @@ failure or DEADLINE_S seconds, the process logs `finished` and sleeps until it i
 Every line printed is one JSON object with a UTC time.
 
 Environment: SHARDS, DOCS, THREADS, MEMORY_MB, DEADLINE_S, RATES (`rps:seconds,...`),
-STARTED (label), LOAD_THREADS.
+STARTED (label), LOAD_THREADS, WHILE_LOADING_S (0 skips that test), READ_BUDGET_MIB.
 """
 import collections
 import datetime
@@ -126,6 +126,7 @@ def worker(address, manifest, expected, plan, start, conn):
         with connect(address, 120) as s, s.makefile("rwb") as wire:
             while (job := jobs.get()) is not None:
                 due, i = job
+                read = 0
                 try:
                     wire.write(json.dumps({"search": {"token": TOKEN, "query": MIX[i][1]}}).encode() + b"\n")
                     wire.flush()
@@ -135,13 +136,14 @@ def worker(address, manifest, expected, plan, start, conn):
                     if "error" in answer:
                         status = "error:" + answer["error"]["code"]
                     else:
+                        read = answer["page"]["stats"]["bytes"]
                         same = (answer["generation"] == manifest
                                 and canonical(answer["page"]["hits"]) == expected[i])
                         status = "ok" if same else "mismatch"
                 except (OSError, ValueError) as e:
                     ms, status = 1000 * (time.monotonic() - start - due), type(e).__name__
                 with lock:
-                    rows.append((i, ms, status))
+                    rows.append((i, ms, status, read))
                 if status not in ("ok", "mismatch") and not status.startswith("error:"):
                     return
 
@@ -185,7 +187,10 @@ def offer(service, manifest, expected, rate, seconds, label):
         statuses=dict(collections.Counter(r[2] for r in rows)),
         **{f"p{p}_ms": round(percentile(ms, p), 1) for p in (50, 95, 99)}, max_ms=round(ms[-1], 1),
         over_1s=sum(x > 1000 for x in ms),
-        slowest=[(MIX[i][0], i, round(x, 1), s) for i, x, s in slow])
+        max_ms_by_class={name: round(max(r[1] for r in rows if MIX[r[0]][0] == name), 1)
+                         for name in sorted({MIX[r[0]][0] for r in rows})},
+        max_read_mib=round(max(r[3] for r in rows) / (1 << 20), 1),
+        slowest=[(MIX[i][0], i, round(x, 1), s) for i, x, s, _ in slow])
 
 
 def serve(root, manifest, work):
@@ -198,7 +203,11 @@ def serve(root, manifest, work):
         "expires_unix": int(time.time()) + 86400}))
     (work / "state/current").write_text(manifest)
     started = time.monotonic()
-    service = Service(root, work / "state", work / "s", EXE)
+    # Service() takes a program, so the option goes in through a wrapper.
+    program = work / "serve"
+    program.write_text(f'#!/bin/sh\nexec {EXE} "$@" --read-budget-mib {ENV.get("READ_BUDGET_MIB", 128)}\n')
+    program.chmod(0o755)
+    service = Service(root, work / "state", work / "s", program)
     health = service.call("health")
     if health.get("status") != "ready":
         raise RuntimeError(f"service not ready: {health}")
@@ -224,6 +233,8 @@ def measure(root, manifest, expected, label):
         log("service_memory", rss_peak=[l for l in status.splitlines() if l.startswith("VmHWM")][0])
     finally:
         service.stop()
+    if float(ENV.get("WHILE_LOADING_S", 60)) == 0:
+        return
     # Searches that arrive while the index is still being read into memory.
     evict(root)
     service = serve(root, manifest, work)
