@@ -227,7 +227,7 @@ partial set of cells. That includes:
   once (`reason=subnode lookup failed: …`);
 - a table that repeats a column tag, or a row-matrix row that does not start with
   the `dwRowID` its row-index entry gives;
-- a table whose columns are not laid out as [MS-PST] 2.3.4.4.1 requires: the
+- a table whose columns are not laid out as [MS-PST] 2.3.4.1 and 2.3.4.4.1 require: the
   4-byte row id and row version columns at offsets 0 and 4 with existence bits 0
   and 1, no two columns sharing bytes, columns listed in ascending tag order, each
   8- or 4-byte, 2-byte and 1-byte column within its TCINFO region, and a cell

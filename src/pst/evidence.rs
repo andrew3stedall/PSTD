@@ -50,7 +50,12 @@ pub fn property_records(
                 raw_sha256,
                 raw_bytes_hex,
                 status: value.status.clone(),
-                ..typed_fields(value, string8_charset, names)
+                // The traversal status is PSTD's own row, not a property.
+                ..if value.tag == PQ10_TRAVERSAL_STATUS_TAG {
+                    EvidenceRecord::default()
+                } else {
+                    typed_fields(value, string8_charset, names)
+                }
             }
         })
         .collect()
@@ -62,9 +67,6 @@ fn typed_fields(
     names: &NameToIdMap,
 ) -> EvidenceRecord {
     let mut record = EvidenceRecord::default();
-    if value.tag == PQ10_TRAVERSAL_STATUS_TAG {
-        return record;
-    }
     let property_id = (value.tag >> 16) as u16;
     record.property_id = Some(format!("0x{property_id:04x}"));
     record.property_type = Some(PropertyType::from_tag(value.tag).name());

@@ -346,6 +346,11 @@ fn check_column_layout(columns: &[TcColumnDescriptor], boundaries: [u16; 4]) -> 
     // cells by TCI_1b, each region starting where the last ends ([MS-PST]
     // 2.3.4.1).
     let [four, two, one, _] = boundaries.map(usize::from);
+    if four > two || two > one {
+        return Err(format!(
+            "table regions end at {four}, {two} and {one}, not in order"
+        ));
+    }
     for column in columns {
         let start = usize::from(column.data_offset);
         let end = start + usize::from(column.data_size);
@@ -355,7 +360,13 @@ fn check_column_layout(columns: &[TcColumnDescriptor], boundaries: [u16; 4]) -> 
             1 => Some(two..one),
             _ => None,
         };
-        if region.is_none_or(|region| start < region.start || end > region.end) {
+        let Some(region) = region else {
+            return Err(format!(
+                "table column 0x{:08x} has no region for a {}-byte cell",
+                column.property_tag, column.data_size
+            ));
+        };
+        if start < region.start || end > region.end {
             return Err(format!(
                 "table column 0x{:08x} of {} bytes lies outside its width's region",
                 column.property_tag, column.data_size
@@ -1117,9 +1128,9 @@ mod tests {
             .contains("table rows cannot be placed without their row ids"));
         // So is a block larger than a data block.
         let error = read(type_first, [vec![0; 8177], rows[1].clone()]).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("table rows cannot be placed without their row ids"));
+        assert!(error.to_string().contains(
+            "without their row ids: row matrix block 0 holds 8177 bytes, more than 8176"
+        ));
     }
 
     #[test]
@@ -1223,17 +1234,29 @@ mod tests {
             (descriptor(0x3002_001f, 8, 4, 2), "out of tag order"),
             // A 2-byte cell in the 4-byte region, and a 3-byte cell.
             (descriptor(TAG_TYPE, 8, 2, 2), "outside its width's region"),
-            (descriptor(TAG_TYPE, 8, 3, 2), "outside its width's region"),
+            (descriptor(TAG_TYPE, 8, 3, 2), "no region for a 3-byte cell"),
         ] {
             let mut columns = good.to_vec();
             columns[0] = bad;
-            let error = check_column_layout(&columns, [16, 16, 16, 17])
-                .unwrap_err()
-                .to_string();
+            let error = check_column_layout(&columns, [16, 16, 16, 17]).unwrap_err();
             assert!(error.contains(reason), "{error}");
         }
         let error = check_column_layout(&good, [8, 16, 16, 17]).unwrap_err();
         assert!(error.contains("outside its width's region"), "{error}");
+        // A 2-byte and a 1-byte column each in their own region, but not in
+        // the other's; and the regions must end in order.
+        let narrow = |two: u16, one: u16| {
+            let mut columns = good.to_vec();
+            columns.push(descriptor(0x6800_0002, two, 2, 4));
+            columns.push(descriptor(0x6801_000b, one, 1, 5));
+            check_column_layout(&columns, [16, 18, 19, 20])
+        };
+        assert!(narrow(16, 18).is_ok());
+        assert!(narrow(17, 16)
+            .unwrap_err()
+            .contains("outside its width's region"));
+        let error = check_column_layout(&good, [16, 15, 16, 17]).unwrap_err();
+        assert!(error.contains("not in order"), "{error}");
         for (index, moved) in [
             (2, descriptor(PID_TAG_LTP_ROW_ID, 16, 4, 0)),
             (2, descriptor(PID_TAG_LTP_ROW_ID, 0, 4, 1)),

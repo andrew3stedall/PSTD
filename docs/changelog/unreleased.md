@@ -10,9 +10,10 @@ counts, or says why the table could not be read. A `table_cell` row is written f
 every set cell, decoded by its column's type, including columns PSTD does not use for
 `recipients.jsonl` or `attachments.jsonl`. Cells the table marks as not set get no
 row, and cells whose reference cannot be resolved say so. Recipient and attachment
-records are unchanged, except that a table whose rows do not carry their row ids is no
-longer read when one of its row-matrix blocks is not full or holds more than a block's
-bytes.
+records are unchanged, except that a table is no longer read when it repeats a column tag, its cell
+existence bitmap overlaps the row id, a row does not carry the row id its index entry
+gives, or another column is stored over the row id and a row-matrix block is not full or
+holds more than a block's bytes.
 
 ## The search gateway answers requests in parallel (#704)
 
