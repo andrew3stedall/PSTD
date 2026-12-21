@@ -46,11 +46,9 @@ impl Crew {
     }
 
     fn hire(&self) -> Option<Hired<'_>> {
-        let most = self.each * FULL_SEARCHES;
-        self.busy
-            .fetch_update(Relaxed, Relaxed, |n| (n < most).then_some(n + 1))
-            .ok()
-            .map(|_| Hired(self))
+        // Dropping the place gives it back if there was none left.
+        let place = Hired(self);
+        (self.busy.fetch_add(1, Relaxed) < self.each * FULL_SEARCHES).then_some(place)
     }
 }
 
