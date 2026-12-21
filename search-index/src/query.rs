@@ -3,6 +3,7 @@ use crate::{
     ahead::{self, Crew, Work},
     bits::Fields,
     flow::{lock, parallel},
+    pack::Section,
     part::*,
     read::*,
     routing::{FilterKind, RoutingPack},
@@ -1209,7 +1210,61 @@ impl Work for Hunt<'_> {
     }
 }
 
+/// What a preload reads first: small sections that nearly every search needs in every part
+/// it visits, then larger ones by how many reads they save for their size.
+const PRELOAD: [&[Section]; 3] = [
+    &[
+        Section::Docs,
+        Section::Sources,
+        Section::BigramDir,
+        Section::PairRows,
+        Section::TextDir,
+        Section::GapDir,
+        Section::GapNames,
+        Section::WordDir,
+        Section::WordMarks,
+        Section::FacetDir,
+        Section::FacetLists,
+        Section::CardDir,
+    ],
+    &[Section::PairLists],
+    &[Section::Bigrams],
+];
+
+/// Reads that a preload makes at the same time, and the most bytes of one.
+const PRELOAD_THREADS: usize = 32;
+const PRELOAD_READ: usize = 1 << 20;
+
 impl Index {
+    /// Brings the busiest sections of all parts into the page cache, so that the first
+    /// searches do not read them in small pieces. Goes on to the next group of sections as
+    /// long as that fits into `budget` bytes as a whole. Returns the bytes read.
+    pub(crate) fn preload(&self, budget: u64) -> Res<u64> {
+        let sizes = Mutex::new([0u64; PRELOAD.len()]);
+        parallel(PRELOAD_THREADS, self.order.len(), |n| {
+            let part = self.open(self.order[n], &Reads::default())?;
+            for (size, group) in lock(&sizes).iter_mut().zip(PRELOAD) {
+                *size += group.iter().fold(0, |sum, &s| {
+                    let (a, b) = part.pack.footer.section(s);
+                    sum + (b - a)
+                });
+            }
+            Ok(())
+        })?;
+        let mut done = 0;
+        for (size, group) in lock(&sizes).iter().zip(PRELOAD) {
+            if done + size > budget {
+                break;
+            }
+            parallel(PRELOAD_THREADS, self.order.len(), |n| {
+                let part = self.open(self.order[n], &Reads::default())?;
+                part.pack.preload(group, &mut vec![0; PRELOAD_READ])
+            })?;
+            done += size;
+        }
+        Ok(done)
+    }
+
     fn open(&self, i: usize, reads: &Reads) -> Res<Arc<Part>> {
         let part = self.shelf.get(i, || {
             self.manifest
