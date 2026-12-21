@@ -213,6 +213,9 @@ pub struct IdentitySources {
     pub smtp_address: Option<(String, &'static str)>,
     pub email_address: Option<(String, &'static str)>,
     pub address_type: Option<(String, &'static str)>,
+    /// An address type is stored but cannot be read, so whether an EntryID
+    /// agrees with it is unknown.
+    pub address_type_unreadable: bool,
     pub entry_id: Option<(ParsedEntryId, &'static str)>,
     /// Address properties that are present but cannot be read.
     pub unreadable: Vec<&'static str>,
@@ -363,8 +366,8 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
     }
     if let Some((entry_id, name)) = &sources.entry_id {
         let evidence = format!("{name}:{}", entry_id.evidence_kind());
-        // An EntryID the stored type contradicts establishes nothing.
-        if type_conflict {
+        // An EntryID the stored type contradicts, or may, establishes nothing.
+        if type_conflict || sources.address_type_unreadable {
             return native(UNRESOLVED, evidence);
         }
         return match entry_id {
@@ -399,6 +402,9 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
 /// then fills nothing.
 #[allow(clippy::type_complexity)]
 fn entry_id_native(sources: &IdentitySources) -> (Option<(String, Option<String>)>, bool) {
+    if sources.address_type_unreadable {
+        return (None, false);
+    }
     let named = match &sources.entry_id {
         Some((ParsedEntryId::AddressBook { x500_dn, .. }, _)) => {
             Some((x500_dn.clone(), Some("EX".to_string())))
@@ -507,27 +513,37 @@ pub fn resolve_message_identity(
             })
             .map(|parsed| (parsed, name))
     };
-    let unreadable = [
-        identity.smtp_address,
-        identity.email_address,
-        identity.address_type,
-    ]
-    .into_iter()
-    .filter(|(id, _)| {
-        let base = u32::from(*id) << 16;
-        [base | PT_UNICODE, base | PT_STRING8].iter().any(|tag| {
-            properties
-                .value(*tag)
-                .is_some_and(|value| value.status == UNRESOLVED_REFERENCE_STATUS)
-        })
-    })
-    .map(|(_, name)| name)
-    .collect();
+    // A property is unreadable when it is stored but gives no value: its
+    // cell cannot be read, or its Unicode bytes are not whole characters.
+    let unusable = |(id, _): (u16, &'static str)| {
+        let base = u32::from(id) << 16;
+        let unicode = properties.value(base | PT_UNICODE);
+        [unicode, properties.value(base | PT_STRING8)]
+            .iter()
+            .flatten()
+            .any(|value| value.status == UNRESOLVED_REFERENCE_STATUS)
+            || unicode
+                .is_some_and(|value| value.decoded.is_none() && !value.raw.len().is_multiple_of(2))
+    };
+    let smtp_address = string(identity.smtp_address);
+    let email_address = string(identity.email_address);
+    let address_type = string(identity.address_type);
+    let mut unreadable = Vec::new();
+    for (value, property) in [
+        (smtp_address.is_none(), identity.smtp_address),
+        (email_address.is_none(), identity.email_address),
+        (address_type.is_none(), identity.address_type),
+    ] {
+        if value && unusable(property) {
+            unreadable.push(property.1);
+        }
+    }
     resolve(&IdentitySources {
         named: context_string(properties, identity.name, charset).is_some(),
-        smtp_address: string(identity.smtp_address),
-        email_address: string(identity.email_address),
-        address_type: string(identity.address_type),
+        address_type_unreadable: address_type.is_none() && unusable(identity.address_type),
+        smtp_address,
+        email_address,
+        address_type,
         entry_id,
         unreadable,
     })
@@ -1047,6 +1063,45 @@ mod tests {
         assert_eq!(
             resolve_message_identity(&properties, SENT_REPRESENTING, None),
             None
+        );
+        // An address type that cannot be read leaves the EntryID unchecked,
+        // so it fills nothing and establishes nothing.
+        let book = address_book("/O=ORG/CN=ANN");
+        let properties = context(vec![
+            property(
+                0x0c19_0102,
+                book.clone(),
+                Some(MapiValue::Binary(book)),
+                "decoded",
+            ),
+            property(0x0c1e_001f, Vec::new(), None, UNRESOLVED_REFERENCE_STATUS),
+        ]);
+        let resolved = resolve_message_identity(&properties, SENDER, None).unwrap();
+        assert_eq!(
+            (resolved.status, resolved.entry_id_native_address),
+            (UNRESOLVED, None)
+        );
+        assert_eq!(
+            resolved.evidence,
+            "PidTagSenderEntryId:address_book; unreadable=PidTagSenderAddressType"
+        );
+        // A readable Unicode value is used, whatever its 8-bit twin; odd
+        // Unicode bytes are unreadable.
+        let properties = context(vec![
+            property(
+                0x5d01_001f,
+                Vec::new(),
+                Some(MapiValue::String("ann@example.test".into())),
+                "decoded",
+            ),
+            property(0x5d01_001e, Vec::new(), None, UNRESOLVED_REFERENCE_STATUS),
+            property(0x0c1f_001f, vec![0x41], None, "selected"),
+        ]);
+        assert_eq!(
+            resolve_message_identity(&properties, SENDER, None)
+                .unwrap()
+                .evidence,
+            "PidTagSenderSmtpAddress; unreadable=PidTagSenderEmailAddress"
         );
     }
 }

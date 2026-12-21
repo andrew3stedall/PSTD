@@ -115,7 +115,7 @@ fn fill_native(
     for value in [&mut *address, &mut *address_type] {
         if value
             .as_deref()
-            .is_some_and(|value| value.trim().is_empty())
+            .is_some_and(|value| value.trim_matches('\0').trim().is_empty())
         {
             *value = None;
         }
@@ -261,11 +261,10 @@ pub(crate) fn message_fields(
     fill_native(
         &mut message.sender_raw_address,
         &mut message.sender_address_type,
-        sender_native.clone(),
+        sender_native,
     );
-    if message.sender_email.is_none() {
-        message.sender_email = message.sender_raw_address.clone();
-    }
+    // Both start as the stored address, so a blank one is absent in both.
+    message.sender_email = message.sender_raw_address.clone();
     fill_native(
         &mut message.sent_representing_email,
         &mut message.sent_representing_address_type,
@@ -360,8 +359,9 @@ mod tests {
     use super::{message_from_properties, status_row};
     use crate::pst::mapi::{
         MapiValue, PR_CLIENT_SUBMIT_TIME, PR_IMPORTANCE, PR_MESSAGE_FLAGS, PR_PRIORITY,
-        PR_READ_RECEIPT_REQUESTED, PR_RECEIVED_BY_EMAIL_ADDRESS, PR_SENSITIVITY, PR_SUBJECT,
-        PR_SUBJECT_A, PR_TRANSPORT_MESSAGE_HEADERS, PR_TRANSPORT_MESSAGE_HEADERS_A,
+        PR_READ_RECEIPT_REQUESTED, PR_RECEIVED_BY_EMAIL_ADDRESS, PR_SENDER_EMAIL_ADDRESS,
+        PR_SENSITIVITY, PR_SUBJECT, PR_SUBJECT_A, PR_TRANSPORT_MESSAGE_HEADERS,
+        PR_TRANSPORT_MESSAGE_HEADERS_A,
     };
     use crate::pst::primitives::NodeId;
     use crate::pst::property_context::{PropertyContext, PropertyValue};
@@ -460,6 +460,51 @@ mod tests {
             message.transport_message_headers.as_deref(),
             Some("Message-ID: <alias@example.com>")
         );
+    }
+
+    #[test]
+    fn a_blank_sender_address_is_filled_from_its_entry_id_in_both_fields() {
+        const SENDER_ENTRY_ID: u32 = 0x0c19_0102;
+        let mut entry_id = vec![0; 4];
+        entry_id.extend([
+            0xdc, 0xa7, 0x40, 0xc8, 0xc0, 0x42, 0x10, 0x1a, 0xb4, 0xb9, 0x08, 0x00, 0x2b, 0x2f,
+            0xe1, 0x82,
+        ]);
+        entry_id.extend(1u32.to_le_bytes());
+        entry_id.extend(0u32.to_le_bytes());
+        entry_id.extend(b"/O=ORG/CN=ANN\0");
+        let mut values = HashMap::new();
+        for (tag, raw, decoded) in [
+            (
+                PR_SENDER_EMAIL_ADDRESS,
+                Vec::new(),
+                Some(MapiValue::String(" \0".to_string())),
+            ),
+            (SENDER_ENTRY_ID, entry_id, None),
+        ] {
+            values.insert(
+                tag,
+                PropertyValue {
+                    tag,
+                    name: String::new(),
+                    raw,
+                    decoded,
+                    status: "selected".to_string(),
+                },
+            );
+        }
+        let message = message_from_properties(
+            "run_123",
+            "pst_123",
+            "folder_123",
+            "/Inbox",
+            NodeId(42),
+            &PropertyContext::from_values(values),
+            None,
+        );
+        assert_eq!(message.sender_raw_address.as_deref(), Some("/O=ORG/CN=ANN"));
+        assert_eq!(message.sender_email, message.sender_raw_address);
+        assert_eq!(message.sender_address_type.as_deref(), Some("EX"));
     }
 
     #[test]

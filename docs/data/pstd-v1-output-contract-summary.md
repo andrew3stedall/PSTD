@@ -141,7 +141,8 @@ an Address Book EntryID's X.500 DN with type `EX`, or a one-off EntryID's addres
 and its type (none if the one-off gives none); the evidence then names the EntryID.
 It fills nothing when a stored address type contradicts the EntryID's, which the
 evidence notes as `; entry_id_type_conflict=<property>` (also when a native address
-is stored); an identity known only from such an EntryID is `unresolved`. A recipient row uses
+is stored); an identity known only from such an EntryID, or from one whose stored
+address type cannot be read, is `unresolved`. A recipient row uses
 `PidTagRecipientEntryId` when `PidTagEntryId` is absent, malformed or unreadable.
 An empty EntryID or blank address property is absent.
 The SMTP address is chosen in this order:
@@ -172,7 +173,8 @@ its kind (`:one_off`, `:address_book`, `:contact`, `:unsupported_provider`,
 `:malformed` or `:unreadable`). A lower-precedence source naming a different SMTP
 address (the local part compared as stored, the domain in any case) is listed after
 `; conflicting=`; a message's stored SMTP address, native address or address type
-property that cannot be read, after `; unreadable=`.
+property that is stored but gives no value (its cell cannot be read, or its Unicode
+bytes are not whole characters), after `; unreadable=`.
 An EntryID whose bytes do not match its provider's layout, including one-off
 reserved flag bits or 8-bit strings that do not decode exactly in the code page,
 is malformed and resolves nothing. The RFC 822 profiles write the resolved SMTP
@@ -181,7 +183,8 @@ recipient's `PidTagAddressType` and `PidTagEmailAddress` as the stored pair (or
 `SMTP` with the SMTP address when no native address exists) and the resolved
 address as `PidTagSmtpAddress`. A message whose recipient address or address-type
 cell cannot be read exposes no recipient rows, like any other unreadable recipient
-cell; an unreadable EntryID cell is recorded as `PidTagEntryId:unreadable` evidence.
+cell; an unreadable EntryID cell is recorded as `PidTagEntryId:unreadable` (or
+`PidTagRecipientEntryId:unreadable`) evidence.
 
 ### Bodies
 

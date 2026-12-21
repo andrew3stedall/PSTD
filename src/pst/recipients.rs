@@ -69,6 +69,8 @@ fn recipient_record(
             .clone()
             .map(|value| (value, "PidTagAddressType")),
         entry_id,
+        // An unreadable recipient cell drops the row before this point.
+        address_type_unreadable: false,
         unreadable: Vec::new(),
     });
     let (smtp_address, resolution_status, resolution_evidence, named) = match resolution {
