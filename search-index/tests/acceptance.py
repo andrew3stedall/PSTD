@@ -621,13 +621,13 @@ class Service(Base):
         path.write_text(content)
         path.replace(self.tmp / name)
 
-    def connect(self, lease=60):
+    def connect(self, lease=60, *options):
         # Keep the Unix socket path under the OS limit even in a deep checkout.
         directory = tempfile.TemporaryDirectory(prefix="mail-index-")
         self.addCleanup(directory.cleanup)
         path = Path(directory.name) / "socket"
         process = subprocess.Popen([EXE, "serve", "--root", self.root, "--state",
-                                    self.tmp, "--socket", path, "--lease-seconds", str(lease)])
+                                    self.tmp, "--socket", path, "--lease-seconds", str(lease), *options])
         self.addCleanup(process.wait, timeout=10)
         self.addCleanup(process.terminate)
         client = socket.socket(socket.AF_UNIX)
@@ -714,6 +714,24 @@ class Service(Base):
         time.sleep(1.05)
         self.assertEqual(expiring("next", token="reader")["error"]["code"], "cursor_expired")
 
+    def test_read_budget(self):
+        # Each pair of words in the phrase is common, but the phrase never occurs, so its
+        # positions are read in every message.
+        pick = random.Random(1)
+        body = " ".join(pick.choice(["alpha beta", "beta alpha"]) + " gamma" * pick.randrange(1, 40)
+                        for _ in range(60000))
+        sha = self.build(self.export(self.spec([[message(f"m{i}", 1, body=[body]) for i in range(12)]])))
+        self.publish("policy.json", json.dumps({
+            "epoch": 1, "source_watermark": 1, "expires_unix": int(time.time()) + 120,
+            "grants": {"reader": ["t1"]}, "deleted": []}))
+        self.publish("current", sha)
+        query = {"body": {"phrase": "alpha beta alpha"}}
+        page = self.connect()("search", token="reader", query=query)["page"]
+        self.assertEqual(page["hits"], [])
+        self.assertGreater(page["stats"]["bytes"], 1 << 20)
+        tight = self.connect(60, "--read-budget-mib", "1")
+        self.assertEqual(tight("search", token="reader", query=query)["error"]["code"], "budget_exhausted")
+        self.assertIn("page", tight("search", token="reader", query={"scopes": ["t1"], "limit": 1}))
 
     def test_rest_and_mcp(self):
         sys.path.insert(0, str(HERE / "api"))

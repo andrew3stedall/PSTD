@@ -94,6 +94,8 @@ struct Service {
     root: PathBuf,
     state: PathBuf,
     lease: Duration,
+    /// Index bytes one request may read.
+    read_budget: u64,
     crew: Arc<Crew>,
     latest: Mutex<Option<Arc<Generation>>>,
     connections: AtomicU64,
@@ -284,7 +286,7 @@ impl Service {
             deleted: &policy.deleted,
             after: after.as_ref(),
             exact: exact.as_ref(),
-            byte_budget: 128 << 20,
+            byte_budget: self.read_budget,
         };
         let (answer, more) =
             match generation
@@ -384,6 +386,7 @@ pub(crate) fn run(
     state: PathBuf,
     socket: &Path,
     lease: Duration,
+    read_budget: u64,
     read_ahead: usize,
 ) -> Res<()> {
     let listener = UnixListener::bind(socket)?;
@@ -392,6 +395,7 @@ pub(crate) fn run(
         root,
         state,
         lease,
+        read_budget,
         crew: Arc::new(Crew::new(read_ahead)),
         latest: Mutex::new(None),
         connections: AtomicU64::new(0),
