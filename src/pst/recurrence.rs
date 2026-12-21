@@ -25,6 +25,8 @@ const ARO_BUSYSTATUS: u16 = 0x0020;
 const ARO_ATTACHMENT: u16 = 0x0040;
 const ARO_SUBTYPE: u16 = 0x0080;
 const ARO_APPTCOLOR: u16 = 0x0100;
+/// `ARO_EXCEPTIONAL_BODY`, the highest flag [MS-OXOCAL] 2.2.1.44.2 defines.
+const ARO_KNOWN: u16 = 0x03ff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -173,6 +175,10 @@ fn parse_pattern(cursor: &mut Cursor<'_>) -> Result<RecurrencePattern, &'static 
     let first_date_time = cursor.u32()?;
     let period = cursor.u32()?;
     let sliding = cursor.u32()? != 0;
+    // SlidingFlag is for regenerating tasks; an appointment's is 0.
+    if sliding {
+        return Err("sliding_pattern");
+    }
     let pattern = match pattern_type {
         0x0000 => Pattern::Day,
         0x0001 => Pattern::Week {
@@ -215,6 +221,11 @@ fn parse_pattern(cursor: &mut Cursor<'_>) -> Result<RecurrencePattern, &'static 
     }
     let deleted_instance_dates = cursor.dates()?;
     let modified_instance_dates = cursor.dates()?;
+    // Each deleted instance is one original date.
+    let mut seen = std::collections::HashSet::with_capacity(deleted_instance_dates.len());
+    if !deleted_instance_dates.iter().all(|date| seen.insert(*date)) {
+        return Err("deleted_instance_repeated");
+    }
     // Instance dates are midnights ([MS-OXOCAL] 2.2.1.44.1).
     if deleted_instance_dates
         .iter()
@@ -308,6 +319,9 @@ pub fn parse_appointment_recurrence(bytes: &[u8]) -> Result<AppointmentRecurrenc
             return Err("exception_end_before_start");
         }
         let flags = exception.override_flags;
+        if flags & !ARO_KNOWN != 0 {
+            return Err("exception_override_flags");
+        }
         // The 8-bit subject and location repeat the wide ones read below.
         if flags & ARO_SUBJECT != 0 {
             ansi_text(&mut cursor)?;
@@ -368,19 +382,29 @@ pub fn parse_appointment_recurrence(bytes: &[u8]) -> Result<AppointmentRecurrenc
         return Err("trailing_bytes");
     }
     // Each moved occurrence names one deleted original instance, at the
-    // series' start time, and starts on one of the modified dates.
+    // series' start time, and the occurrences start on exactly the modified
+    // dates, one each.
+    let deleted: std::collections::HashSet<u32> =
+        pattern.deleted_instance_dates.iter().copied().collect();
     let mut originals = std::collections::HashSet::new();
     for exception in &exceptions {
         let original_date = exception.original_start / 1440 * 1440;
         if exception.original_start % 1440 != start_time_offset
-            || !pattern.deleted_instance_dates.contains(&original_date)
-            || !pattern
-                .modified_instance_dates
-                .contains(&(exception.start / 1440 * 1440))
+            || !deleted.contains(&original_date)
             || !originals.insert(original_date)
         {
             return Err("exception_reference_mismatch");
         }
+    }
+    let mut starts: Vec<u32> = exceptions
+        .iter()
+        .map(|exception| exception.start / 1440 * 1440)
+        .collect();
+    let mut modified = pattern.modified_instance_dates.clone();
+    starts.sort_unstable();
+    modified.sort_unstable();
+    if starts != modified {
+        return Err("exception_reference_mismatch");
     }
     Ok(AppointmentRecurrence {
         pattern,
@@ -426,7 +450,8 @@ fn transition(bytes: &[u8]) -> Result<Option<TransitionRule>, &'static str> {
     // wMilliseconds.
     let (year, month, day_of_week, week, hour, minute) =
         (word(0), word(1), word(2), word(3), word(4), word(5));
-    if word(6) > 59 || word(7) > 999 {
+    // A transition is kept to the minute, so seconds must be zero.
+    if word(6) != 0 || word(7) != 0 {
         return Err("time_zone_transition");
     }
     if month == 0 {
@@ -645,6 +670,9 @@ pub fn rrule(
         }
         _ => return Err("frequency_pattern"),
     }
+    if start_on_pattern(pattern) != Some(true) {
+        return Err("start_date_off_pattern");
+    }
     match pattern.end {
         RecurrenceEnd::Never => {}
         RecurrenceEnd::AfterOccurrences(count) => parts.push(format!("COUNT={count}")),
@@ -663,18 +691,57 @@ pub fn rrule(
 /// Occurrences that were removed, not moved: deleted dates with no
 /// modified occurrence whose original start falls on that date.
 pub fn cancelled_instance_dates(recurrence: &AppointmentRecurrence) -> Vec<u32> {
+    let moved: std::collections::HashSet<u32> = recurrence
+        .exceptions
+        .iter()
+        .map(|exception| exception.original_start / 1440 * 1440)
+        .collect();
     recurrence
         .pattern
         .deleted_instance_dates
         .iter()
         .copied()
-        .filter(|date| {
-            !recurrence
-                .exceptions
-                .iter()
-                .any(|exception| exception.original_start / 1440 * 1440 == *date)
-        })
+        .filter(|date| !moved.contains(date))
         .collect()
+}
+
+/// Whether the series' first date is itself an occurrence of its pattern:
+/// RFC 5545 always counts `DTSTART`, so a start off the pattern would add an
+/// occurrence Outlook never shows.
+fn start_on_pattern(pattern: &RecurrencePattern) -> Option<bool> {
+    let start = local_from_minutes(pattern.start_date)?.date();
+    let weekday_bit = 1u32 << start.weekday().num_days_from_sunday();
+    let last_day = |date: NaiveDate| {
+        let next = if date.month() == 12 {
+            NaiveDate::from_ymd_opt(date.year() + 1, 1, 1)
+        } else {
+            NaiveDate::from_ymd_opt(date.year(), date.month() + 1, 1)
+        };
+        next.map(|next| (next - Duration::days(1)).day())
+    };
+    Some(match pattern.pattern {
+        Pattern::Day => true,
+        Pattern::Week { days } => days & weekday_bit != 0,
+        Pattern::Month { day } | Pattern::MonthEnd { day } => {
+            start.day() == day.min(last_day(start)?)
+        }
+        Pattern::MonthNth { days, nth } => {
+            let matching: Vec<u32> = (1..=last_day(start)?)
+                .filter(|day| {
+                    NaiveDate::from_ymd_opt(start.year(), start.month(), *day).is_some_and(|date| {
+                        days & (1 << date.weekday().num_days_from_sunday()) != 0
+                    })
+                })
+                .collect();
+            let chosen = if nth == 5 {
+                matching.last()
+            } else {
+                matching.get(nth.checked_sub(1)? as usize)
+            };
+            chosen == Some(&start.day())
+        }
+        Pattern::Hijri { .. } => false,
+    })
 }
 
 #[cfg(test)]
@@ -902,6 +969,17 @@ pub(crate) mod tests {
         recurrence.pattern.pattern = pattern;
         recurrence.pattern.period = period;
         recurrence.pattern.end = end;
+        // StartDate is the first occurrence: move it to the first date on the
+        // pattern, if any.
+        let start = recurrence.pattern.start_date;
+        recurrence.pattern.start_date = (0..400)
+            .map(|day| start + day * 1440)
+            .find(|date| {
+                let mut moved = recurrence.pattern.clone();
+                moved.start_date = *date;
+                start_on_pattern(&moved) == Some(true)
+            })
+            .unwrap_or(start);
         recurrence
     }
 
@@ -980,7 +1058,7 @@ pub(crate) mod tests {
             )),
             Ok("FREQ=MONTHLY;INTERVAL=1;BYDAY=MO;BYSETPOS=-1".to_string())
         );
-        // StartDate of the fixture is 2016-08-02.
+        // StartDate of the fixture is 2016-08-02, moved to 2016-08-31.
         assert_eq!(
             rule(&series(
                 Frequency::Yearly,
@@ -999,6 +1077,15 @@ pub(crate) mod tests {
             )),
             Err("hijri_pattern")
         );
+        // A start off the pattern would add an occurrence through DTSTART.
+        let mut off = series(
+            Frequency::Monthly,
+            Pattern::Month { day: 15 },
+            1,
+            RecurrenceEnd::Never,
+        );
+        off.pattern.start_date += 1440;
+        assert_eq!(rule(&off), Err("start_date_off_pattern"));
         let mut until = series(
             Frequency::Weekly,
             Pattern::Week { days: 0x04 },
