@@ -223,8 +223,9 @@ unresolved_cells=…; width_mismatch_cells=…` or `table_structure_unreadable;
 reason=…`. A table that cannot be read structurally gives only this row, never a
 partial set of cells. That includes a message subnode tree that cannot be read, or
 that names the table more than once (`reason=subnode lookup failed: …`), a table
-that repeats a column tag, and a row-matrix row that does not start with the
-`dwRowID` its row-index entry gives. A message with no table subnode has no row.
+that repeats a column tag or whose columns share bytes or misplace the row id or
+row version, a row-matrix row that does not start with the `dwRowID` its row-index
+entry gives, and a row matrix with rows the row index does not name. A message with no table subnode has no row.
 
 A parsed table then has one `evidence_kind=table_cell` row per cell that the row's
 cell-existence bitmap marks as set, in row then column order. A cell that is not set
