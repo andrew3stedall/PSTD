@@ -356,12 +356,16 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
                 format!("{email}+{type_name}"),
             ),
             // With no stored type, an Address Book EntryID still says the
-            // identity is an Exchange one.
+            // identity is an Exchange one; an unreadable type may say not.
             None => match &sources.entry_id {
-                Some((ParsedEntryId::AddressBook { .. }, name)) => native(
-                    NATIVE_EXCHANGE_ADDRESS_ONLY,
-                    format!("{email}+{name}:address_book"),
-                ),
+                Some((ParsedEntryId::AddressBook { .. }, name))
+                    if !sources.address_type_unreadable =>
+                {
+                    native(
+                        NATIVE_EXCHANGE_ADDRESS_ONLY,
+                        format!("{email}+{name}:address_book"),
+                    )
+                }
                 _ => native(NATIVE_ADDRESS_ONLY, email.to_string()),
             },
         };
@@ -515,17 +519,15 @@ pub fn resolve_message_identity(
             })
             .map(|parsed| (parsed, name))
     };
-    // A property is unreadable when it is stored but gives no value: its
-    // cell cannot be read, or its Unicode bytes are not whole characters.
+    // A property is unreadable when it is stored but its cell cannot be read
+    // and no twin gives a value.
     let unusable = |(id, _): (u16, &'static str)| {
         let base = u32::from(id) << 16;
-        let unicode = properties.value(base | PT_UNICODE);
-        [unicode, properties.value(base | PT_STRING8)]
-            .iter()
-            .flatten()
-            .any(|value| value.status == UNRESOLVED_REFERENCE_STATUS)
-            || unicode
-                .is_some_and(|value| value.decoded.is_none() && !value.raw.len().is_multiple_of(2))
+        [base | PT_UNICODE, base | PT_STRING8].iter().any(|tag| {
+            properties
+                .value(*tag)
+                .is_some_and(|value| value.status == UNRESOLVED_REFERENCE_STATUS)
+        })
     };
     let smtp_address = string(identity.smtp_address);
     let email_address = string(identity.email_address);
@@ -1101,8 +1103,7 @@ mod tests {
             resolved.evidence,
             "PidTagSenderEntryId:address_book; unreadable=PidTagSenderAddressType"
         );
-        // A readable Unicode value is used, whatever its 8-bit twin; odd
-        // Unicode bytes are unreadable.
+        // A readable Unicode value is used, whatever its 8-bit twin.
         let properties = context(vec![
             property(
                 0x5d01_001f,
@@ -1111,13 +1112,39 @@ mod tests {
                 "decoded",
             ),
             property(0x5d01_001e, Vec::new(), None, UNRESOLVED_REFERENCE_STATUS),
-            property(0x0c1f_001f, vec![0x41], None, "selected"),
+            property(0x0c1f_001f, Vec::new(), None, UNRESOLVED_REFERENCE_STATUS),
         ]);
         assert_eq!(
             resolve_message_identity(&properties, SENDER, None)
                 .unwrap()
                 .evidence,
             "PidTagSenderSmtpAddress; unreadable=PidTagSenderEmailAddress"
+        );
+        // A stored address beside an Address Book EntryID is not taken as an
+        // Exchange one when its type cannot be read.
+        let book = address_book("/O=ORG/CN=ANN");
+        let properties = context(vec![
+            property(
+                0x0c19_0102,
+                book.clone(),
+                Some(MapiValue::Binary(book)),
+                "decoded",
+            ),
+            property(
+                0x0c1f_001f,
+                Vec::new(),
+                Some(MapiValue::String("/O=ORG/CN=ANN".into())),
+                "decoded",
+            ),
+            property(0x0c1e_001f, Vec::new(), None, UNRESOLVED_REFERENCE_STATUS),
+        ]);
+        let resolved = resolve_message_identity(&properties, SENDER, None).unwrap();
+        assert_eq!(
+            (resolved.status, resolved.evidence.as_str()),
+            (
+                NATIVE_ADDRESS_ONLY,
+                "PidTagSenderEmailAddress; unreadable=PidTagSenderAddressType"
+            )
         );
     }
 }
