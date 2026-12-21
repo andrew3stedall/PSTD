@@ -4,13 +4,25 @@ Status: proposed, not implemented. It covers serving one corpus from N `mail-ind
 on Snowpark Container Services (SPCS), each with its own part of the index and its own block
 volume, behind one router that returns the same pages a single index would.
 
-## Decision summary
+## Target and recommendation
 
-* Split messages by a hash of `msg_key` into a fixed N. Start with N = 3.
+Target, set on 21 December 2026: 45M messages, 50 requests/s, every search answered within one
+second in total. Search may be briefly unavailable while a part restarts, so a second copy is
+not needed.
+
+**Test one large node before building the split.** One HIGHMEM_X64_M node has enough memory for
+the whole 45M index and costs the same as the four HIGHMEM_X64_S nodes a split would need. The
+split is the fallback if one node misses the target. The index must be read into memory before
+the service reports ready: cold queries already reached 1.05 s at 1M messages on the fastest
+volume tested.
+
+## Decision summary if the split is needed
+
+* Split messages by a hash of `msg_key` into a fixed N. Four is the smallest N whose parts fit
+  in a 58 GiB node's memory.
 * Run one service per split, plus a router that queries all splits and merges.
 * Publish all splits together as one release, so a page never mixes corpus versions.
 * Split for size and for slow queries. Add full copies (replicas) for more requests/s.
-* First measure one larger service at 15M messages. Build the split only if it misses the target.
 
 ## What the checks showed
 
@@ -48,13 +60,42 @@ The 15M index was 69.3 GB ([search service load](search-service-load.md)), so 45
 
 | Option for 45M | Index per node | Node | Fits in memory |
 |---|---:|---|---|
-| One service | 208 GB | MEM_X64_G2_32: 28 vCPU, 240 GiB | Barely |
-| Three splits | 69 GB each | MEM_X64_G2_8: 6 vCPU, 58 GiB | Mostly |
-| Four splits | 52 GB each | MEM_X64_G2_8: 6 vCPU, 58 GiB | Barely |
+| One service | 194 GiB | HIGHMEM_X64_M: 28 vCPU, 240 GiB | Yes |
+| Three splits | 65 GiB each | HIGHMEM_X64_S: 6 vCPU, 58 GiB | No |
+| Four splits | 48 GiB each | HIGHMEM_X64_S: 6 vCPU, 58 GiB | Yes, with little room |
 
 A 100 GiB volume per split allows up to 50,000 IOPS on AWS. IOPS limits concurrent cold queries,
 see [block volume settings](search-index-spcs-speed.md#block-volume-settings). Snowflake allows
 three block volumes per service and 100 per account.
+
+## Cost
+
+Monthly US dollars for 730 hours at this account's rate of $2.75 per credit (Standard edition,
+AWS Sydney, from `RATE_SHEET_DAILY`). Node, volume and transfer prices are from the
+[Snowflake Service Consumption Table of 21 January 2026](https://assets.applytosupply.digitalmarketplace.service.gov.uk/g-cloud-15/documents/92783/850515561979997-pricing-document-2026-01-28-1545.pdf).
+These are list-price estimates; no 45M service has been run.
+
+| Item | One large node | Four splits |
+|---|---:|---:|
+| Search nodes | 1.11 credits/h: 2,228 | 4 x 0.28 credits/h: 2,248 |
+| Router node, CPU_X64_XS | none | 120 |
+| Block volumes, 4,000 IOPS and 1,000 MiB/s each | 300 GiB: 101 | 4 x 75 GiB: 316 |
+| Index packs in the stage, 208 GB | 5 | 5 |
+| Total | about 2,335 | about 2,690 |
+
+* The volume price assumes that all provisioned IOPS and throughput are billed. The price table
+  does not say whether the default 3,000 IOPS and 125 MiB/s are included.
+* Running 260 hours a month (12 hours on weekdays) cuts the large node to $794. Volumes are
+  still billed while a service is suspended.
+* Responses averaged 8.6 KB over the test queries. A constant 50 requests/s for a month would send
+  1.1 TB, or about $160 at the $140/TB internet rate.
+* Enterprise edition in Sydney is $4.05 per credit, which makes the large node $3,282.
+* Not included: warehouse time for exports, builds, the source tables, and the gateway if it
+  needs its own node.
+
+A cheaper option is one HIGHMEM_X64_S node ($562) with a 300 GiB, 20,000 IOPS volume ($197), about
+$760 in total. The index would not fit in memory, so meeting one second would first need
+`mail-index` to issue a query's reads in parallel. That is untested.
 
 ## Design
 
@@ -142,24 +183,21 @@ load test work unchanged.
 
 | Step | Work | Done when |
 |---|---|---|
-| 1 | Load-test one service at 15M messages on SPCS with a high-IOPS volume, on CPU_X64_M and MEM_X64_G2_8 | There is a measured reason to split, or the plan stops here |
+| 1 | Load-test one service at 45M messages on HIGHMEM_X64_M, with the index read into memory first. Generate and build the corpus on SPCS | It answers 50 requests/s with a maximum under one second and the plan stops here, or there is a measured reason to split |
 | 2 | Split the export, build per split, write the release file | 380 queries and the 60,000-change delta merge to the reference digests |
 | 3 | Make the four `serve` changes | Existing acceptance tests pass, plus a test per change |
 | 4 | Build `mail-index route` | Paging equals the single index, and killing or stalling a split gives an error, never a short page |
-| 5 | Deploy three splits and a router on SPCS | Load test against one service and against three replicas, same nodes and corpus |
+| 5 | Deploy four splits and a router on SPCS | Load test against one service and against four replicas, same nodes and corpus |
 | 6 | Publish a delta under load | No failed or mixed-version responses during the switch |
 
-Step 1 costs little and could show the split is unnecessary at 15M. Steps 2 to 4 need no
+Step 1 could show that the split is unnecessary. Steps 2 to 4 need no
 Snowflake compute beyond the export.
 
 ## Risks
 
 * **One slow split slows every query.** Tail latency is the slowest of N. Step 5 measures it.
 * **One lost split stops search.** That follows from never returning partial results. A second
-  copy of each split fixes it at twice the cost.
-* **Cost is unmeasured.** N nodes stay up while search is available. Record credits in steps 1 and 5.
-
-## Decisions needed
-
-1. The target: corpus size, requests per second and acceptable p95.
-2. Whether search may be unavailable while a split restarts, or each split needs a second copy.
+  copy of each split fixes it at twice the cost. The target accepts this.
+* **Cost is estimated.** Nodes stay up while search is available. Record credits in steps 1 and 5.
+* **The gateway is not sized for the target.** It handles one request at a time and refuses more
+  than 30 requests/s by default. It needs to serve requests in parallel, whether or not the index is split.
