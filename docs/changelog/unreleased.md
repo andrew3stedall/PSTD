@@ -16,6 +16,72 @@ a decoded `child_folder_count`, and `item_routing_counts.jsonl` adds
 `associated_item_count`, `deleted_item_count` and a `count_status` that compares
 decoded items with each folder's own counts.
 
+## The search gateway answers requests in parallel (#704)
+
+`search-index/api/server.py` answers up to 128 requests at once instead of one, so a slow search no
+longer delays the others. Its default request budget is 100 a second, up from 30.
+At 50 searches a second over a 15M-message index on local disk, every search finished within
+0.5 s. The old gateway took over one second for a third of them.
+
+## 45M messages searched from disk on small nodes (#702)
+
+`mail-index serve` now reads far less from disk. It stops the kernel from reading ahead, keeps the
+parts of indexes with more than 8,192 parts open, and with `--preload-mib N` loads the busiest
+sections before it accepts searches. On a Snowflake node with 6 vCPU and 58 GiB, a 45M-message
+index (208 GB) on a block volume went from most searches over one second at 50 searches/s to all
+within 0.41 s. See [search service load](../operations/search-service-load.md#less-to-read-from-disk-702).
+
+The recommended node costs about $309 to $439 a month in business hours, against $782 for one that holds
+the index in memory. See [45M messages from disk](../operations/search-index-45m-disk.md).
+
+## 45M messages searched on one Snowflake node
+
+One 240 GiB node on Snowpark Container Services answered all 18,078 test searches over a
+45M-message index correctly and within 0.81 s, at 50 to 200 requests/s. `mail-index serve` gained
+`--read-budget-mib` (default 128, as before), because some phrase searches need up to 260 MiB at this
+size and were refused. Starting from suspended takes about 4.5 minutes. See
+[45M messages on one node](../operations/search-index-45m-spcs.md).
+
+## Searches read the index from disk in parallel (#700, #701)
+
+`mail-index serve` searches coming index parts on up to 32 extra threads while reads wait for
+storage. With a 15M-message index over four times larger than memory, cold p99 for one client fell
+from 1,314 to 106 ms, and 50 searches/s from a simulated network disk finished within one second
+after a short warm-up, but for one of 1,984. Results, read counts and warm speed do not change.
+`--read-ahead` sets the number of threads and `--read-budget-mib` the index bytes one search may
+read. See [search service load](../operations/search-service-load.md#searching-from-disk-with-read-ahead-700-701).
+
+## Block volume settings measured, and a plan to split the search index
+
+On Snowpark Container Services, raising a 20 GiB block volume from the default 3,000 to 10,000
+IOPS gave 3.9 times the cold search throughput at 16 clients. It did not change single-client
+or warm queries. Raising throughput cut the 4.6 GB index copy from 35 s to 12 s. See
+[block volume settings](../operations/search-index-spcs-speed.md#block-volume-settings).
+[A proposed plan](../operations/search-index-split-plan.md) covers serving one index from
+several services. In a local check, three merged splits returned the same hits as one index
+for all 380 test queries.
+
+## Search measured on Snowpark Container Services
+
+The 1M-message index stored in a Snowflake stage has been served by `mail-index` on Snowpark
+Container Services. Reading packs straight from the stage mount is too slow, at about 36 ms per
+uncached page, so the new `search-index/tests/spcs/hydrate.py` copies and verifies a generation
+onto a block volume or local disk at start (35 s for 4.6 GB). Served that way over the SPCS
+network, the 380-query mix answers at 5 ms p50 and 21 ms p95 with one warm client and reaches
+about 440 requests/s. See [search speed on Snowpark Container Services](../operations/search-index-spcs-speed.md).
+
+## The search-index export runs in Snowflake
+
+`search-index/export.sql` has been run against a Snowflake account for the first time. Its
+1M-message export builds an index that matches a local build of the same corpus in listing
+and in all 380 seeded query results. Snowflake 10.44 wrote `NUMBER` columns as Parquet
+decimals that the builder rejects, so the export now casts each integer through its range
+type to `BIGINT`. A plain `INT` cast would have wrapped values silently. A delta of 60,000
+edits, deletes and new mail, half of it undated, exported from the same tables also builds
+the same index as the local delta. `gen_corpus delta` takes an optional count of undated new
+messages. See
+[search index export from Snowflake](../operations/search-index-snowflake-export.md).
+
 ## Named properties keep their identity across PSTs (#602)
 
 Named properties use IDs from `0x8000` up that each PST assigns differently. `pstd

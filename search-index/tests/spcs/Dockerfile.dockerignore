@@ -1,0 +1,4 @@
+*
+!search-index
+search-index/target
+search-index/**/__pycache__

@@ -37,8 +37,9 @@ def word(rank):
     return out
 
 
-def queries():
-    r = random.Random(1)
+def queries(seed=1):
+    """The recorded results use seed 1."""
+    r = random.Random(seed)
     pick = lambda lo, hi: word(r.randrange(lo, hi))
     sets = {
         "common": lambda: {"body": {"all": [pick(0, 30), pick(0, 30)]}},
