@@ -229,15 +229,19 @@ partial set of cells. That includes:
   the `dwRowID` its row-index entry gives;
 - a table whose columns are not laid out as [MS-PST] 2.3.4.4.1 requires: the
   4-byte row id and row version columns at offsets 0 and 4 with existence bits 0
-  and 1, no two columns sharing bytes, and columns listed in ascending tag order;
-- a row-matrix block, other than the last, that does not hold as many whole rows as
-  fit in its 8,176 (Unicode) or 8,180 (ANSI) bytes, or leaves 64 or more of them
-  unused;
+  and 1, no two columns sharing bytes, columns listed in ascending tag order, each
+  8- or 4-byte, 2-byte and 1-byte column within its TCINFO region, and a cell
+  existence bitmap of exactly one bit per column;
+- a row-matrix block holding more than 8,176 (Unicode) or 8,180 (ANSI) bytes, rows
+  larger than such a block, or a block other than the last that does not hold as
+  many whole rows as fit or leaves 64 or more of its bytes unused;
 - a row matrix with rows the row index does not name, or that cannot be read even
   though the row index is empty.
 
 The recipient and attachment records still read the indexed rows of a table that
-only fails the layout, block or row-count checks. A message with no table subnode
+only fails the layout, block or row-count checks, unless another column is stored over
+the row id and a block check fails: no row's `dwRowID` can then show where the rows
+belong, so the table is not read at all. A message with no table subnode
 has no row.
 
 A parsed table then has one `evidence_kind=table_cell` row per cell that the row's

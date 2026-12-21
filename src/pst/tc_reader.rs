@@ -101,9 +101,10 @@ pub struct TcTable {
     pub columns: Vec<TcColumnDescriptor>,
     pub rows: Vec<TcRow>,
     /// Why the table's cells cannot be kept as evidence, though its indexed
-    /// rows can be read: its columns are not laid out as [MS-PST] 2.3.4.4.1
-    /// requires, a row-matrix block is not full, or the row index does not
-    /// account for the whole row matrix. `rows` holds only the indexed rows.
+    /// rows can be read: its columns or cell existence bitmap are not laid out
+    /// as [MS-PST] 2.3.4 requires, a row-matrix block is too large or not
+    /// full, or the row index does not account for the whole row matrix.
+    /// `rows` holds only the indexed rows.
     pub structure_issue: Option<String>,
     heap: Vec<Vec<u8>>,
     subnode_root: Option<BlockId>,
@@ -154,16 +155,18 @@ pub fn read_table(
 
     // Some writers place columns where the specification does not; their
     // rows still read by tag, but their cells are not evidence.
-    let layout_issue = check_column_layout(&tcinfo.columns).err().or_else(|| {
-        // The cell existence bitmap holds one bit per column
-        // ([MS-PST] 2.3.4.1).
-        (row_size - bitmap_offset != bitmap_bytes).then(|| {
-            format!(
-                "row bitmap holds {} bytes, not {bitmap_bytes}",
-                row_size - bitmap_offset
-            )
-        })
-    });
+    let layout_issue = check_column_layout(&tcinfo.columns, tcinfo.data_region_boundaries)
+        .err()
+        .or_else(|| {
+            // The cell existence bitmap holds one bit per column
+            // ([MS-PST] 2.3.4.1).
+            (row_size - bitmap_offset != bitmap_bytes).then(|| {
+                format!(
+                    "row bitmap holds {} bytes, not {bitmap_bytes}",
+                    row_size - bitmap_offset
+                )
+            })
+        });
     // Unless another column is stored over them, a row's first four bytes are
     // its dwRowID.
     let row_id_stored = !tcinfo
@@ -261,7 +264,9 @@ const PID_TAG_LTP_ROW_VER: u32 = 0x67f3_0003;
 /// last that does not hold as many whole rows as fit, which would shift later
 /// rows into earlier slots. [MS-PST] 2.3.4.4.1: rows fill each block's 8,176
 /// bytes (Unicode) or 8,180 bytes (ANSI), and the bytes after the last whole
-/// row are unused. A matrix stored in the heap is one allocation.
+/// row are unused. A matrix stored in the heap is one allocation. Files with
+/// 8-byte block ids are taken to use 8 KiB blocks, as [MS-PST] 2.3.4.4.1
+/// gives no other row-matrix block size.
 fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> Option<String> {
     let limit = if bid_width == 4 { 8180 } else { 8176 };
     if let Some(index) = matrix.iter().position(|block| block.len() > limit) {
@@ -290,11 +295,11 @@ fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> 
         })
 }
 
-/// Every column has its own bytes, and the row id and row version columns are
-/// present where [MS-PST] 2.3.4.4.1 fixes them. Otherwise one column's cell
-/// could be read as another's. [`TcInfo::parse`] already gives each its own
-/// existence bit.
-fn check_column_layout(columns: &[TcColumnDescriptor]) -> Result<(), String> {
+/// Every column has its own bytes in the TCINFO region for its width, and the
+/// row id and row version columns are present where [MS-PST] 2.3.4.4.1 fixes
+/// them. Otherwise one column's cell could be read as another's.
+/// [`TcInfo::parse`] already gives each its own existence bit.
+fn check_column_layout(columns: &[TcColumnDescriptor], boundaries: [u16; 4]) -> Result<(), String> {
     for (tag, place) in [
         (PID_TAG_LTP_ROW_ID, (0, 4, 0)),
         (PID_TAG_LTP_ROW_VER, (4, 4, 1)),
@@ -334,6 +339,26 @@ fn check_column_layout(columns: &[TcColumnDescriptor]) -> Result<(), String> {
             return Err(format!(
                 "table columns 0x{:08x} and 0x{:08x} overlap",
                 pair[0].2, pair[1].2
+            ));
+        }
+    }
+    // 8- and 4-byte cells end by TCI_4b, 2-byte cells by TCI_2b and 1-byte
+    // cells by TCI_1b, each region starting where the last ends ([MS-PST]
+    // 2.3.4.1).
+    let [four, two, one, _] = boundaries.map(usize::from);
+    for column in columns {
+        let start = usize::from(column.data_offset);
+        let end = start + usize::from(column.data_size);
+        let region = match column.data_size {
+            8 | 4 => Some(0..four),
+            2 => Some(four..two),
+            1 => Some(two..one),
+            _ => None,
+        };
+        if region.is_none_or(|region| start < region.start || end > region.end) {
+            return Err(format!(
+                "table column 0x{:08x} of {} bytes lies outside its width's region",
+                column.property_tag, column.data_size
             ));
         }
     }
@@ -1062,27 +1087,36 @@ mod tests {
 
     #[test]
     fn a_short_row_block_is_fatal_only_without_row_ids() {
-        let read = |tcinfo: Vec<u8>| {
+        let read = |tcinfo: Vec<u8>, [first, second]: [Vec<u8>; 2]| {
             let fixture = Fixture::new(&[
                 (0x10, one_block_table(tcinfo, &[(1, 0), (2, 1)], vec![0])),
                 (0x22, sl_leaf(&[(0x7f, 0x32)])),
                 (0x32, xblock(&[0x30, 0x34])),
                 // The first block holds one row of the hundreds that fit.
-                (0x30, row(1, 1, 0, 0x80)),
-                (0x34, row(2, 2, 0, 0x80)),
+                (0x30, first),
+                (0x34, second),
             ]);
             read_table(fixture.source(), BlockId(0x10), Some(BlockId(0x22)))
         };
         // Each row's dwRowID shows it is in its slot, so the rows are read.
-        let table = read(tcinfo(0x7f)).unwrap();
+        let table = read(ltp_tcinfo(0x7f), [ltp_row(1, 1), ltp_row(2, 2)]).unwrap();
         assert_eq!(table.rows.len(), 2);
-        assert!(table.structure_issue.is_some());
+        assert_eq!(
+            table.structure_issue.as_deref(),
+            Some("row matrix block 0 holds 17 bytes, not a full block of 480 rows")
+        );
         // With another column stored over the row id nothing shows that.
         let mut type_first = tcinfo(0x7f);
         let type_tag = TAG_TYPE.to_le_bytes();
         let at = type_first.windows(4).position(|w| w == type_tag).unwrap();
         type_first[at + 4..at + 6].copy_from_slice(&0u16.to_le_bytes());
-        let error = read(type_first).unwrap_err();
+        let rows = [row(1, 1, 0, 0x80), row(2, 2, 0, 0x80)];
+        let error = read(type_first.clone(), rows.clone()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("table rows cannot be placed without their row ids"));
+        // So is a block larger than a data block.
+        let error = read(type_first, [vec![0; 8177], rows[1].clone()]).unwrap_err();
         assert!(error
             .to_string()
             .contains("table rows cannot be placed without their row ids"));
@@ -1182,17 +1216,24 @@ mod tests {
             row_id.clone(),
             row_ver.clone(),
         ];
-        assert!(check_column_layout(&good).is_ok());
+        assert!(check_column_layout(&good, [16, 16, 16, 17]).is_ok());
         for (bad, reason) in [
             (descriptor(TAG_TYPE, 10, 4, 4), "overlap"),
             (descriptor(TAG_TYPE, 0, 4, 4), "overlaps the row id"),
             (descriptor(0x3002_001f, 8, 4, 2), "out of tag order"),
+            // A 2-byte cell in the 4-byte region, and a 3-byte cell.
+            (descriptor(TAG_TYPE, 8, 2, 2), "outside its width's region"),
+            (descriptor(TAG_TYPE, 8, 3, 2), "outside its width's region"),
         ] {
             let mut columns = good.to_vec();
             columns[0] = bad;
-            let error = check_column_layout(&columns).unwrap_err().to_string();
+            let error = check_column_layout(&columns, [16, 16, 16, 17])
+                .unwrap_err()
+                .to_string();
             assert!(error.contains(reason), "{error}");
         }
+        let error = check_column_layout(&good, [8, 16, 16, 17]).unwrap_err();
+        assert!(error.contains("outside its width's region"), "{error}");
         for (index, moved) in [
             (2, descriptor(PID_TAG_LTP_ROW_ID, 16, 4, 0)),
             (2, descriptor(PID_TAG_LTP_ROW_ID, 0, 4, 1)),
@@ -1203,7 +1244,7 @@ mod tests {
         ] {
             let mut columns = good.to_vec();
             columns[index] = moved;
-            let error = check_column_layout(&columns).unwrap_err();
+            let error = check_column_layout(&columns, [16, 16, 16, 17]).unwrap_err();
             assert!(
                 error.contains("missing or not at its fixed place"),
                 "{error}"
@@ -1285,6 +1326,16 @@ mod tests {
             .structure_issue
             .is_some_and(|issue| issue.starts_with("row matrix unreadable: ")));
         assert_eq!(read(ltp_tcinfo(0), &[], rows).structure_issue, None);
+        // A cell existence bitmap one byte wider than its columns need.
+        let mut wide = ltp_tcinfo(0x80);
+        wide[8..10].copy_from_slice(&18u16.to_le_bytes());
+        let padded = [ltp_row(7, 1), vec![0]].concat();
+        let table = read(wide, &[(7, 0)], padded);
+        assert_eq!(table.u32(&table.rows[0], TAG_TYPE), Some(1));
+        assert_eq!(
+            table.structure_issue.as_deref(),
+            Some("row bitmap holds 2 bytes, not 1")
+        );
     }
 
     #[test]
