@@ -7,7 +7,7 @@ cache. The index is evicted from the page cache first, and every response is che
 `mail-index query`.
 
     python3 tests/service_offered.py ROOT MANIFEST WORK [--rate 50] [--seconds 60]
-        [--read-delay-us 500] [--serve "--read-ahead 16"]
+        [--read-delay-us 500] [--serve "--read-ahead 32"]
 
 `--read-delay-us` slows down each read that misses the page cache, to act like a network volume.
 Reference answers are kept in WORK and used again.
@@ -55,7 +55,7 @@ def worker(sock, manifest, plan, start, conn):
                 except (OSError, ValueError) as e:
                     ms, status = 1000 * (time.monotonic() - start - due), type(e).__name__
                 with lock:
-                    rows.append((name, ms, status, stats["reads"], stats["bytes"]))
+                    rows.append((name, ms, status, stats["reads"], stats["bytes"], due))
                 if status not in ("ok", "mismatch") and not status.startswith("error:"):
                     return
 
@@ -88,13 +88,13 @@ def references(args, mix):
 
 
 def program(args):
-    """`Service` starts one program, so options and the read delay go into a script."""
-    path, delay = args.work / "serve", ""
-    if args.read_delay_us:
-        library = args.work / "slow_read.so"
-        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", library, HERE / "tests/slow_read.c"], check=True)
-        delay = f"SLOW_READ_US={args.read_delay_us} LD_PRELOAD={library} "
-    path.write_text(f'#!/bin/sh\n{delay}exec {args.binary} "$@" {args.serve}\n')
+    """`Service` starts one program, so options and the library that counts and delays
+    storage reads go into a script."""
+    path, library, count = (args.work / name for name in ("serve", "slow_read.so", "count"))
+    subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", library, HERE / "tests/slow_read.c"], check=True)
+    count.write_bytes(bytes(8))
+    path.write_text(f'#!/bin/sh\nSLOW_READ_US={args.read_delay_us} SLOW_READ_COUNT={count} '
+                    f'LD_PRELOAD={library} exec {args.binary} "$@" {args.serve}\n')
     path.chmod(0o755)
     return path
 
@@ -165,7 +165,9 @@ def main():
     result = {
         "serve": args.serve, "read_delay_us": args.read_delay_us, "rate": args.rate, "seconds": args.seconds,
         "planned": len(plan), "statuses": dict(collections.Counter(r[2] for r in rows)), **summary(rows),
+        "second_half": summary([r for r in rows if r[5] > args.seconds / 2]),
         "storage_mb_per_search": round(read / 1e6 / len(rows), 2),
+        "storage_reads_per_search": round(int.from_bytes((args.work / "count").read_bytes(), "little") / len(rows)),
         "service_peak_rss_mib": int(status["VmHWM"]) // 1024, "loadavg": os.getloadavg(),
         "by_class": {n: summary([r for r in rows if r[0] == n]) for n in sorted({r[0] for r in rows})}}
     shutil.rmtree(args.work / "state")

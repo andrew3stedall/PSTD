@@ -146,7 +146,7 @@ fn run() -> Res<()> {
                 std::path::Path::new(args.get("socket")?),
                 std::time::Duration::from_secs(args.number("lease-seconds", 60, 1)?.min(60) as u64),
                 (args.number("read-budget-mib", 128, 1)?.min(1 << 20) as u64) << 20,
-                args.number("read-ahead", 16, 0)?.min(256),
+                args.number("read-ahead", 32, 0)?.min(256),
             );
         }
         "help" | "--help" | "-h" => {
