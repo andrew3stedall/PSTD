@@ -11,7 +11,9 @@ and `mime_parts.jsonl` mark the RTF part available, `pstd-rtf` writes the decode
 and `pstd-eml` marks its RTF attachment available. The existing recovery of HTML from
 `\fromhtml1` RTF now also applies to compressed bodies, so a message with such a body and
 no HTML body gains a derived `text/html` part. A compressed body must end with its end
-marker at exactly its raw size. Uncompressed RTF is accepted with either raw size and
+marker at exactly its raw size, and may only copy from dictionary slots already
+written. HTML is recovered only when `\fromhtml1` is in the RTF header, and `\binN` data
+is never read as markup. A malformed control escape makes RTF invalid. Uncompressed RTF is accepted with either raw size and
 any CRC, as [MS-OXRTFCP] says readers ignore it. An escaped brace or `\binN` data in RTF
 no longer counts as a group. The stored body bytes in `bodies/` are unchanged.
 

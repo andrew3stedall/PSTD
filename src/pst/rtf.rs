@@ -111,6 +111,12 @@ fn decompress_lzfu(input: &[u8], raw_size: usize) -> Option<Vec<u8>> {
                     return None;
                 }
                 for _ in 0..length {
+                    // Until the dictionary wraps, only its first slots are
+                    // written; a reference past them names nothing.
+                    let written = INITIAL_DICTIONARY.len() + output.len();
+                    if written < 4096 && reference & 0x0fff >= written {
+                        return None;
+                    }
                     let value = dictionary[reference & 0x0fff];
                     reference = (reference + 1) & 0x0fff;
                     output.push(value);
@@ -166,12 +172,41 @@ struct HtmlState {
     ignorable: bool,
 }
 
+/// Destinations whose text is never HTML.
+const SKIP_DESTINATIONS: &[&str] = &[
+    "fonttbl",
+    "colortbl",
+    "stylesheet",
+    "info",
+    "pict",
+    "object",
+    "generator",
+];
+
+/// Whether the RTF header, the control words before the first group or text,
+/// includes `\fromhtml1` ([MS-OXRTFEX] 2.1.3.1.1).
+fn header_says_fromhtml(input: &[u8]) -> bool {
+    let mut index = 1usize;
+    while let Some(byte) = input.get(index) {
+        match byte {
+            b'\\' => match read_control(input, index) {
+                Some((word, number, next)) if word.bytes().all(|b| b.is_ascii_alphabetic()) => {
+                    if word == "fromhtml" && number == Some(1) {
+                        return true;
+                    }
+                    index = next;
+                }
+                _ => return false,
+            },
+            b'\r' | b'\n' => index += 1,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn recover_fromhtml(input: &[u8]) -> Option<String> {
-    if !input.starts_with(b"{\\rtf")
-        || !input
-            .windows(b"\\fromhtml1".len())
-            .any(|window| window == b"\\fromhtml1")
-    {
+    if !input.starts_with(b"{\\rtf") || !header_says_fromhtml(input) {
         return None;
     }
     let mut output = String::new();
@@ -200,6 +235,14 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                 let (word, number, next) = read_control(input, index)?;
                 index = next;
                 let state = stack.last_mut()?;
+                if word == "bin" {
+                    // Binary data, never text or controls.
+                    index = index.checked_add(usize::try_from(number?).ok()?)?;
+                    if index > input.len() {
+                        return None;
+                    }
+                    continue;
+                }
                 match word.as_str() {
                     "*" => state.ignorable = true,
                     "htmltag" => {
@@ -211,11 +254,7 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     "tab" if !state.skip => output.push('\t'),
                     "hex" if !state.skip => output.push(cp1252_char(number? as u8)?),
                     "{" | "}" | "\\" if !state.skip => output.push_str(&word),
-                    destination
-                        if ["fonttbl", "colortbl", "stylesheet", "info"].contains(&destination) =>
-                    {
-                        state.skip = true
-                    }
+                    destination if SKIP_DESTINATIONS.contains(&destination) => state.skip = true,
                     _ if state.ignorable && !state.htmltag => state.skip = true,
                     _ => {}
                 }
@@ -260,24 +299,23 @@ fn read_control(input: &[u8], start: usize) -> Option<(String, Option<i32>, usiz
     let word = std::str::from_utf8(input.get(word_start..index)?)
         .ok()?
         .to_string();
-    let mut sign = 1i32;
+    let parameter_start = index;
     if input.get(index) == Some(&b'-') {
-        sign = -1;
         index += 1;
     }
-    let number_start = index;
+    let digits_start = index;
     while input.get(index).is_some_and(u8::is_ascii_digit) {
         index += 1;
     }
-    let number = if index > number_start {
-        Some(
-            std::str::from_utf8(input.get(number_start..index)?)
-                .ok()?
-                .parse::<i32>()
-                .ok()?
-                * sign,
-        )
+    // A parameter outside the signed 32-bit range, which some writers use for
+    // ids, has no value; a control that needs one, such as `\bin`, then fails.
+    let number = if index > digits_start {
+        std::str::from_utf8(input.get(parameter_start..index)?)
+            .ok()?
+            .parse::<i32>()
+            .ok()
     } else {
+        index = parameter_start;
         None
     };
     if input.get(index) == Some(&b' ') {
@@ -466,6 +504,17 @@ mod tests {
             validate(b"{\\rtf1 \\bin9 }").status,
             "rtf_invalid_unbalanced_groups"
         );
+        // Signed 32-bit parameters, and ids beyond them, are not malformed.
+        for value in [
+            &b"{\\rtf1 \\listid-2147483648 }"[..],
+            b"{\\rtf1 \\listid2147483648 }",
+        ] {
+            assert_eq!(validate(value).status, "rtf_valid_direct");
+        }
+        assert_eq!(
+            validate(b"{\\rtf1 \\bin2147483648 }").status,
+            "rtf_invalid_unbalanced_groups"
+        );
     }
 
     #[test]
@@ -490,5 +539,69 @@ mod tests {
         let projection = validate(value);
         assert_eq!(projection.recovered_html.as_deref(), Some("<b>Bold</b>"));
         assert!(validate(b"{\\rtf1 plain}").recovered_html.is_none());
+        // `\fromhtml1` must be a header control word, and binary data is
+        // never read as markup.
+        assert!(validate(b"{\\rtf1{\\*\\htmltag <b>}x \\fromhtml1}")
+            .recovered_html
+            .is_none());
+        assert!(validate(b"{\\rtf1 \\bin10 \\fromhtml1}")
+            .recovered_html
+            .is_none());
+        let with_binary = b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}{\\*\\htmltag \\bin3 <i>}x}";
+        assert_eq!(
+            validate(with_binary).recovered_html.as_deref(),
+            Some("<b>x")
+        );
+        // A compressed `\fromhtml1` body.
+        let text = b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}x}";
+        let end = INITIAL_DICTIONARY.len() + text.len();
+        // Runs of eight tokens: the literals, then the end marker.
+        let mut tokens: Vec<Vec<u8>> = text.iter().map(|byte| vec![*byte]).collect();
+        tokens.push(reference(end, 2).to_vec());
+        let mut payload = Vec::new();
+        for run in tokens.chunks(8) {
+            let flags = run
+                .iter()
+                .enumerate()
+                .filter(|(_, token)| token.len() == 2)
+                .fold(0u8, |flags, (bit, _)| flags | 1 << bit);
+            payload.push(flags);
+            payload.extend(run.concat());
+        }
+        let compressed = validate(&lzfu(&payload, text.len()));
+        assert_eq!(
+            compressed.status,
+            "rtf_valid_lzfu; html_recovered_fromhtml1"
+        );
+        assert_eq!(compressed.recovered_html.as_deref(), Some("<b>x"));
+    }
+
+    #[test]
+    fn a_reference_to_an_unwritten_dictionary_slot_decodes_nothing() {
+        let text = b"{\\rtf1 }";
+        let mut literals = vec![0u8];
+        literals.extend_from_slice(text);
+        let end = INITIAL_DICTIONARY.len() + text.len();
+        // Slot `end + 4` has not been written yet.
+        let unwritten = [
+            &literals[..],
+            &[0b11],
+            &reference(end + 4, 2),
+            &reference(end + 2, 2),
+        ]
+        .concat();
+        assert_eq!(decompress_rtf(&lzfu(&unwritten, text.len() + 2)), None);
+        // An overlapping copy reads slots it writes itself.
+        let overlapping = [
+            &literals[..],
+            &[0b11],
+            &reference(end - 1, 3),
+            &reference(end + 3, 2),
+        ]
+        .concat();
+        assert_eq!(
+            decompress_rtf(&lzfu(&overlapping, text.len() + 3)).as_deref(),
+            Some(&b"{\\rtf1 }}}}"[..])
+        );
     }
 }
