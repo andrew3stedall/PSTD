@@ -97,9 +97,11 @@ fn cell_storage(tag: u32) -> CellStorage {
 pub struct TcTable {
     pub columns: Vec<TcColumnDescriptor>,
     pub rows: Vec<TcRow>,
-    /// Why the row index does not account for the whole row matrix, if it
-    /// does not. `rows` then holds only the rows the index names.
-    pub row_mismatch: Option<String>,
+    /// Why the table's cells cannot be kept as evidence, though its indexed
+    /// rows can be read: its columns are not laid out as [MS-PST] 2.3.4.4.1
+    /// requires, a row-matrix block is not full, or the row index does not
+    /// account for the whole row matrix. `rows` holds only the indexed rows.
+    pub structure_issue: Option<String>,
     heap: Vec<Vec<u8>>,
     subnode_root: Option<BlockId>,
     bitmap_offset: usize,
@@ -147,7 +149,9 @@ pub fn read_table(
         }
     }
 
-    check_column_layout(&tcinfo.columns)?;
+    // Some writers place columns where the specification does not; their
+    // rows still read by tag, but their cells are not evidence.
+    let layout_issue = check_column_layout(&tcinfo.columns).err();
 
     let index = read_row_index(&heap, tcinfo.row_index_hid)?;
     let (matrix, unreadable) = match load_row_matrix(source, &heap, subnode_root, tcinfo.rows_hnid)
@@ -155,7 +159,9 @@ pub fn read_table(
         Ok(matrix) => (matrix, None),
         // With no indexed row there is no cell to lose, but the table is
         // not known to be empty either.
-        Err(reason) if index.is_empty() => (Vec::new(), Some(reason.to_string())),
+        Err(reason) if index.is_empty() => {
+            (Vec::new(), Some(format!("row matrix unreadable: {reason}")))
+        }
         Err(reason) => return Err(reason),
     };
 
@@ -164,15 +170,18 @@ pub fn read_table(
     for block in &matrix {
         slots.extend(block.chunks_exact(row_size));
     }
-    let row_mismatch = unreadable.or_else(|| {
-        (slots.len() != index.len()).then(|| {
-            format!(
-                "row index names {} of the {} matrix rows",
-                index.len(),
-                slots.len()
-            )
-        })
-    });
+    let structure_issue = layout_issue
+        .or(unreadable)
+        .or_else(|| short_matrix_block(&matrix, row_size, source.reader.bid_width().ok()?))
+        .or_else(|| {
+            (slots.len() != index.len()).then(|| {
+                format!(
+                    "row index names {} of the {} matrix rows",
+                    index.len(),
+                    slots.len()
+                )
+            })
+        });
     let mut ordered = index;
     ordered.sort_by_key(|(_, row_index)| *row_index);
     let mut rows = Vec::with_capacity(ordered.len());
@@ -206,7 +215,7 @@ pub fn read_table(
     Ok(TcTable {
         columns: tcinfo.columns,
         rows,
-        row_mismatch,
+        structure_issue,
         heap,
         subnode_root,
         bitmap_offset,
@@ -216,35 +225,58 @@ pub fn read_table(
 const PID_TAG_LTP_ROW_ID: u32 = 0x67f2_0003;
 const PID_TAG_LTP_ROW_VER: u32 = 0x67f3_0003;
 
+/// The first row-matrix block, other than the last, that does not hold as
+/// many whole rows as fit, which would shift later rows into earlier slots.
+/// [MS-PST] 2.3.4.4.1: rows fill each block's 8,176 bytes (Unicode) or 8,180
+/// bytes (ANSI). A matrix stored in the heap is one allocation.
+fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> Option<String> {
+    let capacity = if bid_width == 4 { 8180 } else { 8176 } / row_size * row_size;
+    let (_, full) = matrix.split_last()?;
+    full.iter()
+        .position(|block| block.len() != capacity)
+        .map(|index| {
+            format!(
+                "row matrix block {index} holds {} bytes, not {capacity}",
+                matrix[index].len()
+            )
+        })
+}
+
 /// Every column has its own bytes, and the row id and row version columns are
-/// where [MS-PST] 2.3.4.4.1 fixes them. Otherwise one column's cell could be
-/// read as another's. [`TcInfo::parse`] already gives each its own existence bit.
-fn check_column_layout(columns: &[TcColumnDescriptor]) -> PstdResult<()> {
+/// present where [MS-PST] 2.3.4.4.1 fixes them. Otherwise one column's cell
+/// could be read as another's. [`TcInfo::parse`] already gives each its own
+/// existence bit.
+fn check_column_layout(columns: &[TcColumnDescriptor]) -> Result<(), String> {
+    for (tag, place) in [
+        (PID_TAG_LTP_ROW_ID, (0, 4, 0)),
+        (PID_TAG_LTP_ROW_VER, (4, 4, 1)),
+    ] {
+        let found = columns
+            .iter()
+            .find(|column| column.property_tag == tag)
+            .map(|column| (column.data_offset, column.data_size, column.bitmap_bit));
+        if found != Some(place) {
+            return Err(format!(
+                "table column 0x{tag:08x} is missing or not at its fixed place"
+            ));
+        }
+    }
     let mut ranges = Vec::with_capacity(columns.len());
     for column in columns {
         let tag = column.property_tag;
         let start = usize::from(column.data_offset);
-        let fixed = match tag {
-            PID_TAG_LTP_ROW_ID => Some((0, 0)),
-            PID_TAG_LTP_ROW_VER => Some((4, 1)),
-            _ => None,
-        };
-        if fixed.is_some_and(|place| place != (start, column.bitmap_bit))
-            || (start < 4 && tag != PID_TAG_LTP_ROW_ID)
-        {
-            return Err(parse_error(format!(
-                "table column 0x{tag:08x} is not at its fixed place or overlaps the row id"
-            )));
+        if start < 4 && tag != PID_TAG_LTP_ROW_ID {
+            return Err(format!("table column 0x{tag:08x} overlaps the row id"));
         }
         ranges.push((start, start + usize::from(column.data_size), tag));
     }
     ranges.sort_unstable();
     for pair in ranges.windows(2) {
         if pair[1].0 < pair[0].1 {
-            return Err(parse_error(format!(
+            return Err(format!(
                 "table columns 0x{:08x} and 0x{:08x} overlap",
                 pair[0].2, pair[1].2
-            )));
+            ));
         }
     }
     Ok(())
@@ -860,7 +892,7 @@ mod tests {
                 row_id: 1,
                 bytes: vec![1, 2, 3, 4, 0x80],
             }],
-            row_mismatch: None,
+            structure_issue: None,
             heap: Vec::new(),
             subnode_root: None,
             bitmap_offset: 4,
@@ -1055,45 +1087,122 @@ mod tests {
             let error = check_column_layout(&columns).unwrap_err().to_string();
             assert!(error.contains(reason), "{error}");
         }
-        for moved in [
-            descriptor(PID_TAG_LTP_ROW_ID, 8, 4, 0),
-            descriptor(PID_TAG_LTP_ROW_VER, 4, 4, 0),
+        for (index, moved) in [
+            (0, descriptor(PID_TAG_LTP_ROW_ID, 8, 4, 0)),
+            (0, descriptor(PID_TAG_LTP_ROW_ID, 0, 4, 1)),
+            (1, descriptor(PID_TAG_LTP_ROW_VER, 4, 4, 0)),
+            (1, descriptor(PID_TAG_LTP_ROW_VER, 4, 2, 1)),
+            // An ordinary column in the slot of a missing row version.
+            (1, descriptor(TAG_TYPE, 4, 4, 1)),
         ] {
-            assert!(check_column_layout(&[moved]).is_err());
+            let mut columns = good.to_vec();
+            columns[index] = moved;
+            let error = check_column_layout(&columns).unwrap_err();
+            assert!(
+                error.contains("missing or not at its fixed place"),
+                "{error}"
+            );
         }
 
-        // The whole reader applies it: the name column moved onto the type's.
-        let mut overlapping = tcinfo(0x80);
+        // The reader still reads such a table's rows by tag, but records why
+        // its cells are not evidence: the name column moved onto the type's.
+        let mut overlapping = ltp_tcinfo(0x80);
         let name_tag = TAG_NAME.to_le_bytes();
         let at = overlapping.windows(4).position(|w| w == name_tag).unwrap();
-        overlapping[at + 4..at + 6].copy_from_slice(&6u16.to_le_bytes());
-        let fixture = Fixture::new(&[(
-            0x10,
-            one_block_table(overlapping, &[(7, 0)], row(7, 1, 0, 0x80)),
-        )]);
-        let error = read_table(fixture.source(), BlockId(0x10), None).unwrap_err();
-        assert!(error.to_string().contains("overlap"));
+        overlapping[at + 4..at + 6].copy_from_slice(&10u16.to_le_bytes());
+        let fixture =
+            Fixture::new(&[(0x10, one_block_table(overlapping, &[(7, 0)], ltp_row(7, 1)))]);
+        let table = read_table(fixture.source(), BlockId(0x10), None).unwrap();
+        assert_eq!(table.u32(&table.rows[0], TAG_TYPE), Some(1));
+        assert!(table
+            .structure_issue
+            .is_some_and(|issue| issue.contains("overlap")));
+    }
+
+    /// A `TcInfo` laid out as [MS-PST] 2.3.4.4.1 requires: the row id and
+    /// row version columns, then the type and name columns.
+    fn ltp_tcinfo(rows_hnid: u32) -> Vec<u8> {
+        let mut bytes = vec![0x7c, 4];
+        for boundary in [16u16, 16, 16, 17] {
+            bytes.extend(boundary.to_le_bytes());
+        }
+        bytes.extend(0x40u32.to_le_bytes());
+        bytes.extend(rows_hnid.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        for (tag, offset, bit) in [
+            (PID_TAG_LTP_ROW_ID, 0u16, 0u8),
+            (PID_TAG_LTP_ROW_VER, 4, 1),
+            (TAG_TYPE, 8, 2),
+            (TAG_NAME, 12, 3),
+        ] {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(offset.to_le_bytes());
+            bytes.extend([4, bit]);
+        }
+        bytes
+    }
+
+    fn ltp_row(row_id: u32, kind: u32) -> Vec<u8> {
+        let mut bytes = row_id.to_le_bytes().to_vec();
+        bytes.extend([0; 4]);
+        bytes.extend(kind.to_le_bytes());
+        bytes.extend([0; 4]);
+        bytes.push(0xe0);
+        bytes
     }
 
     #[test]
     fn matrix_rows_the_index_does_not_name_are_reported() {
-        let rows = [row(7, 1, 0, 0x80), row(8, 2, 0, 0x80)].concat();
+        let rows = [ltp_row(7, 1), ltp_row(8, 2)].concat();
         let read = |tcinfo, index: &[(u32, u32)], rows| {
             let fixture = Fixture::new(&[(0x10, one_block_table(tcinfo, index, rows))]);
             read_table(fixture.source(), BlockId(0x10), None).unwrap()
         };
-        let whole = read(tcinfo(0x80), &[(7, 0), (8, 1)], rows.clone());
-        assert_eq!(whole.row_mismatch, None);
-        let partial = read(tcinfo(0x80), &[(7, 0)], rows.clone());
+        let whole = read(ltp_tcinfo(0x80), &[(7, 0), (8, 1)], rows.clone());
+        assert_eq!(whole.structure_issue, None);
+        assert_eq!(whole.u32(&whole.rows[1], TAG_TYPE), Some(2));
+        let partial = read(ltp_tcinfo(0x80), &[(7, 0)], rows.clone());
         assert_eq!(partial.rows.len(), 1);
         assert_eq!(
-            partial.row_mismatch.as_deref(),
+            partial.structure_issue.as_deref(),
             Some("row index names 1 of the 2 matrix rows")
         );
         // An empty index over a matrix that has rows, or cannot be read.
-        assert!(read(tcinfo(0x80), &[], rows.clone()).row_mismatch.is_some());
-        assert!(read(tcinfo(0x9f), &[], rows.clone()).row_mismatch.is_some());
-        assert_eq!(read(tcinfo(0), &[], rows).row_mismatch, None);
+        assert_eq!(
+            read(ltp_tcinfo(0x80), &[], rows.clone())
+                .structure_issue
+                .as_deref(),
+            Some("row index names 0 of the 2 matrix rows")
+        );
+        assert!(read(ltp_tcinfo(0x9f), &[], rows.clone())
+            .structure_issue
+            .is_some_and(|issue| issue.starts_with("row matrix unreadable: ")));
+        assert_eq!(read(ltp_tcinfo(0), &[], rows).structure_issue, None);
+    }
+
+    #[test]
+    fn every_row_block_but_the_last_is_full() {
+        let row = 17;
+        let full = vec![0; 8176 / row * row];
+        let short = vec![0; 2 * row];
+        assert_eq!(
+            short_matrix_block(&[full.clone(), short.clone()], row, 8),
+            None
+        );
+        assert_eq!(
+            short_matrix_block(std::slice::from_ref(&short), row, 8),
+            None
+        );
+        assert_eq!(
+            short_matrix_block(&[short.clone(), full.clone()], row, 8).as_deref(),
+            Some("row matrix block 0 holds 34 bytes, not 8160")
+        );
+        // ANSI blocks hold 8,180 bytes.
+        assert_eq!(
+            short_matrix_block(&[full, short.clone()], row, 4).as_deref(),
+            Some("row matrix block 0 holds 8160 bytes, not 8177")
+        );
+        assert_eq!(short_matrix_block(&[vec![0; 8177], short], row, 4), None);
     }
 
     #[test]
@@ -1133,7 +1242,7 @@ mod tests {
         let table = TcTable {
             columns,
             rows: vec![TcRow { row_id: 1, bytes }],
-            row_mismatch: None,
+            structure_issue: None,
             heap,
             subnode_root: None,
             bitmap_offset: 32,
@@ -1229,13 +1338,13 @@ mod tests {
                 column(0x0ff9_0102, 8, 2),
             ],
             rows: vec![TcRow { row_id: 1, bytes }],
-            row_mismatch: None,
+            structure_issue: None,
             heap: Vec::new(),
             subnode_root: None,
             bitmap_offset: 12,
         };
         let mut partial = table.clone();
-        partial.row_mismatch = Some("row index names 1 of the 2 matrix rows".to_string());
+        partial.structure_issue = Some("row index names 1 of the 2 matrix rows".to_string());
         let partial = records(Ok(&partial));
         assert_eq!(partial.len(), 1);
         assert_eq!(

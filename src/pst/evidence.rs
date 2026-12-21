@@ -141,8 +141,8 @@ pub fn table_records(
     names: &NameToIdMap,
 ) -> Vec<EvidenceRecord> {
     let table_ref = format!("node_{:x}:subnode_0x{table_nid:x}:{table_name}", node_id.0);
-    // Rows the index does not name make the whole table's cells incomplete.
-    let table = table.and_then(|table| match &table.row_mismatch {
+    // A table whose layout or rows are not as specified keeps no cells.
+    let table = table.and_then(|table| match &table.structure_issue {
         Some(reason) => Err(reason.clone()),
         None => Ok(table),
     });
