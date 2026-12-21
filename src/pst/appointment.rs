@@ -52,15 +52,27 @@ const fn named(set: &'static str, lid: u32, name: &'static str) -> Named {
     Named { set, lid, name }
 }
 
-/// A moved or changed occurrence of a series.
+/// A moved or changed occurrence of a series. Values the exception does not
+/// override are the series' own.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CalendarOccurrence {
     /// The occurrence's original start, in UTC: the iCalendar RECURRENCE-ID.
     pub original_start: String,
+    /// The same start as the series' local wall time, which a time in a
+    /// daylight-saving gap cannot be recovered from in UTC.
+    #[serde(skip)]
+    pub original_start_local: Option<String>,
     pub start: String,
     pub end: String,
     pub summary: Option<String>,
     pub location: Option<String>,
+    #[serde(default)]
+    pub busy_status: Option<String>,
+    #[serde(default)]
+    pub all_day: Option<bool>,
+    /// Minutes before the start, or none when the occurrence has no reminder.
+    #[serde(default)]
+    pub alarm_minutes_before: Option<u32>,
 }
 
 /// Calendar fields read or derived from one appointment's properties.
@@ -74,12 +86,17 @@ pub struct AppointmentFields {
     pub busy_status: Option<String>,
     pub global_object_id: Option<String>,
     pub clean_global_object_id: Option<String>,
+    /// `clean_global_object_id` when it is a well-formed series identity
+    /// ([MS-OXOCAL] 2.2.1.27), which may then be the iCalendar UID.
+    pub series_uid: Option<String>,
     pub recurrence_rule: Option<String>,
     /// The zone `recurrence_rule` is evaluated in: set exactly when it is.
     pub recurrence_time_zone: Option<TimeZoneRule>,
     pub recurrence_raw: Option<String>,
     pub recurrence_status: String,
     pub exception_dates: Vec<String>,
+    /// `exception_dates` as the series' local wall times.
+    pub exception_dates_local: Vec<String>,
     pub occurrences: Vec<CalendarOccurrence>,
     pub exception_status: String,
     pub alarm_minutes_before: Option<u32>,
@@ -161,6 +178,34 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
+/// `PidLidReminderDelta`'s "use the default" value ([MS-OXOCAL] 2.2.1.30
+/// gives no other meaning to it): 15 minutes.
+const REMINDER_DELTA_DEFAULT: u32 = 0x5ae9_80e1;
+
+/// A reminder delta in minutes, or none when it cannot be one.
+fn reminder_minutes(delta: u32) -> Option<(u32, bool)> {
+    if delta == REMINDER_DELTA_DEFAULT {
+        Some((15, true))
+    } else {
+        i32::try_from(delta).ok().map(|delta| (delta as u32, false))
+    }
+}
+
+/// The `PidLidGlobalObjectId` byte array id ([MS-OXOCAL] 2.2.1.27).
+const GOID_ARRAY_ID: [u8; 16] = [
+    0x04, 0x00, 0x00, 0x00, 0x82, 0x00, 0xe0, 0x00, 0x74, 0xc5, 0xb7, 0x10, 0x1a, 0x82, 0xe0, 0x08,
+];
+
+/// A clean global object id: the array id, no instance date, and a size
+/// that accounts for every byte after the 40-byte header.
+fn clean_goid_valid(bytes: &[u8]) -> bool {
+    bytes.len() > 40
+        && bytes[..16] == GOID_ARRAY_ID
+        && bytes[16..20] == [0; 4]
+        && u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]) as usize
+            == bytes.len() - 40
+}
+
 fn busy_status_name(value: i32) -> Option<&'static str> {
     Some(match value {
         0 => "free",
@@ -216,13 +261,20 @@ pub fn appointment_fields(
     if goid.is_some() {
         source("global_object_id", from(GLOBAL_OBJECT_ID));
     }
-    let clean_goid = raw(context, names, CLEAN_GLOBAL_OBJECT_ID, PTYP_BINARY)
-        .filter(|bytes| !bytes.is_empty())
-        .map(hex);
+    let clean_goid_bytes =
+        raw(context, names, CLEAN_GLOBAL_OBJECT_ID, PTYP_BINARY).filter(|bytes| !bytes.is_empty());
+    let clean_goid = clean_goid_bytes.map(hex);
     if clean_goid.is_some() {
         source("clean_global_object_id", from(CLEAN_GLOBAL_OBJECT_ID));
     }
+    fields.series_uid = clean_goid_bytes
+        .filter(|bytes| clean_goid_valid(bytes))
+        .map(hex);
 
+    // The series' delta also applies to an occurrence that sets its own
+    // reminder without its own delta.
+    let series_delta =
+        integer(context, names, REMINDER_DELTA).and_then(|delta| reminder_minutes(delta as u32));
     let (alarm_minutes_before, alarm_status) = match boolean(context, names, REMINDER_SET) {
         None if !names.is_loaded() => (
             None,
@@ -230,17 +282,32 @@ pub fn appointment_fields(
         ),
         None => (None, "alarm_unavailable".to_string()),
         Some(false) => (None, "alarm_not_set".to_string()),
-        Some(true) => match integer(context, names, REMINDER_DELTA) {
-            Some(delta) if delta >= 0 => {
+        Some(true) => match series_delta {
+            Some((minutes, default)) => {
                 source(
                     "alarm_minutes_before",
-                    format!("derived:{}+{}", REMINDER_SET.name, REMINDER_DELTA.name),
+                    format!(
+                        "derived:{}+{}{}",
+                        REMINDER_SET.name,
+                        REMINDER_DELTA.name,
+                        if default { "+default_sentinel" } else { "" }
+                    ),
                 );
-                (Some(delta as u32), "alarm_decoded".to_string())
+                let status = if default {
+                    "alarm_decoded; delta=default"
+                } else {
+                    "alarm_decoded"
+                };
+                (Some(minutes), status.to_string())
             }
             _ => (None, "alarm_set_delta_unavailable".to_string()),
         },
     };
+
+    // Occurrences fall back to these, so they are set first.
+    fields.all_day = all_day;
+    fields.busy_status = busy_status.map(str::to_string);
+    fields.alarm_minutes_before = alarm_minutes_before;
 
     let zone_bytes = raw(context, names, ZONE, PTYP_BINARY);
     let zone: Option<TimeZoneRule> =
@@ -285,21 +352,30 @@ pub fn appointment_fields(
                 // that start must be the appointment's own start.
                 let derived = rrule(&recurrence, zone.as_ref()).and_then(|rule| {
                     let zone = zone.expect("a rule needs its zone");
-                    let series_start = recurrence
-                        .pattern
-                        .start_date
-                        .checked_add(recurrence.start_time_offset)
-                        .and_then(local_from_minutes)
-                        .and_then(|local| zone.to_utc(local));
-                    match (start, series_start) {
+                    let series_time = |offset: u32| {
+                        recurrence
+                            .pattern
+                            .start_date
+                            .checked_add(offset)
+                            .and_then(local_from_minutes)
+                            .and_then(|local| zone.to_utc(local))
+                    };
+                    match (start, series_time(recurrence.start_time_offset)) {
                         (None, _) => Err("series_start_unavailable"),
-                        (Some(start), Some(series)) if start == series => Ok((rule, zone)),
+                        (Some(start), Some(series)) if start == series => Ok(()),
                         _ => Err("series_start_mismatch"),
+                    }?;
+                    // So must its end be the appointment's own end.
+                    match (end, series_time(recurrence.end_time_offset)) {
+                        (None, _) => Err("series_end_unavailable"),
+                        (Some(end), Some(series)) if end == series => Ok((rule, zone)),
+                        _ => Err("series_end_mismatch"),
                     }
                 });
                 match derived {
                     Ok((rule, zone)) => {
-                        let exception_status = instances(&recurrence, &zone, &mut fields, &mut source);
+                        let exception_status =
+                            instances(&recurrence, &zone, series_delta, &mut fields, &mut source);
                         // A series whose exceptions cannot be placed is not
                         // written at all, rather than without them.
                         if exception_status.starts_with("exceptions_malformed") {
@@ -333,15 +409,12 @@ pub fn appointment_fields(
 
     fields.dtstart = start.map(ical_utc);
     fields.dtend = end.map(ical_utc);
-    fields.all_day = all_day;
     fields.location = location;
     fields.timezone = timezone;
-    fields.busy_status = busy_status.map(str::to_string);
     fields.global_object_id = goid;
     fields.clean_global_object_id = clean_goid;
     fields.recurrence_status = recurrence_status;
     fields.exception_status = exception_status;
-    fields.alarm_minutes_before = alarm_minutes_before;
     fields.alarm_status = alarm_status;
     fields.field_sources = sources;
     fields
@@ -352,6 +425,7 @@ pub fn appointment_fields(
 fn instances(
     recurrence: &AppointmentRecurrence,
     zone: &TimeZoneRule,
+    series_delta: Option<(u32, bool)>,
     fields: &mut AppointmentFields,
     source: &mut dyn FnMut(&str, String),
 ) -> String {
@@ -362,12 +436,23 @@ fn instances(
     let utc = |minutes: u32| -> Option<String> {
         Some(ical_utc(zone.to_utc(local_from_minutes(minutes)?)?))
     };
+    let local = |minutes: u32| -> Option<String> {
+        Some(
+            local_from_minutes(minutes)?
+                .format("%Y%m%dT%H%M%S")
+                .to_string(),
+        )
+    };
     let mut exception_dates = Vec::new();
+    let mut exception_dates_local = Vec::new();
     for date in cancelled_instance_dates(recurrence) {
-        let Some(start) = date.checked_add(recurrence.start_time_offset).and_then(utc) else {
+        let start = date.checked_add(recurrence.start_time_offset);
+        let (Some(utc_start), Some(local_start)) = (start.and_then(utc), start.and_then(local))
+        else {
             return "exceptions_malformed; reason=instance_date".to_string();
         };
-        exception_dates.push(start);
+        exception_dates.push(utc_start);
+        exception_dates_local.push(local_start);
     }
     let mut occurrences = Vec::new();
     for exception in &recurrence.exceptions {
@@ -379,12 +464,39 @@ fn instances(
         else {
             return "exceptions_malformed; reason=exception_time".to_string();
         };
+        let busy_status = match exception.busy_status {
+            Some(value) => match i32::try_from(value).ok().and_then(busy_status_name) {
+                Some(name) => Some(name.to_string()),
+                None => return "exceptions_malformed; reason=exception_busy_status".to_string(),
+            },
+            None => fields.busy_status.clone(),
+        };
+        // An occurrence's reminder is the series' unless it sets its own.
+        let delta = match exception.reminder_delta {
+            Some(delta) => match reminder_minutes(delta) {
+                Some((minutes, _)) => Some(minutes),
+                None => return "exceptions_malformed; reason=exception_reminder_delta".to_string(),
+            },
+            None => series_delta.map(|(minutes, _)| minutes),
+        };
+        let alarm_minutes_before = match exception.reminder_set {
+            Some(false) => None,
+            Some(true) => delta,
+            None if exception.reminder_delta.is_some() && fields.alarm_minutes_before.is_some() => {
+                delta
+            }
+            None => fields.alarm_minutes_before,
+        };
         occurrences.push(CalendarOccurrence {
             original_start,
+            original_start_local: local(exception.original_start),
             start,
             end,
             summary: exception.subject.clone(),
             location: exception.location.clone(),
+            busy_status,
+            all_day: exception.all_day.or(fields.all_day),
+            alarm_minutes_before,
         });
     }
     let origin = format!("derived:{}+{}", RECUR.name, ZONE.name);
@@ -396,6 +508,7 @@ fn instances(
     }
     let cancelled = exception_dates.len();
     fields.exception_dates = exception_dates;
+    fields.exception_dates_local = exception_dates_local;
     fields.occurrences = occurrences;
     format!("exceptions_decoded; cancelled={cancelled}; modified={modified}")
 }
@@ -465,6 +578,14 @@ mod tests {
     }
 
     fn series(recur: Vec<u8>, zone: Option<Vec<u8>>) -> AppointmentFields {
+        series_with(recur, zone, |_| {})
+    }
+
+    fn series_with(
+        recur: Vec<u8>,
+        zone: Option<Vec<u8>>,
+        edit: impl FnOnce(&mut Vec<(Named, u16, Vec<u8>)>),
+    ) -> AppointmentFields {
         let mut values = vec![
             (START_WHOLE, PTYP_TIME, filetime(1_470_150_000)),
             (END_WHOLE, PTYP_TIME, filetime(1_470_151_800)),
@@ -479,6 +600,7 @@ mod tests {
         if let Some(zone) = zone {
             values.push((ZONE, PTYP_BINARY, zone));
         }
+        edit(&mut values);
         let (context, names) = context(&values);
         appointment_fields(&context, &names, None)
     }
@@ -638,6 +760,145 @@ mod tests {
             "alarm_unavailable; reason=name_to_id_map_unavailable"
         );
         assert!(fields.field_sources.is_empty());
+    }
+
+    fn set(values: &mut [(Named, u16, Vec<u8>)], property: Named, value: Vec<u8>) {
+        values
+            .iter_mut()
+            .find(|(named, _, _)| named.lid == property.lid && named.set == property.set)
+            .unwrap()
+            .2 = value;
+    }
+
+    #[test]
+    fn the_default_reminder_delta_is_fifteen_minutes() {
+        let fields = series_with(hex(FIXTURE_RECUR), Some(hex(FIXTURE_ZONE)), |values| {
+            set(
+                values,
+                REMINDER_DELTA,
+                0x5ae9_80e1u32.to_le_bytes().to_vec(),
+            )
+        });
+        assert_eq!(
+            (fields.alarm_minutes_before, fields.alarm_status.as_str()),
+            (Some(15), "alarm_decoded; delta=default")
+        );
+        assert_eq!(
+            fields.field_sources["alarm_minutes_before"],
+            "derived:PidLidReminderSet+PidLidReminderDelta+default_sentinel"
+        );
+    }
+
+    #[test]
+    fn a_rule_needs_a_series_end_that_is_the_appointments_own_end() {
+        let fields = series_with(hex(FIXTURE_RECUR), Some(hex(FIXTURE_ZONE)), |values| {
+            set(values, END_WHOLE, filetime(1_470_153_600))
+        });
+        assert_eq!(
+            fields.recurrence_status,
+            "recurrence_rule_not_derived; reason=series_end_mismatch"
+        );
+        assert_eq!(fields.recurrence_rule, None);
+    }
+
+    #[test]
+    fn only_a_well_formed_clean_global_object_id_is_a_series_uid() {
+        // The fixture's three bytes are not one.
+        let fields = series(hex(FIXTURE_RECUR), Some(hex(FIXTURE_ZONE)));
+        assert_eq!(fields.series_uid, None);
+        let mut goid = GOID_ARRAY_ID.to_vec();
+        goid.extend([0; 20]);
+        goid.extend(3u32.to_le_bytes());
+        goid.extend([1, 2, 3]);
+        assert!(clean_goid_valid(&goid));
+        let fields = series_with(hex(FIXTURE_RECUR), Some(hex(FIXTURE_ZONE)), |values| {
+            set(values, CLEAN_GLOBAL_OBJECT_ID, goid.clone())
+        });
+        assert_eq!(fields.series_uid, Some(hex_upper(&goid)));
+        // An instance date, a wrong size or another array id is not.
+        for (at, value) in [(16, 0x07), (36, 4), (0, 0x05)] {
+            let mut bad = goid.clone();
+            bad[at] = value;
+            assert!(!clean_goid_valid(&bad), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn occurrences_take_the_series_values_they_do_not_override() {
+        let fields = series(hex(FIXTURE_RECUR), Some(hex(FIXTURE_ZONE)));
+        let moved = &fields.occurrences[0];
+        assert_eq!(
+            (
+                moved.busy_status.as_deref(),
+                moved.all_day,
+                moved.alarm_minutes_before,
+                moved.original_start_local.as_deref()
+            ),
+            (Some("busy"), Some(false), Some(15), Some("20160823T080000"))
+        );
+        assert_eq!(fields.exception_dates_local, ["20160809T080000"]);
+
+        let zone = parse_time_zone_struct(&hex(FIXTURE_ZONE)).unwrap();
+        let place = |edit: &dyn Fn(&mut AppointmentRecurrence), series_alarm: Option<u32>| {
+            let mut recurrence = parse_appointment_recurrence(&hex(FIXTURE_RECUR)).unwrap();
+            edit(&mut recurrence);
+            let mut fields = AppointmentFields {
+                busy_status: Some("busy".to_string()),
+                all_day: Some(false),
+                alarm_minutes_before: series_alarm,
+                ..AppointmentFields::default()
+            };
+            let status = instances(
+                &recurrence,
+                &zone,
+                Some((20, false)),
+                &mut fields,
+                &mut |_, _| {},
+            );
+            (status, fields.occurrences)
+        };
+        let (_, occurrences) = place(
+            &|recurrence| {
+                let first = &mut recurrence.exceptions[0];
+                first.busy_status = Some(3);
+                first.all_day = Some(true);
+                first.reminder_set = Some(false);
+                recurrence.exceptions[1].reminder_delta = Some(30);
+            },
+            Some(20),
+        );
+        assert_eq!(
+            occurrences
+                .iter()
+                .map(|o| (o.busy_status.as_deref(), o.all_day, o.alarm_minutes_before))
+                .collect::<Vec<_>>(),
+            [
+                (Some("out_of_office"), Some(true), None),
+                (Some("busy"), Some(false), Some(30))
+            ]
+        );
+        // An occurrence may set a reminder the series does not have, with
+        // the series' delta or the default one.
+        let (_, occurrences) = place(
+            &|recurrence| {
+                recurrence.exceptions[0].reminder_set = Some(true);
+                recurrence.exceptions[1].reminder_set = Some(true);
+                recurrence.exceptions[1].reminder_delta = Some(0x5ae9_80e1);
+            },
+            None,
+        );
+        assert_eq!(
+            occurrences
+                .iter()
+                .map(|o| o.alarm_minutes_before)
+                .collect::<Vec<_>>(),
+            [Some(20), Some(15)]
+        );
+        let (status, _) = place(
+            &|recurrence| recurrence.exceptions[0].busy_status = Some(9),
+            None,
+        );
+        assert_eq!(status, "exceptions_malformed; reason=exception_busy_status");
     }
 
     fn hex_upper(bytes: &[u8]) -> String {

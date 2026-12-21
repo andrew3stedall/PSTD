@@ -10,8 +10,10 @@ appointment's named properties. A recurring series gets an RRULE, cancelled
 occurrence dates and moved occurrences, converted to UTC with the appointment's
 time zone. `field_sources` says whether each field was read from a property or
 derived, and from which. The iCalendar profile writes them, with one `VEVENT` per
-moved occurrence and a `VALARM`. A malformed recurrence keeps its raw bytes and an
-explicit status.
+moved occurrence and a `VALARM`; a moved occurrence keeps the series' busy status,
+all-day flag and reminder unless it overrides them. Outlook's "default" reminder
+delta is 15 minutes. A clean GlobalObjectId is the UID only when it is well formed. A
+malformed recurrence keeps its raw bytes and an explicit status.
 ## Deleted Items from the store, and reconciled folder counts (#604)
 
 Deleted Items is now the folder the message store names as its wastebasket, checked

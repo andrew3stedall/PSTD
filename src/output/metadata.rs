@@ -271,12 +271,17 @@ pub struct CalendarRecord {
     /// `PidLidGlobalObjectId` as uppercase hex.
     #[serde(default)]
     pub global_object_id: Option<String>,
-    /// `PidLidCleanGlobalObjectId` as uppercase hex; the series identity.
+    /// `PidLidCleanGlobalObjectId` as uppercase hex; the series identity, and
+    /// the UID when it is well formed and unique in the run.
     #[serde(default)]
     pub clean_global_object_id: Option<String>,
     /// Cancelled occurrence starts, UTC (iCalendar EXDATE).
     #[serde(default)]
     pub exception_dates: Vec<String>,
+    /// `exception_dates` as the series' local wall times, which a time in a
+    /// daylight-saving gap cannot be recovered from in UTC.
+    #[serde(skip)]
+    pub exception_dates_local: Vec<String>,
     /// Moved or changed occurrences, UTC.
     #[serde(default)]
     pub occurrences: Vec<crate::pst::appointment::CalendarOccurrence>,

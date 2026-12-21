@@ -958,6 +958,74 @@ pub(crate) mod tests {
         );
     }
 
+    /// The fixture's series with its two moved occurrences rewritten: the
+    /// first overrides its subject and location, and the extended data is
+    /// laid out for `writer_version`, optionally with a wrong start.
+    fn with_texts(writer_version: u32, change_highlight: bool, shifted: bool) -> Vec<u8> {
+        let good = hex(FIXTURE_RECUR);
+        let mut bytes = good[..92].to_vec();
+        bytes[78..82].copy_from_slice(&writer_version.to_le_bytes());
+        let ansi = |bytes: &mut Vec<u8>, text: &str| {
+            bytes.extend((text.len() as u16 + 1).to_le_bytes());
+            bytes.extend((text.len() as u16).to_le_bytes());
+            bytes.extend(text.as_bytes());
+        };
+        let wide = |bytes: &mut Vec<u8>, text: &str| {
+            bytes.extend((text.len() as u16).to_le_bytes());
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        };
+        // Start, end and original start of each, from the fixture.
+        let times = [&good[92..104], &good[106..118]];
+        bytes.extend(times[0]);
+        bytes.extend((ARO_SUBJECT | ARO_LOCATION).to_le_bytes());
+        ansi(&mut bytes, "Moved");
+        ansi(&mut bytes, "Room");
+        bytes.extend(times[1]);
+        bytes.extend(0u16.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes()); // ReservedBlock1
+        for (index, time) in times.iter().enumerate() {
+            if change_highlight {
+                bytes.extend(4u32.to_le_bytes());
+                bytes.extend(0u32.to_le_bytes());
+            }
+            bytes.extend(0u32.to_le_bytes()); // ReservedBlockEE1
+            if index == 0 {
+                let mut time = time.to_vec();
+                if shifted {
+                    time[0] = time[0].wrapping_add(1);
+                }
+                bytes.extend(time);
+                wide(&mut bytes, "Moved");
+                wide(&mut bytes, "Room");
+                bytes.extend(0u32.to_le_bytes()); // ReservedBlockEE2
+            }
+        }
+        bytes.extend(0u32.to_le_bytes()); // ReservedBlock2
+        bytes
+    }
+
+    #[test]
+    fn reads_overridden_text_for_each_writer_version() {
+        for (version, highlight) in [(0x3009, true), (0x3008, false)] {
+            let recurrence =
+                parse_appointment_recurrence(&with_texts(version, highlight, false)).unwrap();
+            let moved = &recurrence.exceptions[0];
+            assert_eq!(
+                (moved.subject.as_deref(), moved.location.as_deref()),
+                (Some("Moved"), Some("Room"))
+            );
+            assert_eq!(recurrence.exceptions[1].subject, None);
+        }
+        // ChangeHighlight is present exactly from writer version 0x3009.
+        assert!(parse_appointment_recurrence(&with_texts(0x3008, true, false)).is_err());
+        assert!(parse_appointment_recurrence(&with_texts(0x3009, false, false)).is_err());
+        // The extended data must name the same occurrence.
+        assert_eq!(
+            parse_appointment_recurrence(&with_texts(0x3009, true, true)).err(),
+            Some("extended_exception_mismatch")
+        );
+    }
+
     fn series(
         frequency: Frequency,
         pattern: Pattern,

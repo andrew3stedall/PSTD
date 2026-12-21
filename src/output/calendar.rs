@@ -23,7 +23,7 @@ pub fn build_calendar_records(
     {
         if let Some(goid) = appointments
             .get(&message.message_key)
-            .and_then(|fields| fields.clean_global_object_id.as_deref())
+            .and_then(|fields| fields.series_uid.as_deref())
         {
             *goid_counts.entry(goid).or_default() += 1;
         }
@@ -48,7 +48,7 @@ pub fn build_calendar_records(
                 .unwrap_or_default();
             // The series identity, when the store has one, is the UID.
             let uid = match fields
-                .and_then(|fields| fields.clean_global_object_id.clone())
+                .and_then(|fields| fields.series_uid.clone())
                 .filter(|goid| goid_counts.get(goid.as_str()) == Some(&1))
             {
                 Some(goid) => {
@@ -108,6 +108,9 @@ pub fn build_calendar_records(
                     .and_then(|fields| fields.clean_global_object_id.clone()),
                 exception_dates: fields
                     .map(|fields| fields.exception_dates.clone())
+                    .unwrap_or_default(),
+                exception_dates_local: fields
+                    .map(|fields| fields.exception_dates_local.clone())
                     .unwrap_or_default(),
                 occurrences: fields
                     .map(|fields| fields.occurrences.clone())
@@ -221,6 +224,25 @@ fn zoned(property: &str, utc: &str, zone: Option<&TimeZoneRule>) -> String {
     }
 }
 
+/// An instance's identity (EXDATE, RECURRENCE-ID): the series' own local
+/// wall time when known, so it matches the instance the rule generates even
+/// in a daylight-saving gap.
+fn instance(property: &str, utc: &str, local: Option<&str>, zone: Option<&TimeZoneRule>) -> String {
+    match (zone, local) {
+        (Some(zone), Some(local)) => {
+            format!("{property};TZID={}:{}\r\n", tzid(zone), escape_ical(local))
+        }
+        _ => zoned(property, utc, zone),
+    }
+}
+
+/// The VALARM for a reminder this many minutes before the start.
+fn valarm(minutes: u32) -> String {
+    format!(
+        "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nTRIGGER:-PT{minutes}M\r\nEND:VALARM\r\n"
+    )
+}
+
 /// RFC 5545 3.1: lines longer than 75 octets continue after CRLF and a space.
 fn fold(content: &str) -> String {
     let mut output = String::with_capacity(content.len());
@@ -298,8 +320,9 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
         if let Some(rule) = record.recurrence_rule.as_deref() {
             output.push_str(&format!("RRULE:{}\r\n", rule.replace(['\r', '\n'], "")));
         }
-        for date in &record.exception_dates {
-            output.push_str(&zoned("EXDATE", date, zone));
+        for (index, date) in record.exception_dates.iter().enumerate() {
+            let local = record.exception_dates_local.get(index).map(String::as_str);
+            output.push_str(&instance("EXDATE", date, local, zone));
         }
         for category in &record.categories {
             output.push_str(&format!("CATEGORIES:{}\r\n", escape_ical(category)));
@@ -319,9 +342,7 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
             escape_ical(&record.alarm_status),
         ));
         if let Some(minutes) = record.alarm_minutes_before {
-            output.push_str(&format!(
-                "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nTRIGGER:-PT{minutes}M\r\nEND:VALARM\r\n"
-            ));
+            output.push_str(&valarm(minutes));
         }
         output.push_str("END:VEVENT\r\n");
         // A moved or changed occurrence overrides one instance of the series.
@@ -330,7 +351,12 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
             output.push_str(&format!("UID:{}\r\n", escape_ical(&record.uid)));
             output.push_str("DTSTAMP:19700101T000000Z\r\n");
             output.push_str("X-PSTD-DTSTAMP-SYNTHETIC:TRUE\r\n");
-            output.push_str(&zoned("RECURRENCE-ID", &occurrence.original_start, zone));
+            output.push_str(&instance(
+                "RECURRENCE-ID",
+                &occurrence.original_start,
+                occurrence.original_start_local.as_deref(),
+                zone,
+            ));
             if let Some(summary) = occurrence.summary.as_deref().or(record.summary.as_deref()) {
                 output.push_str(&format!("SUMMARY:{}\r\n", escape_ical(summary)));
             }
@@ -344,7 +370,18 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
             {
                 output.push_str(&format!("LOCATION:{}\r\n", escape_ical(location)));
             }
+            // An override replaces the instance, so it repeats what the
+            // series gives it.
+            if occurrence.all_day == Some(true) {
+                output.push_str("X-MICROSOFT-CDO-ALLDAYEVENT:TRUE\r\n");
+            }
+            if let Some(busy) = occurrence.busy_status.as_deref().and_then(cdo_busy_status) {
+                output.push_str(&format!("X-MICROSOFT-CDO-BUSYSTATUS:{busy}\r\n"));
+            }
             output.push_str("X-PSTD-DERIVED:RECURRENCE-ID\\,DTSTART\\,DTEND\r\n");
+            if let Some(minutes) = occurrence.alarm_minutes_before {
+                output.push_str(&valarm(minutes));
+            }
             output.push_str("END:VEVENT\r\n");
         }
     }
@@ -477,15 +514,29 @@ mod tests {
             dtend: Some("20160706T010000Z".to_string()),
             recurrence_rule: Some("FREQ=WEEKLY;INTERVAL=1;BYDAY=TU;WKST=SU".to_string()),
             recurrence_time_zone: Some(pacific()),
-            exception_dates: vec!["20161214T013000Z".to_string()],
+            exception_dates: vec![
+                "20161214T013000Z".to_string(),
+                "20170312T103000Z".to_string(),
+            ],
+            // The second is 02:30 on the day clocks skip from 02:00 to 03:00.
+            exception_dates_local: vec![
+                "20161213T173000".to_string(),
+                "20170312T023000".to_string(),
+            ],
             occurrences: vec![CalendarOccurrence {
                 original_start: "20161108T013000Z".to_string(),
+                original_start_local: None,
                 start: "20161108T023000Z".to_string(),
                 end: "20161108T030000Z".to_string(),
                 summary: None,
                 location: None,
+                busy_status: Some("busy".to_string()),
+                all_day: Some(true),
+                alarm_minutes_before: Some(10),
             }],
             clean_global_object_id: Some("0400AB".to_string()),
+            series_uid: Some("0400AB".to_string()),
+            alarm_minutes_before: Some(15),
             busy_status: Some("out_of_office".to_string()),
             location: Some("x".repeat(100)),
             ..AppointmentFields::default()
@@ -509,10 +560,18 @@ mod tests {
         assert!(ics.contains(&format!("\r\nDTEND;TZID={tzid}:20160705T180000\r\n")));
         // A winter date keeps the series' local time, not the summer UTC time.
         assert!(ics.contains(&format!("\r\nEXDATE;TZID={tzid}:20161213T173000\r\n")));
+        // An instance in the daylight-saving gap keeps its own wall time.
+        assert!(ics.contains(&format!("\r\nEXDATE;TZID={tzid}:20170312T023000\r\n")));
         assert!(ics.contains(&format!(
             "\r\nRECURRENCE-ID;TZID={tzid}:20161107T173000\r\n"
         )));
         assert!(ics.contains("\r\nX-MICROSOFT-CDO-BUSYSTATUS:OOF\r\n"));
+        // The override carries its own busy status, all-day flag and alarm.
+        let (master, overrides) = ics.split_once("END:VEVENT").unwrap();
+        assert!(master.contains("TRIGGER:-PT15M"));
+        assert!(overrides.contains("\r\nX-MICROSOFT-CDO-BUSYSTATUS:BUSY\r\n"));
+        assert!(overrides.contains("\r\nX-MICROSOFT-CDO-ALLDAYEVENT:TRUE\r\n"));
+        assert!(overrides.contains("TRIGGER:-PT10M"));
         assert!(ics.split("\r\n").all(|line| line.len() <= 75));
         assert!(ics.contains("\r\n x"));
         assert_eq!(records[0].uid, "0400AB");
@@ -531,6 +590,19 @@ mod tests {
         assert!(records.iter().all(|record| record.uid != "0400AB"
             && record.clean_global_object_id.as_deref() == Some("0400AB")
             && !record.field_sources.contains_key("uid")));
+    }
+
+    #[test]
+    fn a_malformed_series_identity_is_not_a_uid() {
+        let mut fields = evening_series();
+        fields.series_uid = None;
+        let records = build_calendar_records(
+            &[appointment()],
+            &HashMap::from([("msg-appointment".to_string(), fields)]),
+        );
+        assert_ne!(records[0].uid, "0400AB");
+        assert_eq!(records[0].clean_global_object_id.as_deref(), Some("0400AB"));
+        assert!(!records[0].field_sources.contains_key("uid"));
     }
 
     #[test]
