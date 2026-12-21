@@ -1,20 +1,24 @@
 # Plan: split the search index over several services
 
-Status: proposed, not implemented. It covers serving one corpus from N `mail-index` services
-on Snowpark Container Services (SPCS), each with its own part of the index and its own block
+Status: not needed for the current target. Step 1 showed that one node meets it, see
+[45M messages on one node](search-index-45m-spcs.md). The split remains the fallback.
+It covers serving one corpus from N `mail-index` services on Snowpark Container Services (SPCS), each with its own part of the index and its own block
 volume, behind one router that returns the same pages a single index would.
 
 ## Target and recommendation
 
 Target, set on 21 December 2026: 45M messages, a peak of 50 requests/s, every search answered within
-one second in total. Average load is about 50 requests an hour, on weekdays in business hours only. Search may be briefly unavailable while a part restarts, so a second copy is
-not needed.
+one second in total. Average load is about 50 requests an hour, on weekdays in business hours only.
+Search may be briefly unavailable while a part restarts, so a second copy is not needed.
 
-**Test one large node before building the split.** One HIGHMEM_X64_M node has enough memory for
-the whole 45M index and costs the same as the four HIGHMEM_X64_S nodes a split would need. The
-split is the fallback if one node misses the target. The index must be read into memory before
-the service reports ready: cold queries already reached 1.05 s at 1M messages on the fastest
-volume tested.
+**Use one HIGHMEM_X64_M node.** With the 45M index in its memory it answered every search within
+0.81 s at 50, 100 and 200 requests/s, and it costs the same as the four HIGHMEM_X64_S nodes a split
+would need. Three things follow from the test:
+
+* Run `serve` with `--read-budget-mib 1024`. The default of 128 rejects some phrase searches.
+* Read the index into memory before accepting searches. That takes most of a 4.5 minute start.
+* Consider the split again if the corpus grows more than about 10%, because the node's memory is
+  then full.
 
 ## Decision summary if the split is needed
 
@@ -73,18 +77,18 @@ three block volumes per service and 100 per account.
 Monthly US dollars for 730 hours at this account's rate of $2.75 per credit (Standard edition,
 AWS Sydney, from `RATE_SHEET_DAILY`). Node, volume and transfer prices are from the
 [Snowflake Service Consumption Table of 21 January 2026](https://assets.applytosupply.digitalmarketplace.service.gov.uk/g-cloud-15/documents/92783/850515561979997-pricing-document-2026-01-28-1545.pdf).
-These are list-price estimates; no 45M service has been run.
+These are list-price estimates.
 
 | Item | One large node | Four splits |
 |---|---:|---:|
 | Search nodes | 1.11 credits/h: 2,228 | 4 x 0.28 credits/h: 2,248 |
 | Router node, CPU_X64_XS | none | 120 |
-| Block volumes, 4,000 IOPS and 1,000 MiB/s each | 300 GiB: 101 | 4 x 75 GiB: 316 |
+| Block volumes: 5,000 IOPS and 1,200 MiB/s for one node, 4,000 and 1,000 for each split | 300 GiB: 116 | 4 x 75 GiB: 316 |
 | Index packs in the stage, 208 GB | 5 | 5 |
-| Total | about 2,335 | about 2,690 |
+| Total | about 2,350 | about 2,690 |
 
-* The volume price assumes that all provisioned IOPS and throughput are billed. The price table
-  does not say whether the default 3,000 IOPS and 125 MiB/s are included.
+* The volume price assumes that all provisioned IOPS and throughput are billed. The account's
+  usage lists only "additional IOPS", so the default 3,000 may be free and the real price lower.
 * Responses averaged 8.6 KB over the test queries, so transfer cost is negligible at 50 requests an
   hour, even at the $140/TB internet rate.
 * Enterprise edition in Sydney is $4.05 per credit, which makes the large node $3,282.
@@ -98,7 +102,7 @@ $760 in total. The index would not fit in memory, so meeting one second would fi
 ### Running in business hours only
 
 At 10 hours on weekdays, about 217 hours a month, the large node costs $661. With its volume and
-stage storage the total is about $767. Volumes are billed while the service is suspended.
+stage storage the total is about $782. Volumes are billed while the service is suspended.
 
 * **Use a schedule, not an idle timer.** A Snowflake task can resume the service before the day
   starts and suspend it afterwards. At 50 requests an hour spread evenly, a gap of 10 minutes
@@ -107,13 +111,8 @@ stage storage the total is about $767. Volumes are billed while the service is s
   and counts only service-function queries, not requests to an endpoint. A service used through
   an endpoint would look idle. An idle timer would have to be driven by the service's own request
   counter.
-* **Estimated start, about 4 to 6 minutes.** Nodes took roughly 1 to 3 minutes to start in the
-  volume tests (CPU_X64_M). Reading 194 GiB into memory would take 3.3 minutes at 1,000 MiB/s, or
-  about 2 at the 1,638 MiB/s measured on the fastest volume. Copying from the stage instead
-  would take about 9.4 minutes at the measured 350 MiB/s.
-* **Searches could be answered while loading,** but slower than the one-second target.
-
-Step 1 should measure this start time.
+* **A start takes about 4.5 minutes,** measured twice, so schedule it at least 10 minutes early.
+* **Searches during a start are too slow to accept.** Some took more than a minute.
 
 ## Design
 
@@ -201,14 +200,14 @@ load test work unchanged.
 
 | Step | Work | Done when |
 |---|---|---|
-| 1 | Load-test one service at 45M messages on HIGHMEM_X64_M, with the index read into memory first. Generate and build the corpus on SPCS | It answers 50 requests/s with a maximum under one second, its start time from suspended is known, and the plan stops here, or there is a measured reason to split |
+| 1, done | Load-test one service at 45M messages on HIGHMEM_X64_M, with the index read into memory first. Generate and build the corpus on SPCS | It answers 50 requests/s with a maximum under one second, its start time from suspended is known, and the plan stops here, or there is a measured reason to split |
 | 2 | Split the export, build per split, write the release file | 380 queries and the 60,000-change delta merge to the reference digests |
 | 3 | Make the four `serve` changes | Existing acceptance tests pass, plus a test per change |
 | 4 | Build `mail-index route` | Paging equals the single index, and killing or stalling a split gives an error, never a short page |
 | 5 | Deploy four splits and a router on SPCS | Load test against one service and against four replicas, same nodes and corpus |
 | 6 | Publish a delta under load | No failed or mixed-version responses during the switch |
 
-Step 1 could show that the split is unnecessary. Steps 2 to 4 need no
+Step 1 showed that the split is unnecessary for the current target. Steps 2 to 4 need no
 Snowflake compute beyond the export.
 
 ## Risks

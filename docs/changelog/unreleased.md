@@ -2,6 +2,14 @@
 
 _Last reviewed: 15 December 2026._
 
+## 45M messages searched on one Snowflake node
+
+One 240 GiB node on Snowpark Container Services answered all 18,078 test searches over a
+45M-message index correctly and within 0.81 s, at 50 to 200 requests/s. `mail-index serve` gained
+`--read-budget-mib` (default 128, as before), because some phrase searches need up to 260 MiB at this
+size and were refused. Starting from suspended takes about 4.5 minutes. See
+[45M messages on one node](../operations/search-index-45m-spcs.md).
+
 ## Block volume settings measured, and a plan to split the search index
 
 On Snowpark Container Services, raising a 20 GiB block volume from the default 3,000 to 10,000
