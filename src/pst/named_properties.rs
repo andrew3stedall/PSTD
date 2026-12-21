@@ -19,7 +19,6 @@ use crate::pst::bbt::BbtIndex;
 use crate::pst::limits::ParserLimits;
 use crate::pst::mapi_types::guid_string;
 use crate::pst::nbt::NbtIndex;
-use crate::pst::primitives::NodeId;
 use crate::pst::property_context::{PropertyContext, UNRESOLVED_REFERENCE_STATUS};
 use crate::pst::reader::PstByteReader;
 
@@ -29,8 +28,6 @@ const PID_TAG_NAMEID_STREAM_ENTRY: u32 = 0x0003_0102;
 const PID_TAG_NAMEID_STREAM_STRING: u32 = 0x0004_0102;
 const PTYP_BINARY: u32 = 0x0102;
 const PID_TAG_NAMEID_BUCKET_COUNT: u32 = 0x0001_0003;
-const HEAP_CLIENT_PROPERTY_CONTEXT: u8 = 0xbc;
-const BTH_HEADER_TYPE: u8 = 0xb5;
 
 const FIRST_NAMED_PROPERTY_ID: u32 = 0x8000;
 /// Local IDs run from 0x8000 to 0xfffe, so no map holds more entries.
@@ -174,50 +171,18 @@ impl NameToIdMap {
         nbt: &NbtIndex,
         limits: ParserLimits,
     ) -> Self {
-        let Some(entry) = nbt.lookup(NodeId(NID_NAME_TO_ID_MAP)) else {
-            return Self::absent();
-        };
-        // Two map nodes would leave the choice of map to NBT order.
-        if nbt
-            .entries
-            .iter()
-            .filter(|candidate| candidate.node_id.0 == NID_NAME_TO_ID_MAP)
-            .count()
-            > 1
-        {
-            return Self::malformed("duplicate_map_nodes");
-        }
-        match crate::pst::node_payload::load_node_property_context(reader, bbt, entry, limits) {
-            // A repeated or unreadable key would let one declaration of a
-            // stream silently replace another.
-            Ok(loaded)
-                if loaded.property_report.bth_entry_count
-                    != loaded.property_report.parsed_property_count =>
-            {
-                Self::malformed("property_context_keys_not_unique")
-            }
-            // Only a heap read at the block start, or through its data tree,
-            // is trusted. An unreadable data tree yields an empty context that
-            // must not look like an empty map, and a heap found by probing
-            // later offsets is not structural evidence.
-            Ok(loaded) => {
-                match loaded
-                    .report
-                    .status
-                    .split_once("traversal=")
-                    .map(|(_, t)| t)
-                {
-                    // The data-tree reader already requires the PC heap
-                    // signature and the 2-byte key, 6-byte value layout.
-                    Some(t) if t.starts_with("heap_bth_property_context_data_tree") => {}
-                    Some("heap_bth_property_context")
-                        if is_property_context_heap(&loaded.payload.bytes) => {}
-                    _ => return Self::malformed("property_context_traversal_unstructured"),
-                }
-                // The parsed context, without the synthetic traversal row.
-                Self::from_property_context(&loaded.property_report.context)
-            }
-            Err(_) => Self::malformed("property_context_unreadable"),
+        match crate::pst::node_payload::load_structured_property_context(
+            reader,
+            bbt,
+            nbt,
+            NID_NAME_TO_ID_MAP,
+            limits,
+        ) {
+            Ok(Some(context)) => Self::from_property_context(&context),
+            Ok(None) => Self::absent(),
+            // Two map nodes would leave the choice of map to NBT order.
+            Err("duplicate_nodes") => Self::malformed("duplicate_map_nodes"),
+            Err(reason) => Self::malformed(reason),
         }
     }
 
@@ -425,56 +390,6 @@ impl NameToIdMap {
     pub fn is_named_property_id(property_id: u16) -> bool {
         u32::from(property_id) >= FIRST_NAMED_PROPERTY_ID
     }
-}
-
-/// A single-block heap at the block start whose client is a property context
-/// and whose BTH has the PC layout: 2-byte keys, 6-byte values ([MS-PST]
-/// 2.3.3), with every BTH node a whole number of records. A generic BTH must
-/// not be read as the map, and the shared reader would drop a partial record.
-fn is_property_context_heap(block: &[u8]) -> bool {
-    let Ok(heap) = crate::pst::heap::HeapOnNode::parse(block, 0) else {
-        return false;
-    };
-    // Every reference must be a heap ID: hidType 0 ([MS-PST] 2.3.1.1). The
-    // shared reader ignores those bits, so 0x42 would read allocation 2.
-    let is_hid = |hid: u32| hid & 0x1f == 0;
-    if heap.header.client_signature != HEAP_CLIENT_PROPERTY_CONTEXT
-        || !is_hid(heap.header.user_root)
-    {
-        return false;
-    }
-    let Ok(header) = heap.allocation_by_hid(block, heap.header.user_root, 0) else {
-        return false;
-    };
-    let Some(&[BTH_HEADER_TYPE, 2, 6, levels, a, b, c, d]) = header.get(0..8) else {
-        return false;
-    };
-    // Each allocation is visited at most once per level, which bounds the walk.
-    let mut budget = usize::from(heap.header.allocation_count) * (usize::from(levels) + 1);
-    let mut nodes = vec![(u32::from_le_bytes([a, b, c, d]), levels)];
-    while let Some((hid, level)) = nodes.pop() {
-        if hid == 0 && level == levels {
-            continue; // an empty BTH has no root
-        }
-        let Some(rest) = budget.checked_sub(1).filter(|_| is_hid(hid)) else {
-            return false;
-        };
-        budget = rest;
-        let Ok(node) = heap.allocation_by_hid(block, hid, 0) else {
-            return false;
-        };
-        let record = if level == 0 { 8 } else { 6 };
-        if !node.len().is_multiple_of(record) {
-            return false;
-        }
-        if level > 0 {
-            for entry in node.as_chunks::<6>().0 {
-                let child = u32::from_le_bytes([entry[2], entry[3], entry[4], entry[5]]);
-                nodes.push((child, level - 1));
-            }
-        }
-    }
-    true
 }
 
 /// The longest name, in UTF-16 bytes, that a NAMEID may carry. MS-OXPROPS
@@ -932,53 +847,6 @@ pub(crate) mod tests {
             .raw = vec![0; 4];
         let zero = NameToIdMap::from_property_context(&zero);
         assert!(zero.status.contains("bucket_count_zero"));
-    }
-
-    #[test]
-    fn only_a_property_context_heap_layout_is_read_as_the_map() {
-        // A heap with one allocation holding a BTH header, then a root.
-        let heap = |client: u8, key: u8, value: u8| {
-            let mut block = vec![0u8; 12];
-            block[2] = 0xec;
-            block[3] = client;
-            block[4..8].copy_from_slice(&0x20u32.to_le_bytes());
-            block.extend([BTH_HEADER_TYPE, key, value, 0, 0, 0, 0, 0]);
-            let map_offset = block.len() as u16;
-            block[0..2].copy_from_slice(&map_offset.to_le_bytes());
-            block.extend(1u16.to_le_bytes()); // one allocation
-            block.extend(0u16.to_le_bytes());
-            block.extend(12u16.to_le_bytes()); // allocation 1 starts at 12
-            block.extend(20u16.to_le_bytes()); // and ends at 20
-            block
-        };
-        assert!(is_property_context_heap(&heap(0xbc, 2, 6)));
-        // A leaf that is not a whole number of 8-byte records.
-        let mut partial = heap(0xbc, 2, 6);
-        partial[16..20].copy_from_slice(&0x40u32.to_le_bytes()); // root hid 0x40
-        let map_offset = u16::from_le_bytes([partial[0], partial[1]]) as usize;
-        partial.truncate(map_offset);
-        partial.extend([0u8; 7]); // allocation 2: seven bytes
-        let map_offset = partial.len() as u16;
-        partial[0..2].copy_from_slice(&map_offset.to_le_bytes());
-        partial.extend(2u16.to_le_bytes());
-        partial.extend(0u16.to_le_bytes());
-        partial.extend(12u16.to_le_bytes());
-        partial.extend(20u16.to_le_bytes());
-        partial.extend(27u16.to_le_bytes());
-        assert!(!is_property_context_heap(&partial));
-        partial.splice(26..26, [0u8]); // eight bytes: one whole record
-        let map_offset = u16::from_le_bytes([partial[0], partial[1]]) + 1;
-        partial[0..2].copy_from_slice(&map_offset.to_le_bytes());
-        let last = partial.len() - 2;
-        partial[last..].copy_from_slice(&28u16.to_le_bytes());
-        assert!(is_property_context_heap(&partial));
-        assert!(!is_property_context_heap(&heap(0xb5, 2, 6)));
-        assert!(!is_property_context_heap(&heap(0xbc, 4, 6)));
-        assert!(!is_property_context_heap(&[0; 8]));
-        // A root reference with non-zero type bits is not a heap ID.
-        let mut typed = partial.clone();
-        typed[16..20].copy_from_slice(&0x42u32.to_le_bytes());
-        assert!(!is_property_context_heap(&typed));
     }
 
     fn context(values: &[(u32, &[u8], &str)]) -> PropertyContext {
