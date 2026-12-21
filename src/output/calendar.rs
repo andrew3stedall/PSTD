@@ -562,7 +562,7 @@ mod tests {
         series.dtstart = Some("20170312T103000Z".to_string());
         series.dtend = Some("20170312T110000Z".to_string());
         series.dtstart_local = Some("20170312T023000".to_string());
-        series.dtend_local = Some("20170312T030000".to_string());
+        series.dtend_local = Some("20170312T040000".to_string());
         let fields = HashMap::from([("msg-appointment".to_string(), series)]);
         let ics = serialize_icalendar(&build_calendar_records(&[appointment()], &fields));
         assert!(ics.contains(":20170312T023000\r\nDTEND;TZID="));

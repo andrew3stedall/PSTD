@@ -304,8 +304,9 @@ one property, or `derived:<properties>`, a value computed from them:
 | `occurrences` | derived UTC original start, start and end of moved or changed occurrences, with their subject, location, `busy_status`, `all_day` and `alarm_minutes_before`. `busy_status`, `all_day` and `alarm_minutes_before` are the series' own unless the occurrence overrides them, and an occurrence that turns its reminder off has no alarm; `summary` and `location` are null unless the occurrence overrides them (the iCalendar override `VEVENT` then repeats the series' own) |
 
 A recurrence pattern is in the appointment's local time, so `recurrence_rule` is
-evaluated in `recurrence_time_zone` from `dtstart` converted to that zone's local
-time, never in UTC. A rule is derived only with a readable `PidLidTimeZoneStruct`
+evaluated in `recurrence_time_zone` from the pattern's own local start time, never
+in UTC; that is `dtstart` converted to the zone's local time, except for a start
+inside a daylight-saving gap, which only the iCalendar output shows as written. A rule is derived only with a readable `PidLidTimeZoneStruct`
 and only when the pattern's first occurrence is `dtstart` and ends at `dtend`, and
 the pattern's start date is itself an occurrence of the pattern; otherwise no rule,
 cancelled dates or occurrences are written, and the counts stay in
@@ -323,18 +324,19 @@ a shorter month, as in Outlook. Status fields say what was decoded:
   `exceptions_decoded; cancelled=…; modified=…`,
   `exceptions_not_converted; reason=recurrence_rule_not_derived; …`,
   `exceptions_malformed; reason=…` or `exceptions_unavailable`;
-- `alarm_status`: `alarm_decoded` (`; delta=default` for the default value), `alarm_not_set`, `alarm_set_delta_unavailable`
+- `alarm_status`: `alarm_decoded` (`; delta=default` for the default value), `alarm_not_set`,
+  `alarm_set_delta_unavailable`, `alarm_set_delta_malformed` (a stored delta out of range)
   or `alarm_unavailable` (with `; reason=name_to_id_map_unavailable` without the map).
 
 A pattern is rejected as malformed when a value is outside its [MS-OXOCAL] range:
 a zero occurrence count, a series or instance date that is not a midnight, an end
-date before the start date, a start offset
-past the day or an end before the start, an exception ending before it starts,
-or a moved occurrence that does not name a deleted instance at the series' start
-time and start on a modified date (or names the same instance as another), an
-override flag [MS-OXOCAL] does not define, a sliding pattern, a repeated deleted
-date. A series whose exceptions cannot be placed,
-including an occurrence with an unknown busy status or reminder delta, gets no rule.
+date before the start date, a start offset past the day or an end before the start,
+an exception ending before it starts, a moved occurrence that does not name a
+deleted instance at the series' start time and start on a modified date (or names
+the same instance as another), an override flag [MS-OXOCAL] does not define, a
+sliding pattern, or a repeated deleted date. A series whose exceptions cannot be
+placed, including an occurrence with an unknown busy status or reminder delta, gets
+no rule.
 A time-zone struct needs UTC offsets under 24 hours, its repeated years to agree,
 and transitions at a whole minute. A transition at 23:59:59.999, which some Windows
 zones use, is valid but has no whole-minute rule, so its series gets no rule and

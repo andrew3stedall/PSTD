@@ -198,6 +198,10 @@ fn reminder_minutes(delta: u32) -> Option<(u32, bool)> {
     }
 }
 
+const RULE_EXCEPTIONS_MALFORMED: &str = "recurrence_rule_not_derived; reason=exceptions_malformed";
+const EXCEPTIONS_NOT_CONVERTED: &str =
+    "exceptions_not_converted; reason=recurrence_rule_not_derived";
+
 /// The `PidLidGlobalObjectId` byte array id ([MS-OXOCAL] 2.2.1.27).
 const GOID_ARRAY_ID: [u8; 16] = [
     0x04, 0x00, 0x00, 0x00, 0x82, 0x00, 0xe0, 0x00, 0x74, 0xc5, 0xb7, 0x10, 0x1a, 0x82, 0xe0, 0x08,
@@ -281,8 +285,8 @@ pub fn appointment_fields(
 
     // The series' delta also applies to an occurrence that sets its own
     // reminder without its own delta.
-    let series_delta =
-        integer(context, names, REMINDER_DELTA).and_then(|delta| reminder_minutes(delta as u32));
+    let stored_delta = integer(context, names, REMINDER_DELTA);
+    let series_delta = stored_delta.and_then(|delta| reminder_minutes(delta as u32));
     let series_reminder_set = boolean(context, names, REMINDER_SET);
     let (alarm_minutes_before, alarm_status) = match series_reminder_set {
         None if !names.is_loaded() => (
@@ -309,7 +313,8 @@ pub fn appointment_fields(
                 };
                 (Some(minutes), status.to_string())
             }
-            _ => (None, "alarm_set_delta_unavailable".to_string()),
+            None if stored_delta.is_some() => (None, "alarm_set_delta_malformed".to_string()),
+            None => (None, "alarm_set_delta_unavailable".to_string()),
         },
     };
 
@@ -382,8 +387,7 @@ pub fn appointment_fields(
                 });
                 match derived {
                     Ok((rule, zone)) => {
-                        let exception_status =
-                        instances(
+                        let exception_status = instances(
                             &recurrence,
                             &zone,
                             (series_reminder_set, series_delta),
@@ -393,10 +397,7 @@ pub fn appointment_fields(
                         // A series whose exceptions cannot be placed is not
                         // written at all, rather than without them.
                         if exception_status.starts_with("exceptions_malformed") {
-                            (
-                                "recurrence_rule_not_derived; reason=exceptions_malformed".to_string(),
-                                exception_status,
-                            )
+                            (RULE_EXCEPTIONS_MALFORMED.to_string(), exception_status)
                         } else {
                             let local = |offset: u32| {
                                 recurrence
@@ -410,10 +411,8 @@ pub fn appointment_fields(
                             fields.dtend_local = local(recurrence.end_time_offset);
                             fields.recurrence_rule = Some(rule);
                             fields.recurrence_time_zone = Some(zone);
-                            source(
-                                "recurrence_rule",
-                                format!("derived:{}+{}+{}", RECUR.name, ZONE.name, START_WHOLE.name),
-                            );
+                            let origin = [RECUR.name, ZONE.name, START_WHOLE.name].join("+");
+                            source("recurrence_rule", format!("derived:{origin}"));
                             source("recurrence_time_zone", from(ZONE));
                             ("recurrence_decoded".to_string(), exception_status)
                         }
@@ -421,7 +420,7 @@ pub fn appointment_fields(
                     Err(reason) => (
                         format!("recurrence_rule_not_derived; reason={reason}{zone_note}"),
                         format!(
-                            "exceptions_not_converted; reason=recurrence_rule_not_derived; deleted={}; modified={}",
+                            "{EXCEPTIONS_NOT_CONVERTED}; deleted={}; modified={}",
                             recurrence.pattern.deleted_instance_dates.len(),
                             recurrence.exceptions.len()
                         ),
@@ -741,6 +740,12 @@ mod tests {
             malformed_zone.recurrence_status,
             "recurrence_rule_not_derived; reason=rule_needs_time_zone; time_zone=malformed"
         );
+        let mut end_of_day = hex(FIXTURE_ZONE);
+        end_of_day[22..30].copy_from_slice(&[23, 0, 59, 0, 59, 0, 0xe7, 0x03]);
+        assert_eq!(
+            series(hex(FIXTURE_RECUR), Some(end_of_day)).recurrence_status,
+            "recurrence_rule_not_derived; reason=rule_needs_time_zone; time_zone=end_of_day_transition"
+        );
     }
 
     #[test]
@@ -819,6 +824,21 @@ mod tests {
         assert_eq!(
             fields.field_sources["alarm_minutes_before"],
             "derived:PidLidReminderSet+PidLidReminderDelta+default_sentinel"
+        );
+    }
+
+    #[test]
+    fn a_series_delta_out_of_range_is_malformed() {
+        let fields = series_with(hex(FIXTURE_RECUR), Some(hex(FIXTURE_ZONE)), |values| {
+            set(
+                values,
+                REMINDER_DELTA,
+                0x8000_0000u32.to_le_bytes().to_vec(),
+            )
+        });
+        assert_eq!(
+            (fields.alarm_minutes_before, fields.alarm_status.as_str()),
+            (None, "alarm_set_delta_malformed")
         );
     }
 

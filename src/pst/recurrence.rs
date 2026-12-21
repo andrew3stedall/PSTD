@@ -508,8 +508,16 @@ pub fn parse_time_zone_struct(bytes: &[u8]) -> Result<TimeZoneRule, &'static str
     }
     // lBias, lStandardBias, lDaylightBias, wStandardYear, stStandardDate,
     // wDaylightYear, stDaylightDate.
-    let standard = transition(&bytes[14..30])?;
-    let daylight = transition(&bytes[32..48])?;
+    // A malformed transition, or a missing one, outranks an end-of-day one in
+    // the other.
+    let (standard, daylight) = match (transition(&bytes[14..30]), transition(&bytes[32..48])) {
+        (Ok(standard), Ok(daylight)) => (standard, daylight),
+        (Err(reason), _) | (_, Err(reason)) if reason != TIME_ZONE_END_OF_DAY => {
+            return Err(reason)
+        }
+        (Ok(None), _) | (_, Ok(None)) => return Err("time_zone_half_rule"),
+        _ => return Err(TIME_ZONE_END_OF_DAY),
+    };
     if standard.is_some() != daylight.is_some() {
         return Err("time_zone_half_rule");
     }
@@ -1249,6 +1257,13 @@ pub(crate) mod tests {
             parse_time_zone_struct(&end_of_day),
             Err(TIME_ZONE_END_OF_DAY)
         );
+        // A malformed daylight transition is reported over it.
+        let mut both = end_of_day.clone();
+        both[44] = 60; // stDaylightDate.wSecond
+        assert_eq!(parse_time_zone_struct(&both), Err("time_zone_transition"));
+        both[34] = 0; // no daylight transition at all
+        both[44] = 0;
+        assert_eq!(parse_time_zone_struct(&both), Err("time_zone_half_rule"));
         end_of_day[28] = 0xe6; // 998 milliseconds
         assert_eq!(
             parse_time_zone_struct(&end_of_day),
