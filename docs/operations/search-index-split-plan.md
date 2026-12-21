@@ -1,7 +1,7 @@
 # Plan: split the search index over several services
 
-Status: not needed for the current target. Step 1 showed that one node meets it, see
-[45M messages on one node](search-index-45m-spcs.md). The split remains the fallback.
+Status: not needed for the current target. One small node meets it from disk, see
+[45M messages from disk](search-index-45m-disk.md). The split remains the fallback.
 It covers serving one corpus from N `mail-index` services on Snowpark Container Services (SPCS), each with its own part of the index and its own block
 volume, behind one router that returns the same pages a single index would.
 
@@ -11,14 +11,14 @@ Target, set on 21 December 2026: 45M messages, a peak of 50 requests/s, every se
 one second in total. Average load is about 50 requests an hour, on weekdays in business hours only.
 Search may be briefly unavailable while a part restarts, so a second copy is not needed.
 
-**Use one HIGHMEM_X64_M node.** With the 45M index in its memory it answered every search within
-0.81 s at 50, 100 and 200 requests/s, and it costs the same as the four HIGHMEM_X64_S nodes a split
-would need. Three things follow from the test:
+**Use one HIGHMEM_X64_S node (6 vCPU, 58 GiB) with the index on a block volume.** It answered every
+search within 0.44 s at 50 requests/s. It costs about $309 to $439 a month in business hours, against
+$782 for a node that holds the whole index in memory.
 
-* Run `serve` with `--read-budget-mib 1024`. The default of 128 rejects some phrase searches.
-* Read the index into memory before accepting searches. That takes most of a 4.5 minute start.
-* Consider the split again if the corpus grows more than about 10%, because the node's memory is
-  then full.
+* Run `serve` with `--read-budget-mib 1024 --preload-mib 32000`, and send about 5 searches that visit
+  every part before accepting requests.
+* 10,000 IOPS are enough for 50 requests/s. Choose 30,000 for room up to about 100.
+* A start from suspended takes about 2.5 minutes.
 
 ## Decision summary if the split is needed
 
@@ -95,9 +95,8 @@ These are list-price estimates.
 * Not included: warehouse time for exports, builds, the source tables, and the gateway if it
   needs its own node.
 
-A cheaper option at 730 hours is one HIGHMEM_X64_S node ($562) with a 300 GiB, 20,000 IOPS volume ($197), about
-$760 in total. The index would not fit in memory, so meeting one second would first need
-`mail-index` to issue a query's reads in parallel. That is untested.
+The recommended HIGHMEM_X64_S node with the index on disk was tested later. It is cheaper than both, see
+[its cost](search-index-45m-disk.md#cost).
 
 ### Running in business hours only
 
@@ -111,7 +110,8 @@ stage storage the total is about $782. Volumes are billed while the service is s
   and counts only service-function queries, not requests to an endpoint. A service used through
   an endpoint would look idle. An idle timer would have to be driven by the service's own request
   counter.
-* **A start takes about 4.5 minutes,** measured twice, so schedule it at least 10 minutes early.
+* **A start takes about 4.5 minutes** on the large node and 2.5 on the recommended one, each measured twice,
+  so schedule it at least 10 minutes early.
 * **Searches during a start are too slow to accept.** Some took more than a minute.
 
 ## Design
@@ -216,5 +216,4 @@ Snowflake compute beyond the export.
 * **One lost split stops search.** That follows from never returning partial results. A second
   copy of each split fixes it at twice the cost. The target accepts this.
 * **Cost is estimated.** Nodes stay up while search is available. Record credits in steps 1 and 5.
-* **The gateway is not sized for the target.** It handles one request at a time and refuses more
-  than 30 requests/s by default. It needs to serve requests in parallel, whether or not the index is split.
+* **The gateway must keep up.** #704 makes it answer requests in parallel, up to 100 a second.

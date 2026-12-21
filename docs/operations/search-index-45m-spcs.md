@@ -4,6 +4,9 @@ This page records step 1 of the [split plan](search-index-split-plan.md): one `m
 45M synthetic messages on one HIGHMEM_X64_M node (28 vCPU, 240 GiB), measured on 21 December 2026
 in AWS Sydney.
 
+A small node now does better [from disk](search-index-45m-disk.md). This test also ran before two
+fixes: with 9,000 parts, each `no_phrase` search reopened most of them, which made it slower.
+
 ## Result
 
 With the whole index in memory, every search finished within one second at 50, 100 and 200
@@ -57,7 +60,7 @@ leaves little room to grow or to hold two generations during an update.
 | List and check all 45,000,000 messages | 18 s |
 
 The index is 207,862,565,136 bytes, manifest `ef3be79d…2dfa3`. The hits of the 380 queries have the
-digest `218e5580…320a9`. The build ran once, so its determinism at this size was not checked. Every
+digest `218e5580…320a9`. A second build gave the same digests. Every
 measured search was compared with `mail-index query` on the same index.
 
 ## Method

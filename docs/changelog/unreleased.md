@@ -10,6 +10,9 @@ sections before it accepts searches. On a Snowflake node with 6 vCPU and 58 GiB,
 index (208 GB) on a block volume went from most searches over one second at 50 searches/s to all
 within 0.41 s. See [search service load](../operations/search-service-load.md#less-to-read-from-disk-702).
 
+The recommended node costs about $309 to $439 a month in business hours, against $782 for one that holds
+the index in memory. See [45M messages from disk](../operations/search-index-45m-disk.md).
+
 ## 45M messages searched on one Snowflake node
 
 One 240 GiB node on Snowpark Container Services answered all 18,078 test searches over a
