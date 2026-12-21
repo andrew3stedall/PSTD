@@ -1,6 +1,7 @@
 //! Synthetic mail for benchmarks. Not a model of any real mailbox.
 //! `gen_corpus bootstrap OUT SHARDS DOCS_PER_SHARD`
-//! `gen_corpus delta OUT BASE_DOCS CHANGES PARENT_SHA`
+//! `gen_corpus delta OUT BASE_DOCS CHANGES PARENT_SHA [UNDATED]` leaves the last UNDATED new
+//! messages without a sent time
 //! `gen_corpus crowd OUT DOCS` gives short messages with 60 recipients
 //!
 //! Per message on average: about 1,300 words over body and attachment text, 0.6
@@ -161,6 +162,7 @@ fn message(
     id: usize,
     seq: i64,
     delete: bool,
+    undated: bool,
     old: &mut Vec<String>,
 ) -> Result<()> {
     let mut rng = Rng::new((id as u64) << 8 | seq as u64);
@@ -187,7 +189,10 @@ fn message(
         if delete { "DELETE" } else { "UPSERT" }.into(),
         format!("{:016x}", rng.next()).into(),
         format!("scope-{}", id % 5).into(),
-        (1_700_000_000_000_000 - id as i64 * STEP).into(),
+        match undated {
+            true => Cell::Null,
+            false => (1_700_000_000_000_000 - id as i64 * STEP).into(),
+        },
         text(rng, subject_words, accents).into(),
         (people as i64).into(),
         (files as i64).into(),
@@ -263,7 +268,7 @@ fn rng_len(id: usize, seq: i64) -> usize {
         .clamp(1, 40_000)
 }
 
-fn shard(out: &Path, n: usize, work: &[(usize, i64, bool)]) -> Result<serde_json::Value> {
+fn shard(out: &Path, n: usize, work: &[(usize, i64, bool, bool)]) -> Result<serde_json::Value> {
     fs::create_dir_all(out.join(format!("s{n}")))?;
     let path = |name: &str| format!("s{n}/{name}.parquet");
     let mut tables = TABLES
@@ -271,8 +276,8 @@ fn shard(out: &Path, n: usize, work: &[(usize, i64, bool)]) -> Result<serde_json
         .map(|(name, columns)| Table::create(&out.join(path(name)), columns))
         .collect::<Result<Vec<_>>>()?;
     let mut old = vec![];
-    for (doc, &(id, seq, delete)) in work.iter().enumerate() {
-        message(&mut tables, doc as i64, id, seq, delete, &mut old)?;
+    for (doc, &(id, seq, delete, undated)) in work.iter().enumerate() {
+        message(&mut tables, doc as i64, id, seq, delete, undated, &mut old)?;
     }
     let mut entry = serde_json::Map::new();
     for (table, (name, _)) in tables.into_iter().zip(TABLES) {
@@ -293,20 +298,24 @@ fn main() -> Result<()> {
             let plan = (0..shards)
                 .map(|s| {
                     (s * docs..(s + 1) * docs)
-                        .map(|id| (id, 1, false))
+                        .map(|id| (id, 1, false, false))
                         .collect()
                 })
                 .collect();
             ("bootstrap", None, plan)
         }
         "delta" => {
-            // 60% edits, 20% deletes, 20% new mail older than the base.
+            // 60% edits, 20% deletes, 20% new mail older than the base. Undated
+            // mail sorts last, so it is the tail of the new mail.
             let (base, changes) = (num(3), num(4));
+            let undated = args.get(6).map_or(0, |_| num(6));
             let step = base / (changes * 4 / 5);
             let mut work: Vec<_> = (0..changes * 4 / 5)
-                .map(|i| (i * step, 2, i % 4 == 3))
+                .map(|i| (i * step, 2, i % 4 == 3, false))
                 .collect();
-            work.extend((0..changes / 5).map(|i| (base + i, 2, false)));
+            let new = changes / 5;
+            assert!(undated <= new, "UNDATED is at most the new mail");
+            work.extend((0..new).map(|i| (base + i, 2, false, i >= new - undated)));
             ("delta", Some(&args[5]), vec![work])
         }
         "crowd" => ("bootstrap", None, vec![]),
