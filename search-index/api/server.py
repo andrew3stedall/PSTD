@@ -8,13 +8,16 @@ import json
 import re
 import secrets
 import socket
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 MAX_REQUEST = 60 * 1024
 MAX_FRAME = 64 * 1024
 MAX_RESPONSE = 16 * 1024 * 1024
+# Requests answered at once. The index service takes 384 connections.
+MAX_PARALLEL = 128
 TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{1,512}")
 
 
@@ -63,6 +66,7 @@ class Gateway:
         self.key = secrets.token_bytes(32)
         self.window = -1
         self.requests = 0
+        self.lock = threading.Lock()
 
     def index(self, request):
         frame = encode(request) + b"\n"
@@ -104,11 +108,13 @@ class Gateway:
         return page, expiry
 
     def dispatch(self, token, method, target, body):
-        window = int(time.monotonic())
-        if window != self.window:
-            self.window, self.requests = window, 0
-        self.requests += 1
-        if self.requests > self.rate:
+        with self.lock:
+            window = int(time.monotonic())
+            if window != self.window:
+                self.window, self.requests = window, 0
+            self.requests += 1
+            throttled = self.requests > self.rate
+        if throttled:
             raise ApiError(429, "throttled")
 
         url = urlsplit(target)
@@ -238,7 +244,28 @@ class Handler(BaseHTTPRequestHandler):
     do_POST = do_GET = handle_api
 
 
-class Server(HTTPServer):
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.slots = threading.BoundedSemaphore(MAX_PARALLEL)
+
+    def process_request(self, request, client_address):
+        # With no free slot, new connections wait in the listen queue.
+        self.slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
     def handle_error(self, request, client_address):
         # Exception traces can contain request paths and input values.
         pass
@@ -249,7 +276,7 @@ def main():
     parser.add_argument("--socket", required=True)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--lease-seconds", type=int, choices=range(1, 61), default=60)
-    parser.add_argument("--requests-per-second", type=int, default=30)
+    parser.add_argument("--requests-per-second", type=int, default=100)
     args = parser.parse_args()
     if args.requests_per_second < 1:
         parser.error("rate must be positive")

@@ -13,15 +13,19 @@ import random
 import shutil
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from threading import Thread
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Barrier, Thread
+from types import SimpleNamespace
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent.parent
 PROTOTYPE = HERE.parent / "prototypes" / "storage-search"
@@ -621,11 +625,14 @@ class Service(Base):
         path.write_text(content)
         path.replace(self.tmp / name)
 
-    def connect(self, lease=60, *options):
+    def new_socket(self):
         # Keep the Unix socket path under the OS limit even in a deep checkout.
         directory = tempfile.TemporaryDirectory(prefix="mail-index-")
         self.addCleanup(directory.cleanup)
-        path = Path(directory.name) / "socket"
+        return Path(directory.name) / "socket"
+
+    def connect(self, lease=60, *options):
+        path = self.new_socket()
         process = subprocess.Popen([EXE, "serve", "--root", self.root, "--state",
                                     self.tmp, "--socket", path, "--lease-seconds", str(lease), *options])
         self.addCleanup(process.wait, timeout=10)
@@ -925,6 +932,54 @@ class Service(Base):
         call("search_mail", {"query": query, "cursor": short}, 410)
         server.gateway.rate = 0
         call("search_mail", {"query": query}, 429)
+
+    def test_gateway_answers_in_parallel(self):
+        sys.path.insert(0, str(HERE / "api"))
+        self.addCleanup(sys.path.remove, str(HERE / "api"))
+        from server import Gateway, Handler, Server, encode
+
+        # An index that answers only once every request of the group has reached it, so a
+        # gateway that sends them one after another never gets an answer.
+        group, page = 40, {"generation": "g", "coverage_warnings": [], "after": None, "page": {"hits": []}}
+        together = Barrier(group, timeout=4)
+
+        class Index(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.readline()
+                together.wait()
+                self.wfile.write(encode(page) + b"\n")
+
+        class Listener(socketserver.ThreadingUnixStreamServer):
+            request_queue_size = group
+            daemon_threads = True
+
+        def start(server):
+            self.addCleanup(server.server_close)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
+            return server
+
+        path = str(self.new_socket())
+        start(Listener(path, Index))
+        server = start(Server(("127.0.0.1", 0), Handler))
+
+        def search(_):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            try:
+                conn.request("POST", "/v1/search", encode({"query": {}}),
+                             {"Authorization": "Bearer reader", "Content-Type": "application/json"})
+                return conn.getresponse().status
+            finally:
+                conn.close()
+
+        server.gateway = Gateway(path, 60, group)
+        clock = SimpleNamespace(monotonic=lambda: 5.0)  # one budget window
+        with ThreadPoolExecutor(2 * group) as pool, mock.patch("server.time", clock):
+            statuses = Counter(pool.map(search, range(2 * group)))
+        # The budget is exact although all requests arrive at once.
+        self.assertEqual(statuses, {200: group, 429: group})
 
 
 
