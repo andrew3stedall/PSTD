@@ -18,7 +18,8 @@ pub fn has_status(status: &str, marker: &str) -> bool {
     status.split("; ").any(|part| part == marker)
 }
 
-/// `node_index` is the whole loaded node index, even past the inventory cap:
+/// `nbt_entries` is the node index up to the inventory cap, for the inventory
+/// of other nodes; `node_index` is the whole loaded node index, past the cap:
 /// every parent it gives a message node is weighed before the message is
 /// marked deleted.
 pub fn build_item_envelopes(
@@ -55,17 +56,15 @@ pub fn build_item_envelopes(
         .iter()
         .map(|entry| entry.node_id)
         .collect();
-    let mut parents_by_node: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut parents_by_node: HashMap<NodeId, Vec<Option<NodeId>>> = HashMap::new();
     for entry in node_index
         .iter()
         .filter(|entry| candidate_nodes.contains(&entry.node_id))
     {
-        if let Some(parent) = entry.parent_node_id {
-            parents_by_node
-                .entry(entry.node_id)
-                .or_default()
-                .push(parent);
-        }
+        parents_by_node
+            .entry(entry.node_id)
+            .or_default()
+            .push(entry.parent_node_id);
     }
     for (ordinal, folder) in folders.iter().enumerate() {
         let node_identity = folder.folder_node_id.clone();
@@ -139,18 +138,18 @@ pub fn build_item_envelopes(
         let in_deleted_folder = folder_key
             .as_deref()
             .is_some_and(|key| deleted_folders.contains(key));
-        // The node index also names the message's folder. When any entry for
-        // the node names a folder that is not a deleted one, one contents row
-        // does not hide the message.
+        // The node index also names the message's folder. Unless every entry
+        // for the node names a deleted folder, one contents row does not hide
+        // the message: a folder's message always has a parent folder.
         let node_type = message_node_type(entry.node_id);
         let parent_conflict = in_deleted_folder
             && node_type == Some(MessageNodeType::NormalMessage)
-            && entry
-                .parent_node_id
-                .iter()
+            && std::iter::once(&entry.parent_node_id)
                 .chain(parents_by_node.get(&entry.node_id).into_iter().flatten())
                 .any(|parent| {
-                    parent.0 != 0 && !deleted_nodes.contains(node_identity(*parent).as_str())
+                    parent.is_none_or(|parent| {
+                        parent.0 == 0 || !deleted_nodes.contains(node_identity(parent).as_str())
+                    })
                 });
         let provenance_status = if parent_conflict {
             format!("{provenance_status}; {MESSAGE_PARENT_CONFLICT}")
@@ -210,12 +209,8 @@ pub fn build_item_envelopes(
         insert_envelope(&mut envelopes, &mut seen_keys, envelope);
     }
 
-    let message_node_ids: HashSet<_> = message_candidates
-        .iter()
-        .map(|entry| entry.node_id)
-        .collect();
     for (ordinal, entry) in nbt_entries.iter().enumerate() {
-        if message_node_ids.contains(&entry.node_id)
+        if candidate_nodes.contains(&entry.node_id)
             || crate::pst::folder_tree::is_folder_candidate(entry)
             || message_table_node_type(entry.node_id).is_some()
         {
@@ -915,11 +910,16 @@ mod tests {
         loop_b.parent_folder_key = Some("loop-a".to_string());
         let folders = vec![wastebasket, nested, inbox, loop_a, loop_b];
         // 0x..04 is a normal message node, 0x..08 an associated one.
+        // Each names its folder in the node index, as a folder's message does.
+        let child = |node, parent| NbtEntry {
+            parent_node_id: Some(NodeId(parent)),
+            ..entry(node)
+        };
         let candidates = vec![
-            entry(0x200004),
-            entry(0x200008),
-            entry(0x200024),
-            entry(0x200044),
+            child(0x200004, 0x8062),
+            child(0x200008, 0x8062),
+            child(0x200024, 0x8102),
+            child(0x200044, 0x8082),
         ];
         let mut ownership = HashMap::new();
         ownership.insert(NodeId(0x200004), owned("trash"));
@@ -1008,7 +1008,11 @@ mod tests {
         let mut trash = folder("Deleted Items", "trash", Some("node_8062"));
         trash.folder_role = Some(super::FOLDER_ROLE_DELETED_ITEMS.to_string());
         let inbox = folder("Inbox", "inbox", Some("node_8082"));
-        let candidates = vec![entry(0x200004), entry(0x200024)];
+        let child = |node, parent| NbtEntry {
+            parent_node_id: Some(NodeId(parent)),
+            ..entry(node)
+        };
+        let candidates = vec![child(0x200004, 0x8062), child(0x200024, 0x8082)];
         let mut ownership = HashMap::new();
         ownership.insert(NodeId(0x200004), owned("trash"));
         ownership.insert(NodeId(0x200024), owned("inbox"));
@@ -1133,14 +1137,17 @@ mod tests {
                 (item.record_kind == EnvelopeRecordKind::Item && conflict).then_some(node)
             })
             .collect();
-        assert_eq!(kept.len(), 2, "{kept:?}");
-        assert!(kept.contains(&"node_200004") && kept.contains(&"node_2000a4"));
+        // A missing or zero parent is no evidence of a deleted folder either.
+        assert_eq!(kept.len(), 4, "{kept:?}");
+        for node in ["node_200004", "node_200064", "node_200084", "node_2000a4"] {
+            assert!(kept.contains(&node), "{node}");
+        }
         let deleted = items
             .iter()
             .filter(|item| item.record_kind == EnvelopeRecordKind::Item)
             .filter(|item| item.visibility == ItemVisibility::Deleted)
             .count();
-        assert_eq!(deleted, 4);
+        assert_eq!(deleted, 2);
     }
 
     #[test]
@@ -1227,7 +1234,10 @@ mod tests {
     fn included_deleted_mail_routes_like_any_other_mail() {
         let mut wastebasket = folder("Deleted Items", "trash", Some("node_8062"));
         wastebasket.folder_role = Some(super::FOLDER_ROLE_DELETED_ITEMS.to_string());
-        let candidates = vec![entry(0x200004)];
+        let candidates = vec![NbtEntry {
+            parent_node_id: Some(NodeId(0x8062)),
+            ..entry(0x200004)
+        }];
         let mut ownership = HashMap::new();
         ownership.insert(NodeId(0x200004), owned("trash"));
         let message: crate::output::metadata::MessageRecord =

@@ -59,9 +59,10 @@ pub fn load_wastebasket(
     nbt: &NbtIndex,
     limits: ParserLimits,
 ) -> Wastebasket {
-    // Two entries for one block make the store's bytes depend on index order.
-    // Any repeated block is enough: showing deleted mail is the safe outcome.
-    if bbt.duplicate_entry_count > 0 {
+    // Two entries for one block make the store's bytes depend on index order,
+    // and an index read only in part could hide one. Either is enough:
+    // showing deleted mail is the safe outcome.
+    if bbt.duplicate_entry_count > 0 || bbt.page_limit_reached || bbt.damaged_pages > 0 {
         return Wastebasket::Rejected("block_index_ambiguous");
     }
     // Without the whole node index, a repeated folder or message node, or a
@@ -212,10 +213,24 @@ mod tests {
             .is_some());
         let mut damaged = nbt.clone();
         damaged.damaged_pages = 1;
-        assert_eq!(
-            load_wastebasket(&reader, &bbt, &damaged, limits),
-            Wastebasket::Rejected("node_index_incomplete")
-        );
+        let mut capped = nbt.clone();
+        capped.page_limit_reached = true;
+        for nbt in [damaged, capped] {
+            assert_eq!(
+                load_wastebasket(&reader, &bbt, &nbt, limits),
+                Wastebasket::Rejected("node_index_incomplete")
+            );
+        }
+        let mut damaged = bbt.clone();
+        damaged.damaged_pages = 1;
+        let mut capped = bbt.clone();
+        capped.page_limit_reached = true;
+        for bbt in [damaged, capped] {
+            assert_eq!(
+                load_wastebasket(&reader, &bbt, &nbt, limits),
+                Wastebasket::Rejected("block_index_ambiguous")
+            );
+        }
         bbt.duplicate_entry_count = 1;
         assert_eq!(
             load_wastebasket(&reader, &bbt, &nbt, limits),

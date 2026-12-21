@@ -177,10 +177,10 @@ folder recorded twice, or below one, is never marked deleted. A folder node that
 appears more than once anywhere in the node index is not nested under a parent and
 can never be Deleted Items (info diagnostic `folder_node_duplicated`). A normal message that
 a deleted folder's contents table lists, but any of whose node-index entries (the whole
-index, past the inventory cap too) names a folder outside Deleted Items, is not marked
-deleted either (`message_parent_node_conflict` in its
+index, past the inventory cap too) names no parent, a zero parent or a folder outside
+Deleted Items, is not marked deleted either (`message_parent_node_conflict` in its
 `provenance_status`, and an info diagnostic). The store's property context is read only
-when the block index repeats no block, its node and property IDs are unique and its heap
+when the block index was read whole and repeats no block (`block_index_ambiguous`), its node and property IDs are unique and its heap
 was read structurally. When the store has no wastebasket, or it cannot
 be trusted, nothing is marked deleted and an info diagnostic (`wastebasket_absent`,
 `wastebasket_unverified`, `wastebasket_folder_not_decoded`,

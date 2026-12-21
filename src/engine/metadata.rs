@@ -556,7 +556,7 @@ fn extract_metadata_with_limits(
                         run_id,
                         "wastebasket_outside_ipm_subtree",
                         format!(
-                            "The store names {identity} as Deleted Items, but it is not a decoded folder below the mailbox top {subtree_identity}, so no item is marked deleted."
+                            "The store names {identity} as Deleted Items, but it is not a decoded folder below the mailbox top {subtree_identity}, or the node index does not place that top under the one root folder, so no item is marked deleted."
                         ),
                     ));
                 }
@@ -2357,7 +2357,7 @@ mod tests {
         assert!(within("node_8062", "node_8022"));
         assert!(within("node_8102", "node_8022"));
         // Not the subtree itself, not above it, and never a folder that was
-        // not decoded or the root folder as the top.
+        // not decoded.
         assert!(!within("node_8022", "node_8022"));
         assert!(!within("node_8022", "node_8062"));
         assert!(!within("node_8062", "node_9992"));
