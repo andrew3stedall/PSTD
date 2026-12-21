@@ -756,6 +756,10 @@ class Service(Base):
                    {"body": {"ordered": {"text": "alpha zeta", "max_extra_words": 3}}}]
 
         def answers(*options):
+            # Extra threads work only while reads wait for storage.
+            for path in (p for p in self.root.rglob("*") if p.is_file()):
+                with path.open("rb") as f:
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
             request, out = self.connect(60, *options), []
             for token in ("reader", "both"):
                 for query in queries:

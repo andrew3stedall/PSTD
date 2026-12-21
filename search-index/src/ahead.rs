@@ -5,9 +5,12 @@
 //! reads wait at the same time. The search still takes the results in its own order and
 //! uses only those that it would have computed itself: hits, counted reads and errors are
 //! the same with any number of threads.
+//!
+//! The threads only work while reads wait for storage. When the page cache answers all
+//! reads they would not save time on a busy host, only take it from other searches.
 use crate::{
     flow::lock,
-    read::{Reads, Stop},
+    read::{storage_reads, Reads, Stop},
     Res,
 };
 use std::{
@@ -19,6 +22,9 @@ use std::{
     },
     thread::{Builder, Scope},
 };
+
+/// For how many results without a storage read the extra threads go on after the last one.
+const WARM: usize = 32;
 
 /// Searches that may have all their extra threads at the same time. Others get what is left.
 const FULL_SEARCHES: usize = 8;
@@ -71,14 +77,37 @@ pub(crate) trait Work: Sync {
     fn search(&self, place: usize, cutoff: Self::Cutoff, reads: &Reads) -> Res<Self::Found>;
 }
 
-/// The result of one piece of work and the reads it took.
-type Output<T> = (Res<T>, Reads);
-/// The same for a part, with the cutoff it was searched for.
+/// The result of one piece of work.
+struct Output<T> {
+    result: Res<T>,
+    reads: Reads,
+    /// Whether it had to wait for storage.
+    waited: bool,
+}
+
+impl<T> Output<T> {
+    fn of(reads: Reads, work: impl FnOnce(&Reads) -> Res<T>) -> Self {
+        let before = storage_reads();
+        Self {
+            result: work(&reads),
+            waited: storage_reads() != before,
+            reads,
+        }
+    }
+}
+
+/// The result for a part, with the cutoff it was searched for.
 type Searched<W> = (<W as Work>::Cutoff, Output<<W as Work>::Found>);
 
 enum Slot<T> {
     Busy,
     Done(T),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    Route(usize),
+    Part(usize),
 }
 
 enum Job<C> {
@@ -96,9 +125,27 @@ struct State<W: Work> {
     /// First place that nobody has started on, and the first that may need a routing pack.
     next: usize,
     look: usize,
-    /// Routing packs and parts that the search has used.
+    /// Results that the search has used, of routing packs and of both kinds.
     used: (usize, usize),
-    waiting: bool,
+    /// Falls from `WARM` to 0 while results come without storage reads.
+    cold: usize,
+    helpers: usize,
+    /// Extra threads without work.
+    idle: usize,
+    /// The routing pack or part that the search waits for.
+    wanted: Option<Want>,
+}
+
+impl<W: Work> State<W> {
+    /// Counts a result that the search used.
+    fn count(&mut self, waited: bool) {
+        self.used.1 += 1;
+        self.cold = if waited {
+            WARM
+        } else {
+            self.cold.saturating_sub(1)
+        };
+    }
 }
 
 /// Runs a search. `take` gets the matches of each part in order and returns the cutoff for
@@ -122,16 +169,19 @@ pub(crate) fn run<W: Work>(
             for &(route, bit) in work.routes(place) {
                 let mask = match masks[route] {
                     Some(mask) => mask,
+                    None if crew.each == 0 => *masks[route].insert(work.route(route, reads)?),
                     None => *masks[route].insert(ahead.route(scope, route, reads)?),
                 };
                 if mask >> bit & 1 == 0 {
                     continue 'places;
                 }
             }
-            cutoff = take(ahead.search(scope, place, cutoff, reads)?)?;
-            if crew.each > 0 {
-                lock(&ahead.state).cutoff = cutoff;
+            if crew.each == 0 {
+                cutoff = take(work.search(place, cutoff, reads)?)?;
+                continue;
             }
+            cutoff = take(ahead.search(scope, place, cutoff, reads)?)?;
+            lock(&ahead.state).cutoff = cutoff;
         }
         Ok(())
     })
@@ -147,7 +197,6 @@ struct Ahead<'a, W: Work> {
     /// Wakes the search.
     done: Condvar,
     stop: Stop,
-    helpers: AtomicUsize,
 }
 
 impl<'a, W: Work> Ahead<'a, W> {
@@ -163,44 +212,36 @@ impl<'a, W: Work> Ahead<'a, W> {
                 next: 0,
                 look: 0,
                 used: (0, 0),
-                waiting: false,
+                cold: 0,
+                helpers: 0,
+                idle: 0,
+                wanted: None,
             }),
             more: Condvar::new(),
             done: Condvar::new(),
             stop: Stop::default(),
-            helpers: AtomicUsize::new(0),
         }
     }
 
     /// The mask of a routing pack. The search asks for each pack once.
     fn route<'s>(&'s self, scope: &'s Scope<'s, '_>, route: usize, reads: &Reads) -> Res<u64> {
-        if self.crew.each == 0 {
-            return self.work.route(route, reads);
-        }
-        let ready = self.wait(|s| match s.routes.get(&route) {
-            Some(Slot::Busy) => None,
-            Some(Slot::Done(_)) => Some(s.routes.remove(&route)),
-            None => {
-                s.masks[route] = Some(None);
-                Some(None)
-            }
-        });
-        let (mask, own) = match ready {
-            Some(Slot::Done(output)) => output,
-            _ => {
-                let own = Reads::default();
-                (self.work.route(route, &own), own)
-            }
+        let started = {
+            let mask = &mut lock(&self.state).masks[route];
+            let started = mask.is_some();
+            mask.get_or_insert(None);
+            started
         };
-        let mask = mask?;
-        reads.absorb(&own);
-        let reach = {
-            let mut s = lock(&self.state);
-            s.masks[route] = Some(Some(mask));
-            s.used.0 += 1;
-            self.reach(&s).1
+        self.grow(scope);
+        let output = match started {
+            true => self.wait(Want::Route(route), |s| s.routes.remove(&route)),
+            false => Output::of(Reads::default(), |reads| self.work.route(route, reads)),
         };
-        self.grow(scope, reach);
+        let mask = output.result?;
+        reads.absorb(&output.reads);
+        let mut s = lock(&self.state);
+        s.masks[route] = Some(Some(mask));
+        s.used.0 += 1;
+        s.count(output.waited);
         Ok(mask)
     }
 
@@ -212,44 +253,35 @@ impl<'a, W: Work> Ahead<'a, W> {
         cutoff: W::Cutoff,
         reads: &Reads,
     ) -> Res<W::Found> {
-        if self.crew.each == 0 {
-            return self.work.search(place, cutoff, reads);
-        }
-        let ready = self.wait(|s| match s.parts.get(&place) {
-            Some(Slot::Busy) => None,
-            Some(Slot::Done(_)) => Some(s.parts.remove(&place)),
-            None => {
-                s.next = s.next.max(place + 1);
-                Some(None)
-            }
-        });
-        let (found, own) = match ready {
-            Some(Slot::Done((of, output))) if of == cutoff => output,
-            _ => {
-                let own = Reads::default();
-                (self.work.search(place, cutoff, &own), own)
-            }
-        };
-        let found = found?;
-        reads.absorb_part(&own);
-        let reach = {
+        let started = {
             let mut s = lock(&self.state);
-            s.used.1 += 1;
-            self.reach(&s).1
+            s.next = s.next.max(place + 1);
+            s.parts.contains_key(&place)
         };
-        self.grow(scope, reach);
+        self.grow(scope);
+        let ready = started.then(|| self.wait(Want::Part(place), |s| s.parts.remove(&place)));
+        let output = match ready {
+            Some((of, output)) if of == cutoff => output,
+            _ => Output::of(Reads::default(), |reads| {
+                self.work.search(place, cutoff, reads)
+            }),
+        };
+        let found = output.result?;
+        reads.absorb_part(&output.reads);
+        lock(&self.state).count(output.waited);
         Ok(found)
     }
 
-    /// Waits while an extra thread is busy with what the search needs now.
-    fn wait<T>(&self, mut look: impl FnMut(&mut State<W>) -> Option<T>) -> T {
+    /// Takes a result that an extra thread has or is working on.
+    fn wait<T>(&self, what: Want, take: impl Fn(&mut State<W>) -> Option<Slot<T>>) -> T {
         let mut s = lock(&self.state);
         loop {
-            if let Some(v) = look(&mut s) {
-                s.waiting = false;
+            // A busy slot may go, as nobody else looks at it.
+            if let Some(Slot::Done(v)) = take(&mut s) {
+                s.wanted = None;
                 return v;
             }
-            s.waiting = true;
+            s.wanted = Some(what);
             s = self.done.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
     }
@@ -257,27 +289,39 @@ impl<'a, W: Work> Ahead<'a, W> {
     /// How many routing packs and parts to have started or ready. A search that goes on
     /// looks further ahead, so one that ends early has done little for nothing.
     fn reach(&self, s: &State<W>) -> (usize, usize) {
-        let most = self.crew.each;
-        (s.used.0.min(most), (s.used.0 + s.used.1).min(most))
+        let most = if s.cold > 0 { self.crew.each } else { 0 };
+        (s.used.0.min(most), s.used.1.min(2 * most))
     }
 
-    /// Lets the extra threads go on after the search used a result, with one more if they
-    /// may look further ahead than there are threads.
-    fn grow<'s>(&'s self, scope: &'s Scope<'s, '_>, reach: usize) {
-        self.more.notify_one();
-        if self.helpers.load(Relaxed) >= reach {
-            return;
+    /// Wakes or adds an extra thread if there is work for one.
+    fn grow<'s>(&'s self, scope: &'s Scope<'s, '_>) {
+        {
+            let mut s = lock(&self.state);
+            let reach = self.reach(&s);
+            let room = s.parts.len() < reach.1 || s.routes.len() < reach.0;
+            if !room || s.next >= self.work.places() || self.work.beyond(s.next, s.cutoff) {
+                return;
+            }
+            if s.idle > 0 {
+                self.more.notify_one();
+                return;
+            }
+            if s.helpers >= reach.1.min(self.crew.each) {
+                return;
+            }
+            s.helpers += 1;
         }
+        // Without another thread the search does the work itself.
         let Some(hired) = self.crew.hire() else {
+            lock(&self.state).helpers -= 1;
             return;
         };
         let run = move || {
             let _hired = hired;
             self.help();
         };
-        // Without another thread the search does the work itself.
-        if Builder::new().spawn_scoped(scope, run).is_ok() {
-            self.helpers.fetch_add(1, Relaxed);
+        if Builder::new().spawn_scoped(scope, run).is_err() {
+            lock(&self.state).helpers -= 1;
         }
     }
 
@@ -292,34 +336,38 @@ impl<'a, W: Work> Ahead<'a, W> {
                     if let Some(job) = self.claim(&mut s) {
                         break job;
                     }
+                    s.idle += 1;
                     s = self.more.wait(s).unwrap_or_else(PoisonError::into_inner);
+                    s.idle -= 1;
                 }
             };
             let reads = Reads::until(&self.stop);
             match job {
                 Job::Route(route) => {
-                    let mask = guard(|| self.work.route(route, &reads));
+                    let output = Output::of(reads, |reads| guard(|| self.work.route(route, reads)));
                     let mut s = lock(&self.state);
-                    if let Ok(mask) = mask {
+                    if let Ok(mask) = output.result {
                         s.masks[route] = Some(Some(mask));
                     }
-                    s.routes.insert(route, Slot::Done((mask, reads)));
-                    self.finished(&s);
+                    s.routes.insert(route, Slot::Done(output));
+                    self.finished(&s, Want::Route(route));
                     // The parts of this pack can go on now.
                     self.more.notify_all();
                 }
                 Job::Search(place, cutoff) => {
-                    let found = guard(|| self.work.search(place, cutoff, &reads));
+                    let output = Output::of(reads, |reads| {
+                        guard(|| self.work.search(place, cutoff, reads))
+                    });
                     let mut s = lock(&self.state);
-                    s.parts.insert(place, Slot::Done((cutoff, (found, reads))));
-                    self.finished(&s);
+                    s.parts.insert(place, Slot::Done((cutoff, output)));
+                    self.finished(&s, Want::Part(place));
                 }
             }
         }
     }
 
-    fn finished(&self, s: &State<W>) {
-        if s.waiting {
+    fn finished(&self, s: &State<W>, what: Want) {
+        if s.wanted == Some(what) {
             self.done.notify_one();
         }
     }
@@ -386,6 +434,7 @@ fn guard<T>(work: impl FnOnce() -> Res<T>) -> Res<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::read::count_storage_read;
     use std::time::Duration;
 
     /// Parts with numbers for matches. The search wants the first ones from `cutoff` up.
@@ -395,6 +444,8 @@ mod tests {
         /// Place that fails, or panics.
         bad: Option<(usize, bool)>,
         started: AtomicUsize,
+        /// Results computed off the thread of the search.
+        helped: AtomicUsize,
     }
 
     impl Fake {
@@ -404,6 +455,14 @@ mod tests {
                 seed,
                 bad: None,
                 started: AtomicUsize::new(0),
+                helped: AtomicUsize::new(0),
+            }
+        }
+
+        /// Two of three results need storage, but none with seeds divisible by 7.
+        fn wait(&self, at: usize) {
+            if !self.seed.is_multiple_of(7) && !at.is_multiple_of(3) {
+                count_storage_read();
             }
         }
 
@@ -433,14 +492,20 @@ mod tests {
 
         fn route(&self, route: usize, reads: &Reads) -> Res<u64> {
             reads.add(1, 1000 + route as u64);
+            self.wait(route);
             std::thread::sleep(Duration::from_micros(self.random(route) % 200));
             Ok(self.random(route + 1000))
         }
 
         fn search(&self, place: usize, cutoff: Option<usize>, reads: &Reads) -> Res<Vec<usize>> {
             self.started.fetch_add(1, Relaxed);
+            // Threads of tests have names, and extra threads have none.
+            if std::thread::current().name().is_none() {
+                self.helped.fetch_add(1, Relaxed);
+            }
             // Known cutoffs change the reads.
             reads.add(2 + cutoff.map_or(0, |c| c as u64), place as u64);
+            self.wait(place + 1);
             std::thread::sleep(Duration::from_micros(self.random(place) % 300));
             match self.bad {
                 Some((p, false)) if p == place => Err(format!("place {p}").into()),
@@ -474,7 +539,7 @@ mod tests {
     fn threads_do_not_change_the_result() {
         for seed in 1..40 {
             let mut work = Fake::new(seed as usize * 5, seed);
-            if seed % 5 == 0 {
+            if seed.is_multiple_of(5) {
                 work.bad = Some((seed as usize * 3, false));
             }
             for limit in [1, 7, 1000] {
@@ -484,6 +549,12 @@ mod tests {
                     assert_eq!(outcome(&work, &crew, limit), want);
                     assert_eq!(crew.busy.load(Relaxed), 0);
                 }
+            }
+            // Extra threads work only while results need storage.
+            let helped = work.helped.load(Relaxed);
+            match seed.is_multiple_of(7) {
+                true => assert_eq!(helped, 0),
+                false => assert!(helped > 0 || seed < 10),
             }
         }
     }

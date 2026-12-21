@@ -115,6 +115,61 @@ impl Stop {
     }
 }
 
+thread_local! {
+    static STORAGE_READS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Reads of the current thread that the page cache could not answer.
+pub fn storage_reads() -> u64 {
+    STORAGE_READS.get()
+}
+
+pub fn count_storage_read() {
+    STORAGE_READS.set(STORAGE_READS.get() + 1);
+}
+
+/// Fills `buf` from offset `at`.
+pub fn read_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    if read_cached(file, buf, at) {
+        return Ok(());
+    }
+    count_storage_read();
+    file.read_exact_at(buf, at)
+}
+
+/// Fills `buf` if that needs no wait for storage. File systems that cannot tell say no.
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+fn read_cached(file: &File, buf: &mut [u8], at: u64) -> bool {
+    use std::{
+        ffi::c_int,
+        io::IoSliceMut,
+        os::fd::{AsRawFd, RawFd},
+    };
+    extern "C" {
+        fn preadv2(
+            fd: RawFd,
+            iov: *const IoSliceMut<'_>,
+            count: c_int,
+            offset: i64,
+            flags: c_int,
+        ) -> isize;
+    }
+    const RWF_NOWAIT: c_int = 8;
+    let (len, Ok(at)) = (buf.len(), i64::try_from(at)) else {
+        return false;
+    };
+    let iov = IoSliceMut::new(buf);
+    // SAFETY: the C library declares this function so. `IoSliceMut` has the layout of
+    // `iovec`, and the one passed covers a buffer that is borrowed for the whole call.
+    let got = unsafe { preadv2(file.as_raw_fd(), &iov, 1, at, RWF_NOWAIT) };
+    got == len as isize
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")))]
+fn read_cached(_: &File, _: &mut [u8], _: u64) -> bool {
+    false
+}
+
 /// Range reads needed by one query. Structures that other queries already loaded count
 /// as well, so the numbers do not depend on timing.
 #[derive(Default)]
@@ -245,7 +300,7 @@ impl Pack {
             return Err(damaged());
         }
         let mut magic = [0; MAGIC.len()];
-        file.read_exact_at(&mut magic, 0)?;
+        read_at(&file, &mut magic, 0)?;
         reads.add(1, magic.len() as u64);
         if magic != *MAGIC {
             return Err("a pack has another format; build the index again".into());
@@ -256,7 +311,7 @@ impl Pack {
         let pages = rest.div_ceil(PAGE as u64 + 4);
         let data = rest.checked_sub(pages * 4).ok_or_else(damaged)?;
         let mut footer = vec![0; want.footer_len as usize];
-        file.read_exact_at(&mut footer, rest)?;
+        read_at(&file, &mut footer, rest)?;
         reads.add(1, footer.len() as u64);
         if crc32fast::hash(&footer) != want.footer_crc {
             return Err(damaged());
@@ -292,8 +347,7 @@ impl Pack {
                 let pages = self.footer.data_len().div_ceil(PAGE as u64) as usize;
                 let len = (pages - t * per).min(per) * 4;
                 let mut buf = vec![0; len];
-                self.file
-                    .read_exact_at(&mut buf, self.table_at + (t * PAGE) as u64)?;
+                read_at(&self.file, &mut buf, self.table_at + (t * PAGE) as u64)?;
                 if crc32fast::hash(&buf) != self.footer.table_crcs[t] {
                     return Err(damaged());
                 }
@@ -351,7 +405,7 @@ impl Pack {
                     });
                 }
                 let mut buf = vec![0; (last - first) as usize];
-                self.file.read_exact_at(&mut buf, first)?;
+                read_at(&self.file, &mut buf, first)?;
                 if crc32fast::hash(&buf) != self.crc(first_page)? {
                     return Err(damaged());
                 }
@@ -368,8 +422,7 @@ impl Pack {
                 let off = first + from as u64 * page;
                 let byte_start = from * PAGE;
                 let byte_end = (to * PAGE).min(buf.len());
-                self.file
-                    .read_exact_at(&mut buf[byte_start..byte_end], off)?;
+                read_at(&self.file, &mut buf[byte_start..byte_end], off)?;
                 for p in from..to {
                     let b0 = p * PAGE;
                     let b1 = ((p + 1) * PAGE).min(buf.len());
@@ -401,7 +454,7 @@ impl Pack {
             });
         }
         let mut buf = vec![0; (last - first) as usize];
-        self.file.read_exact_at(&mut buf, first)?;
+        read_at(&self.file, &mut buf, first)?;
         for (p, data) in (first_page..).zip(buf.chunks(PAGE)) {
             if crc32fast::hash(data) != self.crc(p)? {
                 return Err(damaged());
