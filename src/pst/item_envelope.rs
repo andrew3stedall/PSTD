@@ -18,6 +18,9 @@ pub fn has_status(status: &str, marker: &str) -> bool {
     status.split("; ").any(|part| part == marker)
 }
 
+/// `node_index` is the whole loaded node index, even past the inventory cap:
+/// every parent it gives a message node is weighed before the message is
+/// marked deleted.
 pub fn build_item_envelopes(
     pst_id: &str,
     folders: &[FolderRecord],
@@ -25,27 +28,9 @@ pub fn build_item_envelopes(
     message_candidates: &[NbtEntry],
     ownership: &HashMap<NodeId, MessageOwnershipResolution>,
     messages: &[MessageRecord],
+    node_index: &[NbtEntry],
 ) -> Vec<ItemEnvelope> {
-    build_item_envelopes_with_policy(
-        pst_id,
-        folders,
-        nbt_entries,
-        message_candidates,
-        ownership,
-        messages,
-        ItemRoutingPolicy::default(),
-    )
-}
-
-pub fn build_item_envelopes_with_policy(
-    pst_id: &str,
-    folders: &[FolderRecord],
-    nbt_entries: &[NbtEntry],
-    message_candidates: &[NbtEntry],
-    ownership: &HashMap<NodeId, MessageOwnershipResolution>,
-    messages: &[MessageRecord],
-    policy: ItemRoutingPolicy,
-) -> Vec<ItemEnvelope> {
+    let policy = ItemRoutingPolicy::default();
     let mut envelopes = Vec::new();
     let mut seen_keys = HashSet::new();
     let messages_by_node: HashMap<_, _> = messages
@@ -66,8 +51,15 @@ pub fn build_item_envelopes_with_policy(
         .collect();
     // A message node the node index repeats keeps every parent it names, so
     // the result does not depend on which entry comes first.
+    let candidate_nodes: HashSet<NodeId> = message_candidates
+        .iter()
+        .map(|entry| entry.node_id)
+        .collect();
     let mut parents_by_node: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-    for entry in nbt_entries {
+    for entry in node_index
+        .iter()
+        .filter(|entry| candidate_nodes.contains(&entry.node_id))
+    {
         if let Some(parent) = entry.parent_node_id {
             parents_by_node
                 .entry(entry.node_id)
@@ -776,6 +768,7 @@ mod tests {
             &candidates,
             &ownership,
             &[],
+            &[],
         );
         let keys: Vec<_> = envelopes
             .iter()
@@ -804,8 +797,15 @@ mod tests {
                 status: "message_table_membership_ambiguous".to_string(),
             },
         );
-        let envelopes =
-            build_item_envelopes("pst-test", &[], &candidates, &candidates, &ownership, &[]);
+        let envelopes = build_item_envelopes(
+            "pst-test",
+            &[],
+            &candidates,
+            &candidates,
+            &ownership,
+            &[],
+            &[],
+        );
         let envelope = envelopes
             .iter()
             .find(|envelope| envelope.source.node_id.as_deref() == Some("node_24"))
@@ -817,7 +817,8 @@ mod tests {
     #[test]
     fn classifies_unmapped_source_entries_as_explicit_other() {
         let entries = vec![entry(0x21)];
-        let envelopes = build_item_envelopes("pst-test", &[], &entries, &[], &HashMap::new(), &[]);
+        let envelopes =
+            build_item_envelopes("pst-test", &[], &entries, &[], &HashMap::new(), &[], &[]);
         let envelope = &envelopes[0];
         assert_eq!(envelope.item_kind, Some(ItemKind::Other));
         assert_eq!(envelope.visibility, ItemVisibility::Unknown);
@@ -926,7 +927,7 @@ mod tests {
         ownership.insert(NodeId(0x200024), owned("trash-old"));
         ownership.insert(NodeId(0x200044), owned("inbox"));
         let mut items =
-            build_item_envelopes("pst-test", &folders, &[], &candidates, &ownership, &[]);
+            build_item_envelopes("pst-test", &folders, &[], &candidates, &ownership, &[], &[]);
         let visibility = |items: &[ItemEnvelope], key: &str| {
             items
                 .iter()
@@ -1017,6 +1018,7 @@ mod tests {
             &[],
             &candidates,
             &ownership,
+            &[],
             &[],
         );
         let key = |node: &str| {
@@ -1119,6 +1121,7 @@ mod tests {
             &candidates,
             &ownership,
             &[],
+            &[],
         );
         let kept: Vec<&str> = items
             .iter()
@@ -1165,10 +1168,12 @@ mod tests {
             let items = build_item_envelopes(
                 "pst-test",
                 &[trash.clone(), inbox.clone()],
-                &index,
+                // The repeat may lie past the inventory cap.
+                &[],
                 &candidates,
                 &ownership,
                 &[],
+                &index,
             );
             let item = |node: &str| {
                 items
@@ -1245,6 +1250,7 @@ mod tests {
             &candidates,
             &ownership,
             &[message],
+            &[],
         );
         let email = ItemRoutingPolicy {
             item_type_filter: ItemTypeFilter::Email,

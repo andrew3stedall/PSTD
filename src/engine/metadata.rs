@@ -57,9 +57,10 @@ use crate::pst::named_properties::NameToIdMap;
 use crate::pst::nbt::{NbtEntry, NbtIndex};
 use crate::pst::node_payload::load_node_property_context_with_fallback_charset;
 use crate::pst::payload_bytes::{PayloadBytes, PayloadPool};
+use crate::pst::primitives::NodeId;
 use crate::pst::reader::PstByteReader;
 use crate::pst::recipients::message_recipients;
-use crate::pst::store::{load_wastebasket, Wastebasket};
+use crate::pst::store::{load_wastebasket, Wastebasket, NID_ROOT_FOLDER};
 use crate::pst::subnodes::{subnode_decode_plans, subnode_references_from_index, SubnodeReference};
 use crate::pst::tc_extraction_reporting::finalize_table_probe_collection;
 use crate::pst::tc_probe_collection::record_subnode_payload_probe;
@@ -536,12 +537,13 @@ fn extract_metadata_with_limits(
         Some((node, subtree)) => {
             let identity = format!("node_{:x}", node.0);
             let subtree_identity = format!("node_{:x}", subtree.0);
-            let inside = within_folder(
-                &folders,
-                &identity,
-                &subtree_identity,
-                &folder_discovery.duplicated_folder_nodes,
-            );
+            let inside = subtree_below_root(&nbt.entries, subtree)
+                && within_folder(
+                    &folders,
+                    &identity,
+                    &subtree_identity,
+                    &folder_discovery.duplicated_folder_nodes,
+                );
             let mut matches = folders
                 .iter_mut()
                 .filter(|folder| folder.folder_node_id.as_deref() == Some(identity.as_str()));
@@ -1301,6 +1303,7 @@ fn extract_metadata_with_limits(
         inventory_candidates,
         &ownership_report.resolutions,
         &messages,
+        &nbt.entries,
     );
     mark_embedded_deleted(
         &mut items,
@@ -2259,9 +2262,25 @@ fn message_recipient_records(
         .unwrap_or_default()
 }
 
+/// Whether the node index has one root folder and one entry for `subtree`,
+/// whose parent is that root folder ([MS-PST] 2.4.3.1). A decoded folder's
+/// parent link alone can be one discovery supplied for a missing parent.
+fn subtree_below_root(entries: &[NbtEntry], subtree: NodeId) -> bool {
+    let only = |node: u64| {
+        let mut found = entries.iter().filter(|entry| entry.node_id.0 == node);
+        match (found.next(), found.next()) {
+            (Some(entry), None) => Some(entry),
+            _ => None,
+        }
+    };
+    only(NID_ROOT_FOLDER).is_some()
+        && only(subtree.0)
+            .is_some_and(|entry| entry.parent_node_id == Some(NodeId(NID_ROOT_FOLDER)))
+}
+
 /// Whether the folder on node `inner` lies strictly below the folder on node
 /// `outer`, by the decoded folders' parent links. Each must be decoded once and
-/// not repeated in the node index, and the top must not be the root folder.
+/// not repeated in the node index.
 fn within_folder(
     folders: &[FolderRecord],
     inner: &str,
@@ -2280,9 +2299,6 @@ fn within_folder(
     let (Some(inner), Some(outer)) = (only(inner), only(outer)) else {
         return false;
     };
-    if outer.parent_folder_key.is_none() {
-        return false;
-    }
     let parents: HashMap<&str, Option<&str>> = folders
         .iter()
         .map(|folder| {
@@ -2345,7 +2361,6 @@ mod tests {
         assert!(!within("node_8022", "node_8022"));
         assert!(!within("node_8022", "node_8062"));
         assert!(!within("node_8062", "node_9992"));
-        assert!(!within("node_8062", "node_122"));
         let repeated = HashSet::from(["node_8022".to_string()]);
         assert!(!within_folder(
             &folders,
@@ -2353,6 +2368,28 @@ mod tests {
             "node_8022",
             &repeated
         ));
+
+        // The node index must give the subtree the one root folder as parent.
+        let entry = |node: u64, parent: u64| NbtEntry {
+            node_id: NodeId(node),
+            data_block_id: crate::pst::primitives::BlockId(0),
+            subnode_block_id: None,
+            parent_node_id: Some(NodeId(parent)),
+        };
+        let subtree = NodeId(0x8022);
+        let root = entry(0x122, 0x122);
+        assert!(subtree_below_root(
+            &[root.clone(), entry(0x8022, 0x122)],
+            subtree
+        ));
+        for entries in [
+            vec![root.clone(), entry(0x8022, 0x9992)],
+            vec![entry(0x8022, 0x122)],
+            vec![root.clone(), root.clone(), entry(0x8022, 0x122)],
+            vec![root.clone(), entry(0x8022, 0x122), entry(0x8022, 0x122)],
+        ] {
+            assert!(!subtree_below_root(&entries, subtree), "{entries:?}");
+        }
     }
 
     fn warning_codes(output: &MetadataExtractionOutput) -> Vec<&str> {

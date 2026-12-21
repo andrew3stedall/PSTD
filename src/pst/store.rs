@@ -14,7 +14,7 @@ use crate::pst::property_context::{PropertyContext, UNRESOLVED_REFERENCE_STATUS}
 use crate::pst::reader::PstByteReader;
 
 pub const NID_MESSAGE_STORE: u64 = 0x21;
-const NID_ROOT_FOLDER: u64 = 0x122;
+pub const NID_ROOT_FOLDER: u64 = 0x122;
 const PID_TAG_RECORD_KEY: u32 = 0x0ff9_0102;
 const PID_TAG_IPM_WASTEBASKET_ENTRY_ID: u32 = 0x35e3_0102;
 const PID_TAG_IPM_SUBTREE_ENTRY_ID: u32 = 0x35e0_0102;
@@ -63,6 +63,11 @@ pub fn load_wastebasket(
     // Any repeated block is enough: showing deleted mail is the safe outcome.
     if bbt.duplicate_entry_count > 0 {
         return Wastebasket::Rejected("block_index_ambiguous");
+    }
+    // Without the whole node index, a repeated folder or message node, or a
+    // parent outside Deleted Items, could go unseen.
+    if nbt.page_limit_reached || nbt.damaged_pages > 0 {
+        return Wastebasket::Rejected("node_index_incomplete");
     }
     match crate::pst::node_payload::load_structured_property_context(
         reader,
@@ -119,7 +124,7 @@ pub fn wastebasket_from_store(store: &PropertyContext) -> Wastebasket {
     match subtree {
         None => Wastebasket::Rejected("ipm_subtree_unavailable"),
         Some(subtree) if subtree.0 == NID_ROOT_FOLDER => {
-            Wastebasket::Rejected("ipm_subtree_unavailable")
+            Wastebasket::Rejected("ipm_subtree_root_folder")
         }
         Some(subtree) if subtree == node => Wastebasket::Rejected("entry_id_ipm_subtree"),
         Some(ipm_subtree) => Wastebasket::Folder { node, ipm_subtree },
@@ -205,6 +210,12 @@ mod tests {
         assert!(load_wastebasket(&reader, &bbt, &nbt, limits)
             .folder()
             .is_some());
+        let mut damaged = nbt.clone();
+        damaged.damaged_pages = 1;
+        assert_eq!(
+            load_wastebasket(&reader, &bbt, &damaged, limits),
+            Wastebasket::Rejected("node_index_incomplete")
+        );
         bbt.duplicate_entry_count = 1;
         assert_eq!(
             load_wastebasket(&reader, &bbt, &nbt, limits),
@@ -234,11 +245,14 @@ mod tests {
             (entry_id([0; 4], [8; 16], 0x8022), "ok"),
             (entry_id([0; 4], UID, 0x200024), "ok"),
             (entry_id([0; 4], UID, 0x8022), UNRESOLVED_REFERENCE_STATUS),
-            // The root folder is above the mailbox top, never it.
-            (entry_id([0; 4], UID, 0x122), "ok"),
         ] {
             assert_eq!(named(&[(tag, raw, status)]), unavailable);
         }
+        // The root folder is above the mailbox top, never it.
+        assert_eq!(
+            named(&[subtree(0x122)]),
+            Wastebasket::Rejected("ipm_subtree_root_folder")
+        );
         assert_eq!(
             named(&[subtree(0x8022)]),
             Wastebasket::Folder {
