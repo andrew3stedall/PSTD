@@ -2,6 +2,15 @@
 
 _Last reviewed: 15 December 2026._
 
+## Compressed RTF bodies from Outlook decode (#607)
+
+PSTD checked a compressed RTF body with the wrong CRC variant, so every body Outlook
+compressed was reported as `rtf_invalid_header_crc_size_or_budget`. It now uses the
+[MS-OXRTFCP] checksum: `email_content.jsonl` has the decoded RTF, `special_items.jsonl`
+and `mime_parts.jsonl` mark the RTF part available, and `pstd-rtf` and `pstd-eml` write
+it. Uncompressed RTF is accepted with either raw size, and an escaped brace in RTF text
+no longer counts as a group. The stored body bytes in `bodies/` are unchanged.
+
 ## The search gateway answers requests in parallel (#704)
 
 `search-index/api/server.py` answers up to 128 requests at once instead of one, so a slow search no

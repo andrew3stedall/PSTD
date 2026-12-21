@@ -203,7 +203,7 @@ PSTD-unsupported statuses. None are promoted to ordinary email.
 | MSG-10 | RFC 2231 filename encoding | Implemented | Generated MIME name/filename parameters use deterministic UTF-8 percent encoding with ASCII fallbacks and continuations; normalized filenames are covered in both EML and MSG compatibility projections. |
 | BODY-01 | Plain text | Partial | Charset and body-only producer coverage, including validated String8 code-page selection and four common East Asian code pages; broader item-level and producer coverage remains open. |
 | BODY-02 | HTML binary/string forms | Partial | Valid direct HTML, locator, raw, and malformed cases. |
-| BODY-03 | Compressed/generic RTF | Partial | Generic RTF payload preservation and decompression corpus. |
+| BODY-03 | Compressed/generic RTF | Partial | LZFu bodies decode under the [MS-OXRTFCP] checksum, pinned by the specification's example and four Outlook-written fixture bodies; a wider producer corpus remains. |
 | BODY-04 | RTF-to-HTML `fromhtml` | Partial | Broader valid and invalid RTF/HTML fixtures. |
 | BODY-05 | Report text | Gap | Report record and multipart/report output. |
 | BODY-06 | Encrypted text/HTML preservation | Partial | Valid `PR_ENCRYPTED_BODY`/`PR_ENCRYPTED_HTML_BODY` bytes are retained as hashed opaque body artefacts, projected as non-authoritative base64 MIME, and rejected when reference-shaped or over-limit; broad encrypted-item and reader differential corpus remains. |

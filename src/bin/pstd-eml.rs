@@ -12,10 +12,8 @@ use pstd::output::metadata::{AttachmentRecord, BodyRecord, MessageRecord, Recipi
 use pstd::pst::attachments::{AttachmentMetadata, AttachmentPayload};
 use pstd::pst::messages::BodyPayload;
 use pstd::pst::payload_bytes::PayloadBytes;
+use pstd::pst::rtf::decompress_rtf;
 
-const LZFU_MAGIC: u32 = 0x7546_5a4c;
-const MELA_MAGIC: u32 = 0x414c_454d;
-const INITIAL_DICTIONARY: &[u8] = b"{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx";
 const ALTERNATIVE_BOUNDARY: &str = "pstd-alternative-7f6a8d2b";
 const MIXED_BOUNDARY: &str = "pstd-mixed-3e2b1a9c";
 const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
@@ -1128,97 +1126,6 @@ fn validated_rtf(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let decoded = decompress_rtf(bytes)?;
     decoded.starts_with(b"{\\rtf").then_some(decoded)
-}
-
-fn decompress_rtf(input: &[u8]) -> Option<Vec<u8>> {
-    if input.len() < 16 {
-        return None;
-    }
-    let compressed_size = read_u32(input, 0)? as usize;
-    let raw_size = read_u32(input, 4)? as usize;
-    let magic = read_u32(input, 8)?;
-    let expected_crc = read_u32(input, 12)?;
-    if compressed_size.checked_add(4)? != input.len() {
-        return None;
-    }
-    let payload = &input[16..];
-    match magic {
-        MELA_MAGIC => {
-            if expected_crc != 0
-                || compressed_size != raw_size
-                || payload.len().checked_add(12)? != raw_size
-            {
-                return None;
-            }
-            Some(payload.to_vec())
-        }
-        LZFU_MAGIC => {
-            if crc32(payload) != expected_crc {
-                return None;
-            }
-            let decoded = decompress_lzfu(payload, raw_size)?;
-            (decoded.len() == raw_size).then_some(decoded)
-        }
-        _ => None,
-    }
-}
-
-fn decompress_lzfu(input: &[u8], raw_size: usize) -> Option<Vec<u8>> {
-    let mut dictionary = [0u8; 4096];
-    dictionary[..INITIAL_DICTIONARY.len()].copy_from_slice(INITIAL_DICTIONARY);
-    let mut dictionary_position = INITIAL_DICTIONARY.len();
-    let mut output = Vec::with_capacity(raw_size);
-    let mut input_position = 0usize;
-    while output.len() < raw_size {
-        let flags = *input.get(input_position)?;
-        input_position += 1;
-        for bit in 0..8 {
-            if output.len() == raw_size {
-                break;
-            }
-            if flags & (1 << bit) == 0 {
-                let value = *input.get(input_position)?;
-                input_position += 1;
-                output.push(value);
-                dictionary[dictionary_position & 0x0fff] = value;
-                dictionary_position = (dictionary_position + 1) & 0x0fff;
-            } else {
-                let first = *input.get(input_position)? as usize;
-                let second = *input.get(input_position + 1)? as usize;
-                input_position += 2;
-                let mut reference = (first << 4) | (second >> 4);
-                let length = (second & 0x0f) + 2;
-                for _ in 0..length {
-                    if output.len() == raw_size {
-                        break;
-                    }
-                    let value = dictionary[reference & 0x0fff];
-                    reference = (reference + 1) & 0x0fff;
-                    output.push(value);
-                    dictionary[dictionary_position & 0x0fff] = value;
-                    dictionary_position = (dictionary_position + 1) & 0x0fff;
-                }
-            }
-        }
-    }
-    Some(output)
-}
-
-fn read_u32(input: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        input.get(offset..offset + 4)?.try_into().ok()?,
-    ))
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
-        }
-    }
-    !crc
 }
 
 fn validated_message_date(message: &MessageRecord) -> Option<String> {

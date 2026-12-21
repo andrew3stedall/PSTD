@@ -40,6 +40,8 @@ pub fn validate(input: &[u8]) -> RtfValidation {
     }
 }
 
+/// The RTF in a `PidTagRtfCompressed` value ([MS-OXRTFCP]), or `None` when
+/// its sizes, checksum or content disagree.
 pub fn decompress_rtf(input: &[u8]) -> Option<Vec<u8>> {
     if input.len() < 16 {
         return None;
@@ -54,16 +56,15 @@ pub fn decompress_rtf(input: &[u8]) -> Option<Vec<u8>> {
     let payload = input.get(16..)?;
     match magic {
         MELA_MAGIC => {
-            if expected_crc != 0
-                || compressed_size != raw_size
-                || payload.len().checked_add(12)? != raw_size
-            {
+            // RAWSIZE is the content's size. Some producers, such as the one
+            // behind `sample.pst`, repeat COMPSIZE there, 12 bytes more.
+            if expected_crc != 0 || (raw_size != payload.len() && raw_size != compressed_size) {
                 return None;
             }
             Some(payload.to_vec())
         }
         LZFU_MAGIC => {
-            if crc32(payload) != expected_crc {
+            if checksum(payload) != expected_crc {
                 return None;
             }
             let decoded = decompress_lzfu(payload, raw_size)?;
@@ -119,8 +120,15 @@ fn decompress_lzfu(input: &[u8], raw_size: usize) -> Option<Vec<u8>> {
 
 fn balanced_groups(input: &[u8]) -> bool {
     let mut depth = 0usize;
+    let mut escaped = false;
     for byte in input {
+        // `\{`, `\}` and `\\` are text, not groups.
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match byte {
+            b'\\' => escaped = true,
             b'{' => depth = depth.saturating_add(1),
             b'}' => {
                 if depth == 0 {
@@ -295,15 +303,17 @@ fn cp1252_char(value: u8) -> Option<char> {
     }
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
+/// The [MS-OXRTFCP] 2.1.3.2 checksum: the CRC-32 polynomial, but from an
+/// initial value of 0 and without the final complement.
+fn checksum(bytes: &[u8]) -> u32 {
+    let mut crc = 0u32;
     for byte in bytes {
         crc ^= u32::from(*byte);
         for _ in 0..8 {
             crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
         }
     }
-    !crc
+    crc
 }
 
 fn read_u32(input: &[u8], offset: usize) -> Option<u32> {
@@ -314,7 +324,7 @@ fn read_u32(input: &[u8], offset: usize) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate, MELA_MAGIC};
+    use super::{decompress_rtf, validate, MELA_MAGIC};
 
     fn wrap_uncompressed(raw: &[u8]) -> Vec<u8> {
         let framed_size = raw.len() + 12;
@@ -332,6 +342,46 @@ mod tests {
         let raw = b"{\\rtf1\\ansi Hello}";
         assert_eq!(validate(raw).status, "rtf_valid_direct");
         assert_eq!(validate(&wrap_uncompressed(raw)).status, "rtf_valid_lzfu");
+    }
+
+    /// The compressed example of [MS-OXRTFCP] 4.1.1.
+    const SPEC_EXAMPLE: [u8; 49] = [
+        0x2d, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x00, 0x00, 0x4c, 0x5a, 0x46, 0x75, 0xf1, 0xc5, 0xc7,
+        0xa7, 0x03, 0x00, 0x0a, 0x00, 0x72, 0x63, 0x70, 0x67, 0x31, 0x32, 0x35, 0x42, 0x32, 0x0a,
+        0xf3, 0x20, 0x68, 0x65, 0x6c, 0x09, 0x00, 0x20, 0x62, 0x77, 0x05, 0xb0, 0x6c, 0x64, 0x7d,
+        0x0a, 0x80, 0x0f, 0xa0,
+    ];
+
+    #[test]
+    fn decompresses_the_specification_example_and_checks_its_checksum() {
+        assert_eq!(
+            decompress_rtf(&SPEC_EXAMPLE).as_deref(),
+            Some(&b"{\\rtf1\\ansi\\ansicpg1252\\pard hello world}\r\n"[..])
+        );
+        assert_eq!(validate(&SPEC_EXAMPLE).status, "rtf_valid_lzfu");
+        let mut changed = SPEC_EXAMPLE;
+        changed[40] ^= 1;
+        assert_eq!(decompress_rtf(&changed), None);
+    }
+
+    #[test]
+    fn uncompressed_rtf_may_store_either_raw_size() {
+        let raw = b"{\\rtf1 Hello}";
+        let mut value = wrap_uncompressed(raw);
+        assert_eq!(decompress_rtf(&value).as_deref(), Some(&raw[..]));
+        value[4..8].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+        assert_eq!(decompress_rtf(&value).as_deref(), Some(&raw[..]));
+        value[4] ^= 1;
+        assert_eq!(decompress_rtf(&value), None);
+    }
+
+    #[test]
+    fn escaped_braces_are_not_groups() {
+        assert_eq!(validate(br"{\rtf1 a \} b \\}").status, "rtf_valid_direct");
+        assert_eq!(
+            validate(br"{\rtf1 a \}").status,
+            "rtf_invalid_unbalanced_groups"
+        );
     }
 
     #[test]
