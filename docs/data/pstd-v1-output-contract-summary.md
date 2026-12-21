@@ -140,7 +140,8 @@ When an identity stores no native address, the one its EntryID names fills them:
 an Address Book EntryID's X.500 DN with type `EX`, or a one-off EntryID's address
 and its type (none if the one-off gives none); the evidence then names the EntryID.
 It fills nothing when a stored address type contradicts the EntryID's, which the
-evidence notes as `; entry_id_type_conflict=<property>`. A recipient row uses
+evidence notes as `; entry_id_type_conflict=<property>` (also when a native address
+is stored); an identity known only from such an EntryID is `unresolved`. A recipient row uses
 `PidTagRecipientEntryId` when `PidTagEntryId` is absent, malformed or unreadable.
 An empty EntryID or blank address property is absent.
 The SMTP address is chosen in this order:
@@ -164,13 +165,14 @@ absent when the message has no such identity. The classification is one of:
 | `native_exchange_address_only` | an `EX` native address, or an Address Book EntryID ([MS-OXCDATA] 2.2.5.2) X.500 DN, and no SMTP address in the PST: the Exchange directory holds it |
 | `native_address_only` | a native address of another or no stated type |
 | `external_directory_enrichment_required` | only an EntryID from another address-book provider |
-| `unresolved` | a named or referenced identity with no readable address, including a contact or personal distribution list EntryID ([MS-OXCDATA] 2.2.5.3) |
+| `unresolved` | a named or referenced identity with no readable address, including a contact or personal distribution list EntryID ([MS-OXCDATA] 2.2.5.3: zero flags, version 3, type 4 or 5) |
 
 The evidence names the properties used, joined by `+`; an EntryID is named with
 its kind (`:one_off`, `:address_book`, `:contact`, `:unsupported_provider`,
 `:malformed` or `:unreadable`). A lower-precedence source naming a different SMTP
 address (the local part compared as stored, the domain in any case) is listed after
-`; conflicting=`; a stored SMTP property that cannot be read, after `; unreadable=`.
+`; conflicting=`; a message's stored SMTP address, native address or address type
+property that cannot be read, after `; unreadable=`.
 An EntryID whose bytes do not match its provider's layout, including one-off
 reserved flag bits or 8-bit strings that do not decode exactly in the code page,
 is malformed and resolves nothing. The RFC 822 profiles write the resolved SMTP

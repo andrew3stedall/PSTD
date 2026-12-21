@@ -263,7 +263,7 @@ mod tests {
                 None,
                 Some("SMTP".to_string()),
                 None,
-                "native_exchange_address_only".to_string(),
+                "unresolved".to_string(),
                 "PidTagEntryId:address_book; entry_id_type_conflict=PidTagEntryId".to_string()
             )
         );

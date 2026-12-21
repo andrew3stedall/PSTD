@@ -117,7 +117,17 @@ pub fn parse_entry_id(raw: &[u8], charset: Option<&str>) -> ParsedEntryId {
         // UID is never all zero, and provider data follows it.
         ParsedEntryId::Malformed
     } else if provider == CONTACT_PROVIDER {
-        ParsedEntryId::Contact
+        // [MS-OXCDATA] 2.2.5.3: zero flags, version 3, and a contact (4) or
+        // personal distribution list (5).
+        let word = |at: usize| {
+            raw.get(at..at + 4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("4")))
+        };
+        if flags == [0; 4] && word(20) == Some(3) && matches!(word(24), Some(4 | 5)) {
+            ParsedEntryId::Contact
+        } else {
+            ParsedEntryId::Malformed
+        }
     } else {
         ParsedEntryId::OtherProvider
     }
@@ -353,6 +363,10 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
     }
     if let Some((entry_id, name)) = &sources.entry_id {
         let evidence = format!("{name}:{}", entry_id.evidence_kind());
+        // An EntryID the stored type contradicts establishes nothing.
+        if type_conflict {
+            return native(UNRESOLVED, evidence);
+        }
         return match entry_id {
             ParsedEntryId::AddressBook { .. } => native(NATIVE_EXCHANGE_ADDRESS_ONLY, evidence),
             ParsedEntryId::OneOff { .. } => match one_off {
@@ -385,9 +399,6 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
 /// then fills nothing.
 #[allow(clippy::type_complexity)]
 fn entry_id_native(sources: &IdentitySources) -> (Option<(String, Option<String>)>, bool) {
-    if sources.email_address.is_some() {
-        return (None, false);
-    }
     let named = match &sources.entry_id {
         Some((ParsedEntryId::AddressBook { x500_dn, .. }, _)) => {
             Some((x500_dn.clone(), Some("EX".to_string())))
@@ -402,18 +413,16 @@ fn entry_id_native(sources: &IdentitySources) -> (Option<(String, Option<String>
         )) => clean(email_address.clone()).map(|address| (address, clean(address_type.clone()))),
         _ => None,
     };
-    match (named, &sources.address_type) {
-        (Some((address, kind)), Some((stored, _))) => {
-            if kind
-                .as_deref()
-                .is_some_and(|kind| kind.eq_ignore_ascii_case(stored))
-            {
-                (Some((address, kind)), false)
-            } else {
-                (None, true)
-            }
-        }
-        (named, _) => (named, false),
+    let conflict = match (&named, &sources.address_type) {
+        (Some((_, kind)), Some((stored, _))) => !kind
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case(stored)),
+        _ => false,
+    };
+    if conflict || sources.email_address.is_some() {
+        (None, conflict)
+    } else {
+        (named, false)
     }
 }
 
@@ -498,17 +507,22 @@ pub fn resolve_message_identity(
             })
             .map(|parsed| (parsed, name))
     };
-    let base = u32::from(identity.smtp_address.0) << 16;
-    let unreadable = [base | PT_UNICODE, base | PT_STRING8]
-        .iter()
-        .any(|tag| {
+    let unreadable = [
+        identity.smtp_address,
+        identity.email_address,
+        identity.address_type,
+    ]
+    .into_iter()
+    .filter(|(id, _)| {
+        let base = u32::from(*id) << 16;
+        [base | PT_UNICODE, base | PT_STRING8].iter().any(|tag| {
             properties
                 .value(*tag)
                 .is_some_and(|value| value.status == UNRESOLVED_REFERENCE_STATUS)
         })
-        .then_some(identity.smtp_address.1)
-        .into_iter()
-        .collect();
+    })
+    .map(|(_, name)| name)
+    .collect();
     resolve(&IdentitySources {
         named: context_string(properties, identity.name, charset).is_some(),
         smtp_address: string(identity.smtp_address),
@@ -862,13 +876,25 @@ mod tests {
     fn a_contact_entry_id_is_not_a_directory() {
         let mut raw = vec![0; 4];
         raw.extend(CONTACT_PROVIDER);
-        raw.extend([1, 2, 3, 4]);
+        for word in [3u32, 4, 0, 0] {
+            raw.extend(word.to_le_bytes());
+        }
         let mut identity = sources();
         identity.entry_id = Some((parse_entry_id(&raw, None), "PidTagEntryId"));
         assert_eq!(
             resolution(&identity),
             (None, UNRESOLVED, "PidTagEntryId:contact".into())
         );
+        // Another version or type is not one.
+        for (at, value) in [(20, 2), (24, 6), (0, 1)] {
+            let mut bad = raw.clone();
+            bad[at] = value;
+            assert_eq!(
+                parse_entry_id(&bad, None),
+                ParsedEntryId::Malformed,
+                "byte {at}"
+            );
+        }
     }
 
     #[test]
@@ -882,6 +908,7 @@ mod tests {
         ));
         let resolved = resolve(&identity).unwrap();
         assert_eq!(resolved.entry_id_native_address, None);
+        assert_eq!(resolved.status, UNRESOLVED);
         assert_eq!(
             resolved.evidence,
             "PidTagEntryId:address_book; entry_id_type_conflict=PidTagEntryId"
@@ -896,6 +923,14 @@ mod tests {
         let resolved = resolve(&identity).unwrap();
         assert_eq!(resolved.smtp_address.as_deref(), Some("ann@example.test"));
         assert_eq!(resolved.entry_id_native_address, None);
+        // The conflict is noted when a native address is stored, too.
+        identity.email_address = Some(("/O=ORG/CN=ANN".into(), "PidTagEmailAddress"));
+        let resolved = resolve(&identity).unwrap();
+        assert_eq!(resolved.status, SMTP_DERIVED_FROM_ENTRYID);
+        assert!(resolved
+            .evidence
+            .ends_with("; entry_id_type_conflict=PidTagEntryId"));
+        identity.email_address = None;
         // A matching type, in any case, fills it.
         identity.address_type = Some(("smtp".into(), "PidTagAddressType"));
         assert_eq!(
