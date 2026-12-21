@@ -55,9 +55,19 @@ Responses carry the manifest digest, page hits and estimated index range-read
 counts and bytes. Results are newest-first with stable key ties. Scope grants,
 current policy deletions, and pack tombstones apply before a hit can take a
 page slot. Requests have a 64 KiB frame limit, a maximum 60-second cursor lease,
-and an index read budget of 128 MiB that returns `budget_exhausted` without a partial
+and an index read budget (`--read-budget-mib`, 128 by default) that returns `budget_exhausted` without a partial
 page. The estimate counts, for each part a request searches, the part's footer, every
 4096-byte page it reads, and once each page of the checksum table that those pages need.
+A search that goes on past the first parts of the index searches coming parts on extra
+threads, so that slow storage answers many reads at once. `--read-ahead N` limits one search
+to N extra threads (32 by default, 0 for none) and all searches together to 8 times as many.
+The threads stay idle while the page cache answers all reads. Results, read counts and budget
+errors do not depend on them.
+`--preload-mib N` (0 by default) reads the busiest sections of all packs into the page cache before
+the socket opens: first the directories (about 0.2 GB per million messages in the test corpus), then
+the word-pair lists (0.3 GB) and the most frequent word pairs (0.1 GB), each only if it fits as a whole. Choose it
+below the memory that the page cache can use. Without it, the first searches read these sections
+in small pieces. A generation published later is not preloaded.
 The listener supports up to 384 connections. `--lease-seconds` can shorten leases.
 
 ## Validation and benchmark
@@ -99,6 +109,7 @@ read volume was 84,016 bytes warm and 60,954.5 bytes during refresh.
 
 ### Concurrent load over large indexes
 
+`tests/service_offered.py` sends searches at a fixed rate, optionally with slower storage.
 `tests/service_load.py` measures latency, throughput, memory and storage reads
 with 1 to 64 concurrent clients over a built index, using the 300 seeded
 queries and checking every page against `mail-index query`. The method,

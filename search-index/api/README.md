@@ -49,8 +49,9 @@ alongside `query` to get HTTP 409 `partial_coverage` instead of potentially
 incomplete hits. Other failures include 403 `access_denied`, 400
 `invalid_query`, `unsupported_query` or `invalid_cursor`, 410 `cursor_expired`,
 422 `budget_exhausted`, 429 `throttled`, and 503 for unavailable or stale index
-or policy. The gateway uses a process-wide request budget, configurable via
-`--requests-per-second`.
+or policy. The gateway answers up to 128 requests at once; further connections
+wait. It uses a process-wide request budget, 100 a second by default and
+configurable via `--requests-per-second`.
 
 ## MCP
 
