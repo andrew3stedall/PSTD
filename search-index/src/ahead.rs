@@ -101,8 +101,44 @@ struct State<W: Work> {
     waiting: bool,
 }
 
+/// Runs a search. `take` gets the matches of each part in order and returns the cutoff for
+/// the parts after it.
+pub(crate) fn run<W: Work>(
+    work: &W,
+    crew: &Crew,
+    routes: usize,
+    mut cutoff: W::Cutoff,
+    reads: &Reads,
+    mut take: impl FnMut(W::Found) -> Res<W::Cutoff>,
+) -> Res<()> {
+    let ahead = Ahead::new(work, crew, routes, cutoff);
+    let mut masks = vec![None; routes];
+    std::thread::scope(|scope| {
+        let _end = End(&ahead);
+        'places: for place in 0..work.places() {
+            if work.beyond(place, cutoff) {
+                break;
+            }
+            for &(route, bit) in work.routes(place) {
+                let mask = match masks[route] {
+                    Some(mask) => mask,
+                    None => *masks[route].insert(ahead.route(scope, route, reads)?),
+                };
+                if mask >> bit & 1 == 0 {
+                    continue 'places;
+                }
+            }
+            cutoff = take(ahead.search(scope, place, cutoff, reads)?)?;
+            if crew.each > 0 {
+                lock(&ahead.state).cutoff = cutoff;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// One search and its extra threads.
-pub(crate) struct Ahead<'a, W: Work> {
+struct Ahead<'a, W: Work> {
     work: &'a W,
     crew: &'a Crew,
     state: Mutex<State<W>>,
@@ -115,7 +151,7 @@ pub(crate) struct Ahead<'a, W: Work> {
 }
 
 impl<'a, W: Work> Ahead<'a, W> {
-    pub fn new(work: &'a W, crew: &'a Crew, routes: usize, cutoff: W::Cutoff) -> Self {
+    fn new(work: &'a W, crew: &'a Crew, routes: usize, cutoff: W::Cutoff) -> Self {
         Self {
             work,
             crew,
@@ -136,46 +172,40 @@ impl<'a, W: Work> Ahead<'a, W> {
         }
     }
 
-    /// Tells what the search has found so far.
-    pub fn set_cutoff(&self, cutoff: W::Cutoff) {
-        if self.crew.each > 0 {
-            lock(&self.state).cutoff = cutoff;
-        }
-    }
-
     /// The mask of a routing pack. The search asks for each pack once.
-    pub fn route<'s>(&'s self, scope: &'s Scope<'s, '_>, route: usize, reads: &Reads) -> Res<u64> {
+    fn route<'s>(&'s self, scope: &'s Scope<'s, '_>, route: usize, reads: &Reads) -> Res<u64> {
         if self.crew.each == 0 {
             return self.work.route(route, reads);
         }
-        let ready = self.take(|s| match s.routes.remove(&route) {
-            Some(Slot::Done(v)) => Some(Some(v)),
-            Some(Slot::Busy) => {
-                s.routes.insert(route, Slot::Busy);
-                None
-            }
+        let ready = self.wait(|s| match s.routes.get(&route) {
+            Some(Slot::Busy) => None,
+            Some(Slot::Done(_)) => Some(s.routes.remove(&route)),
             None => {
                 s.masks[route] = Some(None);
                 Some(None)
             }
         });
-        let (mask, own) = ready.unwrap_or_else(|| {
-            let own = Reads::default();
-            (self.work.route(route, &own), own)
-        });
+        let (mask, own) = match ready {
+            Some(Slot::Done(output)) => output,
+            _ => {
+                let own = Reads::default();
+                (self.work.route(route, &own), own)
+            }
+        };
         let mask = mask?;
         reads.absorb(&own);
-        {
+        let reach = {
             let mut s = lock(&self.state);
             s.masks[route] = Some(Some(mask));
             s.used.0 += 1;
-        }
-        self.grow(scope);
+            self.reach(&s).1
+        };
+        self.grow(scope, reach);
         Ok(mask)
     }
 
     /// The matches of the part at `place`, for the current cutoff.
-    pub fn search<'s>(
+    fn search<'s>(
         &'s self,
         scope: &'s Scope<'s, '_>,
         place: usize,
@@ -185,19 +215,16 @@ impl<'a, W: Work> Ahead<'a, W> {
         if self.crew.each == 0 {
             return self.work.search(place, cutoff, reads);
         }
-        let ready = self.take(|s| match s.parts.remove(&place) {
-            Some(Slot::Done(v)) => Some(Some(v)),
-            Some(Slot::Busy) => {
-                s.parts.insert(place, Slot::Busy);
-                None
-            }
+        let ready = self.wait(|s| match s.parts.get(&place) {
+            Some(Slot::Busy) => None,
+            Some(Slot::Done(_)) => Some(s.parts.remove(&place)),
             None => {
                 s.next = s.next.max(place + 1);
                 Some(None)
             }
         });
         let (found, own) = match ready {
-            Some((of, output)) if of == cutoff => output,
+            Some(Slot::Done((of, output))) if of == cutoff => output,
             _ => {
                 let own = Reads::default();
                 (self.work.search(place, cutoff, &own), own)
@@ -205,13 +232,17 @@ impl<'a, W: Work> Ahead<'a, W> {
         };
         let found = found?;
         reads.absorb_part(&own);
-        lock(&self.state).used.1 += 1;
-        self.grow(scope);
+        let reach = {
+            let mut s = lock(&self.state);
+            s.used.1 += 1;
+            self.reach(&s).1
+        };
+        self.grow(scope, reach);
         Ok(found)
     }
 
     /// Waits while an extra thread is busy with what the search needs now.
-    fn take<T>(&self, mut look: impl FnMut(&mut State<W>) -> Option<T>) -> T {
+    fn wait<T>(&self, mut look: impl FnMut(&mut State<W>) -> Option<T>) -> T {
         let mut s = lock(&self.state);
         loop {
             if let Some(v) = look(&mut s) {
@@ -232,8 +263,7 @@ impl<'a, W: Work> Ahead<'a, W> {
 
     /// Lets the extra threads go on after the search used a result, with one more if they
     /// may look further ahead than there are threads.
-    fn grow<'s>(&'s self, scope: &'s Scope<'s, '_>) {
-        let reach = self.reach(&lock(&self.state)).1;
+    fn grow<'s>(&'s self, scope: &'s Scope<'s, '_>, reach: usize) {
         self.more.notify_one();
         if self.helpers.load(Relaxed) >= reach {
             return;
@@ -337,7 +367,7 @@ impl<'a, W: Work> Ahead<'a, W> {
 }
 
 /// Stops the extra threads of a search when it ends in any way.
-pub(crate) struct End<'a, 'b, W: Work>(pub &'a Ahead<'b, W>);
+struct End<'a, 'b, W: Work>(&'a Ahead<'b, W>);
 
 impl<W: Work> Drop for End<'_, '_, W> {
     fn drop(&mut self) {
@@ -351,4 +381,147 @@ impl<W: Work> Drop for End<'_, '_, W> {
 /// Malformed input can make a decoder panic. The search must hear about that.
 fn guard<T>(work: impl FnOnce() -> Res<T>) -> Res<T> {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err("internal error".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Parts with numbers for matches. The search wants the first ones from `cutoff` up.
+    struct Fake {
+        routes: Vec<Vec<(usize, usize)>>,
+        seed: u64,
+        /// Place that fails, or panics.
+        bad: Option<(usize, bool)>,
+        started: AtomicUsize,
+    }
+
+    impl Fake {
+        fn new(places: usize, seed: u64) -> Self {
+            Self {
+                routes: (0..places).map(|p| vec![(p / 8, p % 8)]).collect(),
+                seed,
+                bad: None,
+                started: AtomicUsize::new(0),
+            }
+        }
+
+        fn random(&self, at: usize) -> u64 {
+            (at as u64 + 1)
+                .wrapping_mul(self.seed | 1)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                >> 40
+        }
+    }
+
+    impl Work for Fake {
+        type Cutoff = Option<usize>;
+        type Found = Vec<usize>;
+
+        fn places(&self) -> usize {
+            self.routes.len()
+        }
+
+        fn routes(&self, place: usize) -> &[(usize, usize)] {
+            &self.routes[place]
+        }
+
+        fn beyond(&self, place: usize, cutoff: Option<usize>) -> bool {
+            cutoff.is_some_and(|c| place > c)
+        }
+
+        fn route(&self, route: usize, reads: &Reads) -> Res<u64> {
+            reads.add(1, 1000 + route as u64);
+            std::thread::sleep(Duration::from_micros(self.random(route) % 200));
+            Ok(self.random(route + 1000))
+        }
+
+        fn search(&self, place: usize, cutoff: Option<usize>, reads: &Reads) -> Res<Vec<usize>> {
+            self.started.fetch_add(1, Relaxed);
+            // Known cutoffs change the reads.
+            reads.add(2 + cutoff.map_or(0, |c| c as u64), place as u64);
+            std::thread::sleep(Duration::from_micros(self.random(place) % 300));
+            match self.bad {
+                Some((p, false)) if p == place => Err(format!("place {p}").into()),
+                Some((p, true)) if p == place => panic!(),
+                _ => Ok(vec![place; self.random(place + 5000) as usize % 3]),
+            }
+        }
+    }
+
+    /// Everything a caller can see of a search that wants `limit` matches.
+    fn outcome(
+        work: &Fake,
+        crew: &Crew,
+        limit: usize,
+    ) -> (Vec<usize>, Option<String>, Option<[u64; 2]>) {
+        let (reads, mut all) = (Reads::default(), vec![]);
+        let routes = work.places().div_ceil(8);
+        let result = run(work, crew, routes, None, &reads, |mut found| {
+            all.append(&mut found);
+            // Parts up to 3 places behind the last match still count.
+            Ok(all.get(limit - 1).map(|&last| last + 3))
+        });
+        let error = result.err().map(|e| e.to_string());
+        // A failed search does not report its reads.
+        let counted = [reads.count.get(), reads.bytes.get()];
+        let counted = error.is_none().then_some(counted);
+        (all, error, counted)
+    }
+
+    #[test]
+    fn threads_do_not_change_the_result() {
+        for seed in 1..40 {
+            let mut work = Fake::new(seed as usize * 5, seed);
+            if seed % 5 == 0 {
+                work.bad = Some((seed as usize * 3, false));
+            }
+            for limit in [1, 7, 1000] {
+                let want = outcome(&work, &Crew::default(), limit);
+                for each in [1, 4, 16] {
+                    let crew = Crew::new(each);
+                    assert_eq!(outcome(&work, &crew, limit), want);
+                    assert_eq!(crew.busy.load(Relaxed), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_panic_reaches_the_search() {
+        let mut work = Fake::new(64, 3);
+        for place in 0..64 {
+            work.bad = Some((place, true));
+            let crew = Crew::new(8);
+            let got = catch_unwind(AssertUnwindSafe(|| outcome(&work, &crew, 1000).1));
+            // The search panics itself, hears of it, or a routing pack ruled the part out.
+            assert!(!matches!(got, Ok(Some(e)) if e != "internal error"));
+            assert_eq!(crew.busy.load(Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn a_short_search_starts_little() {
+        let mut work = Fake::new(1000, 1);
+        work.routes = vec![vec![]; 1000];
+        let used = {
+            outcome(&work, &Crew::default(), 1);
+            work.started.swap(0, Relaxed)
+        };
+        outcome(&work, &Crew::new(64), 1);
+        assert!(work.started.load(Relaxed) <= 3 * used);
+    }
+
+    #[test]
+    fn searches_share_the_threads() {
+        let crew = Crew::new(2);
+        let hired: Vec<_> = std::iter::from_fn(|| crew.hire()).collect();
+        assert_eq!(hired.len(), 2 * FULL_SEARCHES);
+        let work = Fake::new(50, 9);
+        assert_eq!(
+            outcome(&work, &crew, 1000),
+            outcome(&work, &Crew::default(), 1000)
+        );
+    }
 }

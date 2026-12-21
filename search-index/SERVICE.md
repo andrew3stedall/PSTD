@@ -58,6 +58,10 @@ page slot. Requests have a 64 KiB frame limit, a maximum 60-second cursor lease,
 and an index read budget (`--read-budget-mib`, 128 by default) that returns `budget_exhausted` without a partial
 page. The estimate counts, for each part a request searches, the part's footer, every
 4096-byte page it reads, and once each page of the checksum table that those pages need.
+A search that goes on past the first parts of the index searches coming parts on extra
+threads, so that slow storage answers many reads at once. `--read-ahead N` limits one search
+to N extra threads (16 by default, 0 for none) and all searches together to 8 times as many.
+It does not change results, read counts or budget errors.
 The listener supports up to 384 connections. `--lease-seconds` can shorten leases.
 
 ## Validation and benchmark

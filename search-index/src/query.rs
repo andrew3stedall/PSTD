@@ -1,6 +1,6 @@
 //! The reference reader: parses queries, searches parts newest first, prints hits.
 use crate::{
-    ahead::{Ahead, Crew, End, Work},
+    ahead::{self, Crew, Work},
     bits::Fields,
     flow::{lock, parallel},
     part::*,
@@ -1359,7 +1359,17 @@ impl Index {
             in_range,
             has_filters,
         };
-        let mut found = self.hunt(&hunt, &reads)?;
+        let mut found: Vec<Candidate> = vec![];
+        let routes = self.routings.len();
+        ahead::run(&hunt, &self.crew, routes, None, &reads, |mut more| {
+            found.append(&mut more);
+            found.sort_by_key(|c| c.age);
+            // The count only grows, so the request cannot succeed any more.
+            if access.is_some_and(|a| reads.bytes.get() > a.byte_budget) {
+                return Err(BudgetExhausted.into());
+            }
+            Ok(found.get(q.limit - 1).map(|c| c.age))
+        })?;
         // Messages sent at the time of the last hit compete by key.
         if let Some(last) = found.get(q.limit - 1).map(|c| c.age) {
             found.retain(|c| c.age <= last);
@@ -1383,43 +1393,6 @@ impl Index {
                 reads: reads.count.get(),
                 bytes: reads.bytes.get(),
             },
-        })
-    }
-
-    /// Candidates for the hits, newest first.
-    fn hunt(&self, hunt: &Hunt, reads: &Reads) -> Res<Vec<Candidate>> {
-        let limit = hunt.query.limit;
-        let mut masks = vec![None; self.routings.len()];
-        let mut found: Vec<Candidate> = vec![];
-        let ahead = Ahead::new(hunt, &self.crew, masks.len(), None);
-        std::thread::scope(|scope| {
-            let _end = End(&ahead);
-            'parts: for place in 0..hunt.places() {
-                let cutoff = found.get(limit - 1).map(|c| c.age);
-                if hunt.beyond(place, cutoff) {
-                    break;
-                }
-                ahead.set_cutoff(cutoff);
-                for &(route, slot) in hunt.routes(place) {
-                    let mask = match masks[route] {
-                        Some(mask) => mask,
-                        None => *masks[route].insert(ahead.route(scope, route, reads)?),
-                    };
-                    if (mask >> slot) & 1 == 0 {
-                        continue 'parts;
-                    }
-                }
-                found.append(&mut ahead.search(scope, place, cutoff, reads)?);
-                found.sort_by_key(|c| c.age);
-                // The count only grows, so the request cannot succeed any more.
-                if hunt
-                    .access
-                    .is_some_and(|a| reads.bytes.get() > a.byte_budget)
-                {
-                    return Err(BudgetExhausted.into());
-                }
-            }
-            Ok(found)
         })
     }
 
