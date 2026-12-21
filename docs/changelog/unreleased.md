@@ -2,6 +2,13 @@
 
 _Last reviewed: 15 December 2026._
 
+## The search gateway answers requests in parallel (#704)
+
+`search-index/api/server.py` answers up to 128 requests at once instead of one, so a slow search no
+longer delays the others. Its default request budget is 100 a second, up from 30.
+At 50 searches a second over a 15M-message index on local disk, every search finished within
+0.5 s. The old gateway took over one second for a third of them.
+
 ## Searches read the index from disk in parallel (#700, #701)
 
 `mail-index serve` searches coming index parts on up to 32 extra threads while reads wait for
