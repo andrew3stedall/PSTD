@@ -2,6 +2,43 @@
 
 _Last reviewed: 15 December 2026._
 
+## Compressed RTF bodies from Outlook decode (#607)
+
+PSTD checked a compressed RTF body with the wrong CRC variant, so every body Outlook
+compressed was reported as `rtf_invalid_header_crc_size_or_budget`. It now uses the
+[MS-OXRTFCP] checksum: `email_content.jsonl` has the decoded RTF, `special_items.jsonl`
+and `mime_parts.jsonl` mark the RTF part available, `pstd-rtf` writes the decoded RTF,
+and `pstd-eml` marks its RTF attachment available. The existing recovery of HTML from
+`\fromhtml1` RTF now also applies to compressed bodies, so a message with such a body and
+no HTML body gains a derived `text/html` part. A compressed body must end with its end
+marker at exactly its raw size, and may only copy from dictionary slots already
+written. HTML is recovered only when the RTF starts `{\rtf1`, `\fromhtml1` is one of the first ten
+tokens of its header and no other `\fromhtml` or `\fromtext` is, and nothing follows the document's group.
+`\binN` data is never read as markup, `\htmlrtf0` ends RTF-only content, and an
+`\htmltag` inside a font table or other non-HTML destination stays hidden. Escaped bytes
+are read as Windows-1252 only, so another document code page (`\ansicpg`, `\mac`, `\pc`
+or `\pca`) recovers nothing; a font's own `\fcharset` is not considered. A `\uN` Unicode
+character, which is not decoded yet, or an unknown control symbol also recovers nothing;
+special characters such as `\~`, `\emdash` and `\lquote` are decoded. A bare
+`\htmltag` outside a `{\*\htmltag` group, or a `\*` not at the start of a group, is
+malformed. A malformed control escape makes RTF invalid. Uncompressed RTF is accepted with either raw size and
+any CRC, as [MS-OXRTFCP] says readers ignore it. An escaped brace or `\binN` data in RTF
+no longer counts as a group. The stored body bytes in `bodies/` are unchanged.
+
+## Deleted Items from the store, and reconciled folder counts (#604)
+
+Deleted Items is now the folder the message store names as its wastebasket, checked
+against the store's own UID, instead of a folder name, so localized names such as
+`Éléments supprimés` are found. That folder has `folder_role: "deleted_items"`, and
+its subtree and normal messages in it have `visibility: "deleted"` in `items.jsonl`.
+Unless `--include-deleted` is set they route as `filtered_deleted` and named output
+profiles such as EML and mbox no longer write them, matching readpst without `-D`
+for English mailboxes; canonical records are unchanged.
+Folders now report `item_count_unread`, `item_count_associated`, `has_subfolders` and
+a decoded `child_folder_count`, and `item_routing_counts.jsonl` adds
+`associated_item_count`, `deleted_item_count` and a `count_status` that compares
+decoded items with each folder's own counts.
+
 ## The search gateway answers requests in parallel (#704)
 
 `search-index/api/server.py` answers up to 128 requests at once instead of one, so a slow search no

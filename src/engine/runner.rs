@@ -25,7 +25,8 @@ use crate::output::thunderbird::render_typed_outputs;
 use crate::progress::{ProgressEvent, ProgressEventType};
 use crate::pst::capability::{InputCapability, InputCapabilityStatus};
 use crate::pst::item_envelope::{
-    apply_item_routing_policy, build_item_routing_counts, routed_message_keys,
+    apply_item_routing_policy, build_item_routing_counts, filtered_deleted_keys,
+    routed_message_keys,
 };
 use crate::pst::item_routing::ItemTypeFilter;
 use crate::pst::limits::InputLimits;
@@ -71,8 +72,21 @@ pub fn run_extract(config: ExtractConfig) -> PstdResult<ExtractionSummary> {
     );
     apply_item_routing_policy(&mut metadata.items, config.readpst.routing_policy());
     metadata.item_routing_counts = build_item_routing_counts(&metadata.folders, &metadata.items);
+    // A `-t` filter selects routed items. Without one every item is written,
+    // except Deleted Items content unless `--include-deleted`, as readpst
+    // skips Deleted Items without `-D`.
     let output_message_keys = match config.readpst.item_type_filter {
-        ItemTypeFilter::All => None,
+        ItemTypeFilter::All => {
+            let deleted = filtered_deleted_keys(&metadata.items);
+            (!deleted.is_empty()).then(|| {
+                metadata
+                    .messages
+                    .iter()
+                    .map(|record| record.message_key.clone())
+                    .filter(|key| !deleted.contains(key))
+                    .collect()
+            })
+        }
         _ => Some(routed_message_keys(&metadata.items)),
     };
     let output_messages =

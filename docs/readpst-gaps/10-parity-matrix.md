@@ -148,7 +148,7 @@ PSTD-unsupported statuses. None are promoted to ordinary email.
 | CLI-05 | Overwrite/unique output policy | Partial | Explicit policy in run config and adapter tests. |
 | CLI-06 | Fallback charset (`-C`) | Partial | Validated `iso-8859-1`, `windows-1252`/`cp1252`, `utf-8`, Shift-JIS/`cp932`, GBK/`cp936`, EUC-KR/`cp949`, and Big5/`cp950` fallbacks reach message, folder, table-row attachment, and embedded-message property contexts; supported per-context `PR_MESSAGE_CODEPAGE`/`PR_INTERNET_CPID` values now select String8 decoding, with raw evidence/provenance, explicit malformed-conversion counts, and fail-closed conflicts. Broader item-level and producer corpus coverage remains open. |
 | CLI-07 | Prefer UTF-8 (`-8`) | Partial | Explicit body/output encoding policy with raw-byte retention. |
-| CLI-08 | Include deleted items (`-D`) | Gap | Deleted traversal, filter, counts, and scoped records. |
+| CLI-08 | Include deleted items (`-D`) | Partial | Deleted Items is identified from the store's `PidTagIpmWastebasketEntryId` (provider UID checked against `PidTagRecordKey`), not a folder name (#604). Its subtree has `visibility: deleted`; without `--include-deleted` its items route as `filtered_deleted` and named output profiles do not write them, with or without `-t`; canonical records are kept. Identified on all four upstream fixtures, including the French `Éléments supprimés`, and end to end on the synthetic generator's populated Deleted Items. Intended divergence: readpst 0.6.76 matches the display name `Deleted Items` case-insensitively (from its source), so it writes localized wastebaskets PSTD skips and skips a non-wastebasket folder of that name PSTD writes. |
 | CLI-09 | Item-type filter (`-t`) | Partial | Applied to every named mail/typed output projection through routed source identities; broad mixed-folder differential evidence remains. |
 | CLI-10 | Attachment extension allow-list (`-a`) | Implemented | Normalized case-insensitive filtering applies across mailbox, separate, KMail, and MSG/EML projections; filtered decisions are explicit and canonical attachment records/payloads remain complete. |
 | CLI-11 | Suppress synthetic RTF attachment (`-b`) | Partial | Adapter policy that does not erase canonical RTF evidence. |
@@ -176,9 +176,9 @@ PSTD-unsupported statuses. None are promoted to ordinary email.
 | ID | Capability | Status | Closure evidence |
 |---|---|---|---|
 | ITEM-01 | Folder hierarchy and paths | Partial | Complete folder ownership across producers and duplicate-name cases. |
-| ITEM-02 | Content/unread/associated/child counts | Partial | Counts reconcile with typed item statuses. |
+| ITEM-02 | Content/unread/associated/child counts | Partial | Folders carry content, unread and associated counts and the subfolder flag from their own properties, and decoded child counts (#604). `item_routing_counts.jsonl` reconciles distinct decoded normal and associated items, and the subfolder flag against decoded children, in `count_status`; unread counts are not yet reconciled. Every folder on the four upstream fixtures reconciles its content count; tika-various-body-types Inbox reports 228 associated items with no associated nodes in the PST, recorded as `counts_differ`. Search folders are not reconciled. |
 | ITEM-03 | Mixed item types in one folder | Partial | Production routing statuses plus a synthetic mixed-folder class matrix; an admissible mixed PST and typed output adapters remain required. |
-| ITEM-04 | Deleted and associated contents | Gap | Visible/deleted/associated filtering with explicit counts. |
+| ITEM-04 | Deleted and associated contents | Partial | Visible, deleted and associated items carry explicit visibility and per-folder counts (#604). `--include-deleted` controls deleted items in routing and named profiles; `--include-associated` controls routing only under `-t`. Orphaned associated rows (a folder count with no decodable nodes) are reported, not recovered. Physically deleted record recovery is out of scope. |
 | ITEM-05 | Ordinary note/email | Partial | Broader message metadata/body/attachment corpus. |
 | ITEM-06 | Schedule/meeting email | Gap | Email plus validated `text/calendar` part. |
 | ITEM-07 | Appointment/event | Partial | Typed appointment record and deterministic iCalendar profile; recurrence/date property corpus remains required. |
@@ -203,7 +203,7 @@ PSTD-unsupported statuses. None are promoted to ordinary email.
 | MSG-10 | RFC 2231 filename encoding | Implemented | Generated MIME name/filename parameters use deterministic UTF-8 percent encoding with ASCII fallbacks and continuations; normalized filenames are covered in both EML and MSG compatibility projections. |
 | BODY-01 | Plain text | Partial | Charset and body-only producer coverage, including validated String8 code-page selection and four common East Asian code pages; broader item-level and producer coverage remains open. |
 | BODY-02 | HTML binary/string forms | Partial | Valid direct HTML, locator, raw, and malformed cases. |
-| BODY-03 | Compressed/generic RTF | Partial | Generic RTF payload preservation and decompression corpus. |
+| BODY-03 | Compressed/generic RTF | Partial | LZFu bodies decode under the [MS-OXRTFCP] checksum, pinned by the specification's example and four Outlook-written fixture bodies; a wider producer corpus remains. |
 | BODY-04 | RTF-to-HTML `fromhtml` | Partial | Broader valid and invalid RTF/HTML fixtures. |
 | BODY-05 | Report text | Gap | Report record and multipart/report output. |
 | BODY-06 | Encrypted text/HTML preservation | Partial | Valid `PR_ENCRYPTED_BODY`/`PR_ENCRYPTED_HTML_BODY` bytes are retained as hashed opaque body artefacts, projected as non-authoritative base64 MIME, and rejected when reference-shaped or over-limit; broad encrypted-item and reader differential corpus remains. |

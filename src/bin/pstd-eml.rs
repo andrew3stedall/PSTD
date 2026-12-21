@@ -12,22 +12,11 @@ use pstd::output::metadata::{AttachmentRecord, BodyRecord, MessageRecord, Recipi
 use pstd::pst::attachments::{AttachmentMetadata, AttachmentPayload};
 use pstd::pst::messages::BodyPayload;
 use pstd::pst::payload_bytes::PayloadBytes;
+use pstd::pst::rtf;
 
-const LZFU_MAGIC: u32 = 0x7546_5a4c;
-const MELA_MAGIC: u32 = 0x414c_454d;
-const INITIAL_DICTIONARY: &[u8] = b"{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx";
 const ALTERNATIVE_BOUNDARY: &str = "pstd-alternative-7f6a8d2b";
 const MIXED_BOUNDARY: &str = "pstd-mixed-3e2b1a9c";
 const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
-const SKIP_DESTINATIONS: &[&str] = &[
-    "fonttbl",
-    "colortbl",
-    "stylesheet",
-    "info",
-    "pict",
-    "object",
-    "generator",
-];
 
 fn main() {
     if let Err(error) = run() {
@@ -455,9 +444,7 @@ fn bodies_by_message(payloads: &[BodyPayload]) -> BTreeMap<String, MessageBodies
                 if entry.rtf.is_none() {
                     entry.rtf = Some(payload.bytes.clone());
                 }
-                entry.html = validated_rtf(&payload.bytes)
-                    .and_then(|rtf| String::from_utf8(rtf).ok())
-                    .and_then(|rtf| recover_html(&rtf));
+                entry.html = rtf::validate(&payload.bytes).recovered_html;
             }
             _ => {}
         }
@@ -963,262 +950,8 @@ fn push_part(output: &mut String, content_type: &str, body: &str) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct HtmlState {
-    skip: bool,
-    htmltag: bool,
-    ignorable: bool,
-}
-
-fn recover_html(rtf: &str) -> Option<String> {
-    if !rtf.starts_with("{\\rtf") || !rtf.contains("\\fromhtml1") {
-        return None;
-    }
-    let bytes = rtf.as_bytes();
-    let mut output = String::new();
-    let mut stack = vec![HtmlState {
-        skip: false,
-        htmltag: false,
-        ignorable: false,
-    }];
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'{' => {
-                let mut state = *stack.last()?;
-                state.ignorable = false;
-                stack.push(state);
-                index += 1;
-            }
-            b'}' => {
-                if stack.len() == 1 {
-                    return None;
-                }
-                stack.pop();
-                index += 1;
-            }
-            b'\\' => {
-                let (word, number, next) = read_control(bytes, index)?;
-                index = next;
-                let state = stack.last_mut()?;
-                match word.as_str() {
-                    "*" => state.ignorable = true,
-                    "htmltag" => {
-                        state.htmltag = true;
-                        state.skip = false;
-                    }
-                    "htmlrtf" => state.skip = true,
-                    "par" | "line" if !state.skip => output.push('\n'),
-                    "tab" if !state.skip => output.push('\t'),
-                    "hex" if !state.skip => output.push(cp1252_char(number? as u8)?),
-                    "{" | "}" | "\\" if !state.skip => output.push_str(&word),
-                    destination if SKIP_DESTINATIONS.contains(&destination) => state.skip = true,
-                    _ if state.ignorable && !state.htmltag => state.skip = true,
-                    _ => {}
-                }
-            }
-            byte => {
-                if !stack.last()?.skip && byte != b'\r' && byte != b'\n' {
-                    output.push(byte as char);
-                }
-                index += 1;
-            }
-        }
-    }
-    if stack.len() != 1 {
-        return None;
-    }
-    let html = output.trim().to_string();
-    if html.is_empty()
-        || !html.contains('<')
-        || !html.contains('>')
-        || html.contains("{\\rtf")
-        || html.contains("\\htmltag")
-        || html.contains('\\')
-    {
-        return None;
-    }
-    Some(html)
-}
-
-fn read_control(input: &[u8], start: usize) -> Option<(String, Option<i32>, usize)> {
-    let mut index = start.checked_add(1)?;
-    let first = *input.get(index)?;
-    if matches!(first, b'{' | b'}' | b'\\') {
-        return Some(((first as char).to_string(), None, index + 1));
-    }
-    if first == b'\'' {
-        let hex = std::str::from_utf8(input.get(index + 1..index + 3)?).ok()?;
-        let value = u8::from_str_radix(hex, 16).ok()?;
-        return Some(("hex".to_string(), Some(i32::from(value)), index + 3));
-    }
-    if !first.is_ascii_alphabetic() {
-        return Some(((first as char).to_string(), None, index + 1));
-    }
-    let word_start = index;
-    while input.get(index).is_some_and(u8::is_ascii_alphabetic) {
-        index += 1;
-    }
-    let word = std::str::from_utf8(input.get(word_start..index)?)
-        .ok()?
-        .to_string();
-    let mut sign = 1i32;
-    if input.get(index) == Some(&b'-') {
-        sign = -1;
-        index += 1;
-    }
-    let number_start = index;
-    while input.get(index).is_some_and(u8::is_ascii_digit) {
-        index += 1;
-    }
-    let number = if index > number_start {
-        Some(
-            std::str::from_utf8(input.get(number_start..index)?)
-                .ok()?
-                .parse::<i32>()
-                .ok()?
-                * sign,
-        )
-    } else {
-        None
-    };
-    if input.get(index) == Some(&b' ') {
-        index += 1;
-    }
-    Some((word, number, index))
-}
-
-fn cp1252_char(value: u8) -> Option<char> {
-    match value {
-        0x00..=0x7f | 0xa0..=0xff => char::from_u32(u32::from(value)),
-        0x80 => Some('€'),
-        0x82 => Some('‚'),
-        0x83 => Some('ƒ'),
-        0x84 => Some('„'),
-        0x85 => Some('…'),
-        0x86 => Some('†'),
-        0x87 => Some('‡'),
-        0x88 => Some('ˆ'),
-        0x89 => Some('‰'),
-        0x8a => Some('Š'),
-        0x8b => Some('‹'),
-        0x8c => Some('Œ'),
-        0x8e => Some('Ž'),
-        0x91 => Some('‘'),
-        0x92 => Some('’'),
-        0x93 => Some('“'),
-        0x94 => Some('”'),
-        0x95 => Some('•'),
-        0x96 => Some('–'),
-        0x97 => Some('—'),
-        0x98 => Some('˜'),
-        0x99 => Some('™'),
-        0x9a => Some('š'),
-        0x9b => Some('›'),
-        0x9c => Some('œ'),
-        0x9e => Some('ž'),
-        0x9f => Some('Ÿ'),
-        _ => None,
-    }
-}
-
 fn validated_rtf(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.starts_with(b"{\\rtf") {
-        return Some(bytes.to_vec());
-    }
-    let decoded = decompress_rtf(bytes)?;
-    decoded.starts_with(b"{\\rtf").then_some(decoded)
-}
-
-fn decompress_rtf(input: &[u8]) -> Option<Vec<u8>> {
-    if input.len() < 16 {
-        return None;
-    }
-    let compressed_size = read_u32(input, 0)? as usize;
-    let raw_size = read_u32(input, 4)? as usize;
-    let magic = read_u32(input, 8)?;
-    let expected_crc = read_u32(input, 12)?;
-    if compressed_size.checked_add(4)? != input.len() {
-        return None;
-    }
-    let payload = &input[16..];
-    match magic {
-        MELA_MAGIC => {
-            if expected_crc != 0
-                || compressed_size != raw_size
-                || payload.len().checked_add(12)? != raw_size
-            {
-                return None;
-            }
-            Some(payload.to_vec())
-        }
-        LZFU_MAGIC => {
-            if crc32(payload) != expected_crc {
-                return None;
-            }
-            let decoded = decompress_lzfu(payload, raw_size)?;
-            (decoded.len() == raw_size).then_some(decoded)
-        }
-        _ => None,
-    }
-}
-
-fn decompress_lzfu(input: &[u8], raw_size: usize) -> Option<Vec<u8>> {
-    let mut dictionary = [0u8; 4096];
-    dictionary[..INITIAL_DICTIONARY.len()].copy_from_slice(INITIAL_DICTIONARY);
-    let mut dictionary_position = INITIAL_DICTIONARY.len();
-    let mut output = Vec::with_capacity(raw_size);
-    let mut input_position = 0usize;
-    while output.len() < raw_size {
-        let flags = *input.get(input_position)?;
-        input_position += 1;
-        for bit in 0..8 {
-            if output.len() == raw_size {
-                break;
-            }
-            if flags & (1 << bit) == 0 {
-                let value = *input.get(input_position)?;
-                input_position += 1;
-                output.push(value);
-                dictionary[dictionary_position & 0x0fff] = value;
-                dictionary_position = (dictionary_position + 1) & 0x0fff;
-            } else {
-                let first = *input.get(input_position)? as usize;
-                let second = *input.get(input_position + 1)? as usize;
-                input_position += 2;
-                let mut reference = (first << 4) | (second >> 4);
-                let length = (second & 0x0f) + 2;
-                for _ in 0..length {
-                    if output.len() == raw_size {
-                        break;
-                    }
-                    let value = dictionary[reference & 0x0fff];
-                    reference = (reference + 1) & 0x0fff;
-                    output.push(value);
-                    dictionary[dictionary_position & 0x0fff] = value;
-                    dictionary_position = (dictionary_position + 1) & 0x0fff;
-                }
-            }
-        }
-    }
-    Some(output)
-}
-
-fn read_u32(input: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        input.get(offset..offset + 4)?.try_into().ok()?,
-    ))
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
-        }
-    }
-    !crc
+    rtf::validate(bytes).decoded
 }
 
 fn validated_message_date(message: &MessageRecord) -> Option<String> {
@@ -1480,6 +1213,10 @@ mod tests {
         let eml = String::from_utf8(eml).unwrap();
         assert!(eml.contains("Content-Type: application/rtf\r\n"));
         assert!(eml.contains("e1xydGYxXGFuc2kgUlRGIG9ubHl9"));
+    }
+
+    fn recover_html(rtf: &str) -> Option<String> {
+        rtf::validate(rtf.as_bytes()).recovered_html
     }
 
     #[test]
