@@ -128,6 +128,27 @@ pub fn count_storage_read() {
     STORAGE_READS.set(STORAGE_READS.get() + 1);
 }
 
+/// Opens a pack for reads all over it.
+///
+/// Each read asks for all it needs, so what the kernel reads beyond that is a guess. On hosts
+/// with a large read-ahead (4 MiB on Snowpark Container Services) such guesses made up most
+/// of the bytes read, and pushed useful pages out of the page cache.
+pub fn open_pack(path: &Path) -> Res<File> {
+    let file = File::open(path).map_err(|e| format!("cannot open a pack: {e}"))?;
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        use std::{ffi::c_int, os::fd::AsRawFd};
+        extern "C" {
+            fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
+        }
+        const POSIX_FADV_RANDOM: c_int = 1;
+        // SAFETY: the C library declares this function so, and it takes no pointers. A
+        // failure only means that the kernel goes on guessing.
+        unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM) };
+    }
+    Ok(file)
+}
+
 /// Fills `buf` from offset `at`.
 pub fn read_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
     if read_cached(file, buf, at) {
@@ -295,7 +316,7 @@ impl Pack {
         cache: Option<(u64, Arc<PageCache>)>,
         reads: &Reads,
     ) -> Res<Self> {
-        let file = File::open(path).map_err(|e| format!("cannot open a pack: {e}"))?;
+        let file = open_pack(path)?;
         if file.metadata()?.len() != want.bytes || u64::from(want.footer_len) > want.bytes {
             return Err(damaged());
         }
@@ -464,6 +485,22 @@ impl Pack {
             buf: SpanBuf::Owned(buf),
             range,
         })
+    }
+
+    /// Reads sections, given in file order, only to bring them into the page cache.
+    pub fn preload(&self, sections: &[Section], buf: &mut [u8]) -> Res<()> {
+        let mut ranges = sections.iter().map(|&s| self.footer.section(s)).peekable();
+        while let Some((mut at, mut end)) = ranges.next() {
+            while let Some(next) = ranges.next_if(|next| next.0 == end) {
+                end = next.1;
+            }
+            while at < end {
+                let len = (end - at).min(buf.len() as u64);
+                self.file.read_exact_at(&mut buf[..len as usize], at)?;
+                at += len;
+            }
+        }
+        Ok(())
     }
 
     pub fn all(&self, s: Section, reads: &Reads) -> Res<Span> {
@@ -1944,9 +1981,10 @@ struct ShelfInner<T> {
     hand: usize,
 }
 
-/// How many packs a shelf keeps open. A query that visits every part of a large index
-/// would otherwise open most of them again each time. Each open pack holds a file, so
-/// the number leaves room for 1024 other files below the process limit.
+/// How many packs a shelf keeps open. A query that visits every part of an index with more
+/// parts than this opens and decodes nearly all of them again each time, which takes four
+/// times the CPU. Each open pack holds a file and about 0.5 MB, so the number leaves room for
+/// 1024 other files below the process limit.
 fn keep_open() -> usize {
     static KEEP: OnceLock<usize> = OnceLock::new();
     *KEEP.get_or_init(|| {
@@ -1957,7 +1995,7 @@ fn keep_open() -> usize {
                 line.split_whitespace().nth(3)?.parse::<usize>().ok()
             })
             .unwrap_or(0);
-        soft.saturating_sub(1024).clamp(400, 8192)
+        soft.saturating_sub(1024).clamp(400, 1 << 15)
     })
 }
 

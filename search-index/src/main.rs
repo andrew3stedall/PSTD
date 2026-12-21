@@ -27,7 +27,7 @@ const USAGE: &str = "usage:
   mail-index query   --root DIR --manifest SHA --queries FILE
   mail-index list    --root DIR --manifest SHA
   mail-index serve   --root DIR --state DIR --socket PATH [--lease-seconds N]
-                     [--read-budget-mib N] [--read-ahead N]";
+                     [--read-budget-mib N] [--read-ahead N] [--preload-mib N]";
 
 /// Limits for building and compaction.
 pub struct Options {
@@ -138,6 +138,7 @@ fn run() -> Res<()> {
                 "lease-seconds",
                 "read-budget-mib",
                 "read-ahead",
+                "preload-mib",
             ];
             let args = Args::parse(rest, &names)?;
             return service::run(
@@ -147,6 +148,7 @@ fn run() -> Res<()> {
                 std::time::Duration::from_secs(args.number("lease-seconds", 60, 1)?.min(60) as u64),
                 (args.number("read-budget-mib", 128, 1)?.min(1 << 20) as u64) << 20,
                 args.number("read-ahead", 32, 0)?.min(256),
+                (args.number("preload-mib", 0, 0)?.min(1 << 24) as u64) << 20,
             );
         }
         "help" | "--help" | "-h" => {
