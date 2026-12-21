@@ -572,3 +572,102 @@ All 380 seeded CLI queries also returned identical ordered hits before and
 after. The search-index Rust tests passed (18 tests), as did the quick
 acceptance suite (23 passed, one memory stress test skipped), including
 byte-for-byte build determinism across thread counts.
+
+## Searching from disk with read-ahead (#700, #701)
+
+A search used to visit index parts one after another and wait for each storage read in turn.
+`mail-index serve` now searches coming parts on up to 32 extra threads (`--read-ahead`) while
+reads have to wait for storage. This run asks whether an index much larger than memory can then
+answer 50 searches/s within one second each.
+
+Yes at 15M, once the service has opened its parts. The 69.3 GB index is over four times the
+host's 16 GB of memory, close to the ratio of a 45M index (208 GB) on a 28 GiB node.
+
+### 50 searches/s from disk
+
+`service_offered.py` starts requests at random times, uses every query once, counts latency from
+the planned start and checks every response. These runs offered 1,984 searches in 40 s, from an
+evicted page cache. `slow_read.c` adds 0.5 ms to each read that misses the page cache, on top of
+the local disk's own time, to resemble a Snowflake block volume (0.57 ms per read). The service was
+limited to 6 hardware threads, like a CPU_X64_M node, except where noted.
+
+| Service | p50 / p95 / p99 / max ms | Over 1 s | Max in the last 20 s |
+|---|---:|---:|---:|
+| No read-ahead (as before) | 46.4 / 1,494 / 3,933 / 6,192 | 148 | 3,731 |
+| Read-ahead | 35.9 / 344 / 833 / 2,240 | 14 | 622 |
+| Read-ahead, 5 warm-up searches (1.6 s) | 37.5 / 323 / 587 / 1,245 | 1 | 593 |
+| Read-ahead, no added delay | 32.7 / 338 / 782 / 2,170 | 13 | 639 |
+| Read-ahead, all 12 threads | 16.1 / 124 / 243 / 766 | 0 | 243 |
+| Read-ahead, all 12 threads, 100 searches/s for 20 s | 110.5 / 653 / 1,183 / 2,085 | 34 | 1,183 (last 10 s) |
+
+* **The start is the hard part.** The first search that visits a part has to open it. With 50
+  searches/s from the first moment, all searches over one second fell into the first 20 s. A few
+  searches that visit every part, before the service is announced, remove nearly all of them.
+* **CPU is the next limit.** Results with 6 threads are the same with and without the read
+  delay, and twice as good with 12. A cold search costs 61 to 94 ms of CPU, so 50 searches/s
+  can keep 3 to 5 CPUs busy at 15M.
+* **Storage must sustain about 20,000 reads/s.** A search made about 370 reads that missed the
+  page cache, 5.7 MB in all. That is above the 10,000 IOPS volume measured in
+  [search speed on SPCS](search-index-spcs-speed.md#block-volume-settings).
+* All runs used `--read-budget-mib 1024`. With the default of 128, one of these searches
+  returned `budget_exhausted`, as it does without read-ahead.
+* Service memory peaked at 1.4 GiB, the same as without read-ahead.
+* With an earlier revision on 12 threads, 16, 32 and 64 extra threads gave p99 of 432, 309 and 298 ms,
+  so the default is 32.
+
+### Closed-loop waves
+
+The method above, `main` (`89227bd`) against this change, without a read delay. Hits digests
+`5fc0da52…` (1M) and `7736b82e…` (15M) are unchanged, and so are the logical bytes of every wave.
+
+| Index | Cache | Clients | Before p50 / p95 / p99 ms, requests/s | After |
+|---|---|---:|---:|---:|
+| 1M | Cold | 1 | 10.3 / 87.1 / 143.8, 42.5 | 8.3 / 20.5 / 46.4, 103.6 |
+| 1M | Cold | 4 | 14.0 / 115.0 / 246.8, 113.0 | 14.2 / 45.7 / 91.7, 220.2 |
+| 1M | Cold | 16 | 19.7 / 196.1 / 423.6, 250.3 | 36.1 / 187.8 / 251.1, 270.8 |
+| 1M | Cold | 64 | 52.2 / 547.1 / 773.8, 301.9 | 136.8 / 536.6 / 1,062.1, 256.8 |
+| 1M | Warm | 1 | 6.2 / 20.1 / 26.1, 132.4 | 6.1 / 19.2 / 22.7, 139.9 |
+| 1M | Warm | 4 | 9.2 / 28.5 / 33.7, 360.6 | 9.1 / 28.8 / 35.1, 353.1 |
+| 1M | Warm | 16 | 23.8 / 83.9 / 105.9, 527.9 | 24.1 / 83.9 / 105.5, 521.6 |
+| 1M | Warm | 64 | 78.9 / 429.8 / 582.9, 517.0 | 79.1 / 423.5 / 561.5, 521.1 |
+| 15M | Cold | 1 | 21.6 / 735.9 / 1,314.3, 9.0 | 9.2 / 70.3 / 105.9, 55.8 |
+| 15M | Cold | 4 | 25.7 / 880.1 / 1,637.0, 27.1 | 20.8 / 162.1 / 246.2, 92.8 |
+| 15M | Cold | 16 | 32.9 / 1,408.8 / 2,570.1, 54.1 | 84.8 / 579.0 / 929.8, 89.3 |
+| 15M | Cold | 64 | 82.7 / 2,610.6 / 3,335.4, 93.8 | 386.4 / 1,735.4 / 2,881.6, 91.3 |
+| 15M | Warm | 1 | 6.8 / 53.0 / 94.2, 69.2 | 6.7 / 50.9 / 66.6, 78.3 |
+| 15M | Warm | 4 | 9.8 / 74.7 / 100.5, 206.6 | 10.1 / 73.9 / 103.0, 206.1 |
+| 15M | Warm | 16 | 22.6 / 205.9 / 304.4, 312.8 | 22.8 / 207.6 / 308.7, 308.0 |
+| 15M | Warm | 64 | 67.5 / 1,020.6 / 1,516.1, 289.9 | 66.7 / 1,102.7 / 1,667.2, 275.4 |
+
+* **Warm searches are unchanged within run-to-run differences.** The extra threads stay out unless a
+  read misses the page cache. A first version that always used them lost 30% to 45% of warm
+  throughput at 16 and 64 clients.
+* **Cold searches trade CPU for time.** With one client, CPU per search rose from 24 to 61 ms at
+  15M while p99 fell to a twelfth. Once many cold clients saturate the CPU, slow searches still
+  gain but the median gets worse: 33 to 85 ms at 16 clients. At 1M with 64 cold clients,
+  throughput fell 15%.
+
+### Same answers
+
+Full responses, with read counts and bytes, were compared between `main` and this change for the 380
+queries under two access policies, up to four pages deep and starting from an evicted cache: 1,826
+pages at 1M and 2,089 at 15M were equal, including 92 `budget_exhausted` errors at 15M. With a
+20 MiB budget, all 1,644 responses, 312 of them errors, were equal with and without read-ahead.
+
+### Next: 45M in Snowflake (#702)
+
+Run it. This page does not show that 6 vCPU are enough at 45M, where a search that visits every part
+has three times as many to visit. The test should therefore compare a 6 vCPU node with the next
+larger one, use a volume with at least 20,000 IOPS, send warm-up searches before the service counts
+as ready, and set `--read-budget-mib 1024`.
+
+```sh
+cd search-index
+R=/var/tmp/pstd-15m/first M=b928cdb735c25b9b6515268d37ab341d7cf00cce7afc2cd822c65ddd378e743f
+python3 tests/service_offered.py $R $M /tmp/offered --seconds 40 --read-delay-us 500 \
+  --warm-up 5 --serve "--read-budget-mib 1024"       # --serve "... --read-ahead 0" for the old way
+python3 tests/service_load.py $R $M /tmp/load /tmp/load.json
+```
+
+For 6 threads, `--binary` named a script that runs `taskset -c 0-2,6-8 mail-index "$@"`. Host as in
+[search index build scaling](search-index-build-scaling.md), 21 December 2026.
