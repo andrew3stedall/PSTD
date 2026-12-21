@@ -97,7 +97,7 @@ class Service:
         sock.unlink(missing_ok=True)
         self.process = subprocess.Popen([binary, "serve", "--root", root, "--state", state,
                                          "--socket", sock])
-        for _ in range(1000):
+        for _ in range(60_000):  # a large --preload-mib takes a while
             if sock.exists():
                 return
             if self.process.poll() is not None:

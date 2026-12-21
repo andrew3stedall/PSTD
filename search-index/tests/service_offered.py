@@ -153,8 +153,10 @@ def main():
 
     if not args.keep_cache:
         evict(args.root)
+    started = time.monotonic()
     service = Service(args.root, args.work / "state", args.work / "s", script)
     try:
+        start_s = time.monotonic() - started
         if service.call("health").get("status") != "ready":
             raise SystemExit("service not ready")
         started = time.monotonic()
@@ -184,7 +186,7 @@ def main():
         service.stop()
     result = {
         "serve": args.serve, "read_delay_us": args.read_delay_us, "rate": args.rate, "seconds": args.seconds,
-        "warm_up": args.warm_up, "warm_up_s": round(warm_up_s, 2), "planned": len(plan), "statuses": dict(collections.Counter(r[2] for r in rows)), **summary(rows),
+        "start_s": round(start_s, 2), "warm_up": args.warm_up, "warm_up_s": round(warm_up_s, 2), "planned": len(plan), "statuses": dict(collections.Counter(r[2] for r in rows)), **summary(rows),
         "second_half": summary([r for r in rows if r[5] > args.seconds / 2]),
         "storage_mb_per_search": round(read / 1e6 / len(rows), 2),
         "storage_reads_per_search": round(storage_reads / len(rows)),
