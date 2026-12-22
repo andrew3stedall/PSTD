@@ -17,7 +17,7 @@ atomically when revoking access. The gateway omits access logs and sends
 
 ## REST
 
-The [OpenAPI schema](openapi.json) specifies both routes. Send the filters under
+The [OpenAPI schema](openapi.json) specifies the routes. Send the filters under
 `query` in the body of `POST /v1/search` with `Content-Type: application/json`.
 
 ```json
@@ -57,6 +57,37 @@ generation. They expire within 60 seconds and after a gateway restart. Keep
 previous manifest and packs available for the lease window. Access is evaluated
 again for every page and open.
 
+### Every match
+
+A search returns the newest matches a page at a time. To review or export all of them, make a list. Start the
+gateway with `--lists DIR`, an existing or new directory that only its account can read.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"query":{"anywhere":{"phrase":"net revenue"}}}' http://127.0.0.1:8765/v1/lists
+```
+
+```json
+{"id":"…","state":"ready","total":3012,"saved":3012,"complete":true}
+```
+
+* `total` is the exact number of matches. `saved` is how many are in the list, the newest first. A list holds
+  up to 100,000 (`--list-matches`). `complete` is false when there were more.
+* A list that takes over 2 seconds returns HTTP 202 and state `running`. Ask `GET /v1/lists/{id}` until it is
+  `ready` or `failed`. The gateway makes two lists at a time, the others wait.
+* `GET /v1/lists/{id}/matches?offset=0&limit=50` returns a page. `next_offset` is null on the last one.
+* `GET /v1/lists/{id}/export` returns a CSV file with a row for every match in the list. Text that a
+  spreadsheet could take for a formula starts with an apostrophe.
+* `GET /v1/lists` returns your lists and `DELETE /v1/lists/{id}` removes one.
+
+The matches of a list do not change, and it survives a restart. It is deleted after 30 days (`--list-days`). A
+credential sees only its own lists, at most 100, so replacing a credential loses them.
+
+The list keeps the query and message keys, not subjects, names or text. Every page and export reads the
+messages from the current index under the current policy. One that was deleted, was replaced by a newer
+revision or may not be seen any more keeps its position, with `message` null in a page and status `unavailable`
+in the export. `total` stays as it was.
+
 Open a card with `GET /v1/messages/{id}?revision={rev}`, URL-encoding the revision.
 The revision must still be visible in the currently published generation. The
 card is the indexed projection (subject, sender, sent time and attachment
@@ -68,7 +99,7 @@ authorized corpus-wide completeness attestation. Set `require_complete: true`
 alongside `query` to get HTTP 409 `partial_coverage` instead of potentially
 incomplete hits. Other failures include 403 `access_denied`, 400
 `invalid_query`, `unsupported_query` or `invalid_cursor`, 410 `cursor_expired`,
-422 `budget_exhausted`, 429 `throttled`, and 503 for unavailable or stale index
+409 `list_not_ready` or `too_many_lists`, 422 `budget_exhausted`, 429 `throttled`, and 503 for unavailable or stale index
 or policy. The gateway answers up to 128 requests at once; further connections
 wait. It uses a process-wide request budget, 100 a second by default and
 configurable via `--requests-per-second`.

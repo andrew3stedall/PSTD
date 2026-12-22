@@ -9,7 +9,7 @@ called `plain`, the one with them `pairs`.
 
 `serve` copies both to DISK, checks every pack, and does RUNS, separated by commas. A run is
 `NAME:GENERATION:RATE:SECONDS:WARM_UP:PRELOAD_MIB`, and starts a new service from an evicted page
-cache. With PRELOAD_MIB `all`, every pack is in memory before the service starts. MIX chooses the
+cache. FIND_ALL, with options of `find_all.py` separated by semicolons, runs that first. With PRELOAD_MIB `all`, every pack is in memory before the service starts. MIX chooses the
 searches of `service_offered.py`. After a run whose median is over STOP_P50_MS, the runs of the same
 name are skipped: list rates in rising order. Every line is JSON. The process sleeps after `finished`.
 """
@@ -82,6 +82,13 @@ def serve(stage, disk):
     log("hydrated", result=json.loads(out.stdout))
     plain = f"manifests/{names['plain']}.json"
     shutil.copyfile(stage / plain, disk / "index" / plain)
+    if ENV.get("FIND_ALL"):
+        with subprocess.Popen([sys.executable, "-u", TESTS / "find_all.py", disk / "index", names["pairs"], work,
+                               *ENV["FIND_ALL"].split(";")], stdout=subprocess.PIPE, text=True) as p:
+            for line in p.stdout:
+                log(**json.loads(line))
+        if p.returncode:
+            raise RuntimeError(f"find_all.py: exit {p.returncode}")
     stop, overloaded, loaded = float(ENV.get("STOP_P50_MS", "inf")), set(), None
     for name, generation, rate, seconds, warm_up, preload in runs():
         label = f"{name}-{rate}"

@@ -1,7 +1,7 @@
 //! Local JSON-lines protocol over a Unix domain socket.
 use crate::{
     ahead::Crew,
-    query::{self, Access, BudgetExhausted, Index, Position},
+    query::{self, Access, BudgetExhausted, Index, Position, Saved},
     store::is_digest,
     Res,
 };
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, Permissions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
@@ -24,6 +24,10 @@ use std::{
 };
 
 const MAX_LINE: u64 = 64 << 10;
+/// A list of saved matches may be longer than other requests.
+const MAX_CARDS_LINE: u64 = 4 << 20;
+/// Most matches that one list can hold.
+pub(crate) const MAX_MATCHES: usize = 1_000_000;
 const MAX_POLICY: u64 = 8 << 20;
 const CONNECTIONS: u64 = 384;
 const LEASE: Duration = Duration::from_secs(60);
@@ -58,6 +62,18 @@ enum Request {
         scope: String,
         key: String,
         rev: String,
+    },
+    /// Counts every match and lists the newest `most`.
+    FindAll {
+        token: String,
+        query: Box<serde_json::value::RawValue>,
+        most: usize,
+        require_complete: bool,
+    },
+    /// Reads the cards of listed matches from the current generation.
+    Cards {
+        token: String,
+        matches: Vec<Saved>,
     },
     Next {
         token: String,
@@ -96,6 +112,8 @@ struct Service {
     lease: Duration,
     /// Index bytes one request may read.
     read_budget: u64,
+    /// The same for a request that finds every match.
+    find_budget: u64,
     crew: Arc<Crew>,
     latest: Mutex<Option<Arc<Generation>>>,
     connections: AtomicU64,
@@ -114,6 +132,24 @@ fn bounded(path: &Path, limit: u64) -> Res<Vec<u8>> {
 
 fn error(code: &str) -> Value {
     json!({"error":{"code":code}})
+}
+
+/// Whether a query asks only for scopes that the caller may see.
+fn may_ask(query: &Value, scopes: &BTreeSet<String>) -> bool {
+    let asked = query["scopes"].as_array().into_iter().flatten();
+    asked
+        .filter_map(Value::as_str)
+        .all(|scope| scopes.contains(scope))
+}
+
+/// Packs expose attachment states on returned cards, but contain no authorized corpus-wide
+/// completeness attestation for text searches.
+fn coverage(query: &Value) -> Vec<&'static str> {
+    let content = query["attachment"].get("content").is_some();
+    match content || query.get("anywhere").is_some() {
+        true => vec!["attachment_text_coverage_unknown"],
+        false => vec![],
+    }
 }
 
 impl Service {
@@ -144,6 +180,90 @@ impl Service {
         Ok((raw, policy))
     }
 
+    /// Counts and lists every match. Takes as long as it needs, so the policy may be renewed
+    /// meanwhile, but not change what the caller may see.
+    fn find_all(&self, token: &str, query: &[u8], most: usize, strict: bool) -> Res<Value> {
+        let asked: Value = serde_json::from_slice(query)?;
+        if most == 0 || most > MAX_MATCHES || asked.get("limit").is_some() {
+            return Ok(error("invalid_query"));
+        }
+        let generation = self.generation()?;
+        let policy = self.policy()?.1;
+        let scopes = match self.scopes(&policy, &generation, token) {
+            Ok(scopes) => scopes,
+            Err(code) => return Ok(error(code)),
+        };
+        if !may_ask(&asked, scopes) {
+            return Ok(error("access_denied"));
+        }
+        let warnings = coverage(&asked);
+        if strict && !warnings.is_empty() {
+            return Ok(json!({"error":{"code":"partial_coverage"},"coverage_warnings":warnings}));
+        }
+        let access = Access {
+            scopes,
+            deleted: &policy.deleted,
+            after: None,
+            exact: None,
+            byte_budget: self.find_budget,
+        };
+        let answer = match generation.index.find_all(query, &access, most) {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(code)) => return Ok(error(code)),
+            Err(e) if e.is::<BudgetExhausted>() => return Ok(error("budget_exhausted")),
+            Err(e) => return Err(e),
+        };
+        let now = self.policy()?.1;
+        if now.epoch != policy.epoch
+            || now.deleted != policy.deleted
+            || now.grants.get(token) != Some(scopes)
+        {
+            return Ok(error("policy_changed"));
+        }
+        Ok(json!({"generation":generation.digest,"answer":answer,"coverage_warnings":warnings}))
+    }
+
+    fn cards(&self, token: &str, matches: &[Saved]) -> Res<Value> {
+        let generation = self.generation()?;
+        let (raw, policy) = self.policy()?;
+        let scopes = match self.scopes(&policy, &generation, token) {
+            Ok(scopes) => scopes,
+            Err(code) => return Ok(error(code)),
+        };
+        let access = Access {
+            scopes,
+            deleted: &policy.deleted,
+            after: None,
+            exact: None,
+            byte_budget: self.read_budget,
+        };
+        let cards = match generation.index.saved_cards(matches, &access) {
+            Ok(cards) => cards,
+            Err(e) if e.is::<BudgetExhausted>() => return Ok(error("budget_exhausted")),
+            Err(e) => return Err(e),
+        };
+        if raw != self.policy()?.0 {
+            return Ok(error("policy_changed"));
+        }
+        Ok(json!({"generation":generation.digest,"cards":cards}))
+    }
+
+    /// The scopes that a credential may see now.
+    fn scopes<'a>(
+        &self,
+        policy: &'a Policy,
+        generation: &Generation,
+        token: &str,
+    ) -> Result<&'a BTreeSet<String>, &'static str> {
+        if policy.epoch != generation.index.policy_epoch()
+            || policy.source_watermark < generation.index.watermark()
+        {
+            return Err("stale_policy");
+        }
+        let scopes = policy.grants.get(token).filter(|s| !s.is_empty());
+        scopes.ok_or("access_denied")
+    }
+
     fn handle(&self, request: Request, cursor: &mut Option<Cursor>) -> Res<Value> {
         if cursor
             .as_ref()
@@ -172,6 +292,16 @@ impl Service {
                     "errors":self.errors.load(Relaxed),
                 }))
             }
+            Request::FindAll {
+                token,
+                query,
+                most,
+                require_complete,
+            } => {
+                let query = query.get().as_bytes();
+                return self.find_all(&token, query, most, require_complete);
+            }
+            Request::Cards { token, matches } => return self.cards(&token, &matches),
             Request::Search { token, query } => {
                 *cursor = None;
                 (
@@ -260,25 +390,16 @@ impl Service {
             }
         };
         let (raw, policy) = self.policy()?;
-        if policy.epoch != generation.index.policy_epoch()
-            || policy.source_watermark < generation.index.watermark()
-        {
-            return Ok(error("stale_policy"));
-        }
-        let Some(scopes) = policy.grants.get(&token).filter(|s| !s.is_empty()) else {
-            return Ok(error("access_denied"));
+        let scopes = match self.scopes(&policy, &generation, &token) {
+            Ok(scopes) => scopes,
+            Err(code) => return Ok(error(code)),
         };
         let api_query: Value = if api {
             serde_json::from_slice(&query)?
         } else {
             Value::Null
         };
-        if api_query["scopes"].as_array().is_some_and(|requested| {
-            requested
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|scope| !scopes.contains(scope))
-        }) {
+        if !may_ask(&api_query, scopes) {
             return Ok(error("access_denied"));
         }
         let access = Access {
@@ -312,16 +433,8 @@ impl Service {
         }
         let digest = generation.digest.clone();
         if api {
-            // Packs expose attachment states on returned cards, but contain no
-            // authorized corpus-wide completeness attestation for text searches.
-            let partial = api_query["attachment"].get("content").is_some()
-                || api_query.get("anywhere").is_some();
-            let warnings = if partial {
-                vec!["attachment_text_coverage_unknown"]
-            } else {
-                vec![]
-            };
-            if partial && require_complete {
+            let warnings = coverage(&api_query);
+            if !warnings.is_empty() && require_complete {
                 return Ok(
                     json!({"error":{"code":"partial_coverage"},"coverage_warnings":warnings}),
                 );
@@ -355,9 +468,13 @@ impl Service {
             let mut line = Vec::new();
             let size = reader
                 .by_ref()
-                .take(MAX_LINE + 1)
+                .take(MAX_CARDS_LINE + 1)
                 .read_until(b'\n', &mut line)?;
-            if size == 0 || size as u64 > MAX_LINE || line.last() != Some(&b'\n') {
+            let most = match line.starts_with(b"{\"cards\":") {
+                true => MAX_CARDS_LINE,
+                false => MAX_LINE,
+            };
+            if size == 0 || size as u64 > most || line.last() != Some(&b'\n') {
                 return Ok(());
             }
             self.requests.fetch_add(1, Relaxed);
@@ -376,8 +493,11 @@ impl Service {
             if response.get("error").is_some() {
                 self.errors.fetch_add(1, Relaxed);
             }
-            serde_json::to_writer(reader.get_mut(), &response)?;
-            reader.get_mut().write_all(b"\n")?;
+            // Without a buffer, every token of the answer would be a write of its own.
+            let mut out = BufWriter::with_capacity(64 << 10, reader.get_mut());
+            serde_json::to_writer(&mut out, &response)?;
+            out.write_all(b"\n")?;
+            out.flush()?;
         }
     }
 }
@@ -387,7 +507,7 @@ pub(crate) fn run(
     state: PathBuf,
     socket: &Path,
     lease: Duration,
-    read_budget: u64,
+    (read_budget, find_budget): (u64, u64),
     read_ahead: usize,
     preload: u64,
 ) -> Res<()> {
@@ -396,6 +516,7 @@ pub(crate) fn run(
         state,
         lease,
         read_budget,
+        find_budget,
         crew: Arc::new(Crew::new(read_ahead)),
         latest: Mutex::new(None),
         connections: AtomicU64::new(0),
