@@ -523,8 +523,9 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     "af" if !state.skip => {
                         fonts.untracked.insert(number?);
                     }
-                    // The default character formatting, starred or not.
-                    "defchp" => return None,
+                    // The default character formatting, starred or not, and
+                    // a character set that bypasses the fonts.
+                    "defchp" | "cchs" => return None,
                     // `\*` marks a destination only at the start of a group.
                     "*" if !group_start => return None,
                     "*" => state.ignorable = true,
@@ -562,6 +563,11 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                         return None
                     }
                     destination if SKIP_DESTINATIONS.contains(&destination) => {
+                        // A destination starts its group: a reader may skip
+                        // one elsewhere or read what follows it.
+                        if !group_start {
+                            return None;
+                        }
                         // Only the document's own font table and style
                         // sheet define fonts; one anywhere else may still
                         // be read, so recovers nothing.
@@ -1187,7 +1193,7 @@ mod tests {
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset178 R;}}{\\*\\htmltag <b>}{\\rtlch\\af1 \\'c7}}",
             // a `\deff` after the header;
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset204 C;}}\\deff1{\\*\\htmltag <b>}\\'c0}",
-            // a font table or style sheet written `{\\*`, in a group, or
+            // a font table or style sheet written `{\*`, in a group, or
             // inside another destination, or a font in a group within a
             // font entry;
             b"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1{\\*\\fonttbl{\\f0\\fcharset204 C;}}{\\*\\htmltag <b>}\\'e0}",
@@ -1198,13 +1204,22 @@ mod tests {
             b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>\\fonttbl{\\f0\\fcharset0 A;}}a}",
             b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\unknown{\\fonttbl{\\f5\\fcharset0 A;}}}{\\*\\htmltag <b>}\\f5 a}",
             b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0{\\f1\\fcharset0 B;}\\fcharset0 A;}}{\\*\\htmltag <b>}\\f0 a}",
+            // a destination word after the start of its group, in a font
+            // entry, in text or in a tag;
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\colortbl\\fcharset204 A;}}{\\*\\htmltag <b>}\\'c0}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0 A;}{\\f1\\xe\\fcharset204 B;}}{\\*\\htmltag <b>}\\f1\\'c0}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\htmltag <b>}{\\f2\\info x}\\'c0}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>}a\\info b{\\*\\htmltag </b>}}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>\\info foo</b>}}",
+            // a character set given outside the fonts;
+            b"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>}\\cchs204 \\'c0}",
             // or a second `\fromhtml1`.
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\fromhtml1{\\*\\htmltag <b>}a}",
         ] {
             assert!(html(value).is_none(), "{}", String::from_utf8_lossy(value));
         }
-        // Outlook's list bullets: a Symbol font named by `\\pnf` and
-        // `\\pntext` in RTF-only content.
+        // Outlook's list bullets: a Symbol font named by `\pnf` and
+        // `\pntext` in RTF-only content.
         assert_eq!(
             html(b"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1 \\deff0{\\fonttbl{\\f0\\fswiss Arial;}{\\f1\\fmodern Courier New;}{\\f2\\fnil\\fcharset2 Symbol;}}{\\*\\htmltag19 <html>}{\\*\\htmltag34 <body>}{\\*\\htmltag <ul>}\\htmlrtf {{\\*\\pn\\pnlvlblt\\pnf2\\pnindent360{\\pntxtb\\'b7}}\\htmlrtf0 {\\*\\htmltag <li>}\\htmlrtf {\\pntext\\f2\\'b7\\tab}\\htmlrtf0 caf\\'e9{\\*\\htmltag </li>}\\htmlrtf }\\htmlrtf0 {\\*\\htmltag </ul>}{\\*\\htmltag &nbsp;}\\htmlrtf \\'a0\\htmlrtf0 {\\*\\htmltag </body>}{\\*\\htmltag </html>}}")
                 .as_deref(),

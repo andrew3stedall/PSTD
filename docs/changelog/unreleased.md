@@ -29,8 +29,9 @@ both readings. Every other font that can apply to text (the default and associat
 default fonts, `\afN`, style and style-sheet default fonts) must be ANSI. Default fonts
 and code pages are read from the header only: a second `\fromhtml1`, a `\deff`,
 `\adeff`, `\ansi`, `\ansicpg`, `\mac`, `\pc` or `\pca` after it, or a
-`\defchp` group, recovers nothing, and so does a font table or style sheet written
-`{\*`, in a group, in a tag or inside another destination. An omitted default is font 0 if the
+`\defchp` or `\cchs`, recovers nothing, and so does a font table or style sheet
+written `{\*`, in a group, in a tag or inside another destination, or any destination
+word after the start of its group. An omitted default is font 0 if the
 table defines it; a table without the default fonts recovers nothing. Outlook's Symbol font, used only in `\htmlrtf` content, does not
 count. Inside a tag, escapes use the header's code page, `\_` is a soft hyphen, and
 control words other than those [MS-OXRTFEX] 2.1.3.1.4.2 lists (such as `\htmlrtf`,
