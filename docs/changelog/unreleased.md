@@ -33,7 +33,7 @@ are read as Windows-1252 only, so a document without an explicit `\ansicpg1252`,
 another code page (`\ansicpg`, `\mac`, `\pc` or `\pca`), recovers nothing. Outside an
 HTML tag, text is in the current font's code page, so only fonts that cannot show
 anything else are accepted. Every font defined directly in the document's font table
-(in an entry, not a group within one or a table inside another destination) must be
+(in an entry, not a group within one) must be
 ANSI (no `\fcharset` or `\fcharset0`, and no `\cpg` or `\cpg1252`, given once) or a
 Symbol font (`\fcharset2`). The current font (`\fN`, `\plain`) is tracked per group,
 and text shown in a Symbol or undefined font recovers nothing; whether formatting in
@@ -42,8 +42,10 @@ both readings. Every other font that can apply to text (the default and associat
 default fonts, `\afN`, style and style-sheet default fonts) must be ANSI. Default fonts
 and code pages are read from the header only: a second `\fromhtml1`, a `\deff`,
 `\adeff`, `\ansi`, `\ansicpg`, `\mac`, `\pc` or `\pca` after it, or a
-`{\*\defchp` group, recovers nothing, and an omitted default is font 0 if the table
-defines it. Outlook's Symbol font, used only in `\htmlrtf` content, does not
+`\defchp` or `\cchs`, recovers nothing, and so does a font table or style sheet
+written `{\*`, in a group, in a tag or inside another destination, or any destination
+word after the start of its group. An omitted default is font 0 if the
+table defines it; a table without the default fonts recovers nothing. Outlook's Symbol font, used only in `\htmlrtf` content, does not
 count. Inside a tag, escapes use the header's code page, `\_` is a soft hyphen, and
 control words other than those [MS-OXRTFEX] 2.1.3.1.4.2 lists (such as `\htmlrtf`,
 `\line` or `\cpg`) are ignored, though `\upr` and non-HTML destinations still hide their

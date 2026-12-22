@@ -359,10 +359,15 @@ impl FontUse {
 
     /// Whether the document's text can only be Windows-1252 (see
     /// [`FontUse`]). With no `\deff` or `\adeff`, a default font is font 0
-    /// if the table defines one, else the header's code page applies.
+    /// if the table defines one. With no table, the header's code page
+    /// applies; a table without the default fonts recovers nothing, since
+    /// which font a reader then uses is not settled.
     fn all_ansi(&self, header: &FromHtmlHeader) -> bool {
         let zero = self.defined.contains_key(&0).then_some(0);
         let default = header.deff.or(zero);
+        if !self.defined.is_empty() && (default.is_none() || header.adeff.or(zero).is_none()) {
+            return false;
+        }
         let defined = self
             .defined
             .keys()
@@ -453,6 +458,9 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                         "bin" => return None,
                         // The default character formatting `\plain` restores.
                         "defchp" => return None,
+                        // A reader that knows these reads them all the same,
+                        // so fonts are defined only by the document's own.
+                        "fonttbl" | "stylesheet" => return None,
                         // Character, section and table styles are `{\*\cs`,
                         // `{\*\ds` and `{\*\ts` groups in the style sheet, so
                         // their fonts are still collected.
@@ -515,6 +523,9 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     "af" if !state.skip => {
                         fonts.untracked.insert(number?);
                     }
+                    // The default character formatting, starred or not, and
+                    // a character set that bypasses the fonts.
+                    "defchp" | "cchs" => return None,
                     // `\*` marks a destination only at the start of a group.
                     "*" if !group_start => return None,
                     "*" => state.ignorable = true,
@@ -526,6 +537,9 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     // A soft hyphen in an HTML tag ([MS-OXRTFEX] 2.1.3.1.4.2).
                     "_" if text && state.htmltag => output.push('\u{ad}'),
                     special if text && special_char(special).is_some() => {
+                        if !state.htmltag {
+                            fonts.shown.extend([state.font, state.visible_font]);
+                        }
                         output.push(special_char(special)?)
                     }
                     "'" if text && !cp1252 => return None,
@@ -549,11 +563,20 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                         return None
                     }
                     destination if SKIP_DESTINATIONS.contains(&destination) => {
+                        // A destination starts its group: a reader may skip
+                        // one elsewhere or read what follows it.
+                        if !group_start {
+                            return None;
+                        }
                         // Only the document's own font table and style
-                        // sheet define fonts.
-                        state.fonttbl = destination == "fonttbl" && !state.skip && depth == 3;
-                        state.stylesheet |=
-                            destination == "stylesheet" && !state.skip && depth == 3;
+                        // sheet define fonts; one anywhere else may still
+                        // be read, so recovers nothing.
+                        let table = matches!(destination, "fonttbl" | "stylesheet");
+                        if table && (state.skip || state.htmltag || depth != 3) {
+                            return None;
+                        }
+                        state.fonttbl = destination == "fonttbl";
+                        state.stylesheet |= destination == "stylesheet";
                         state.skip = true;
                     }
                     _ => {}
@@ -1114,6 +1137,10 @@ mod tests {
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset204 C;}}{\\*\\htmltag <b>}\\f1\\htmlrtf\\plain x\\htmlrtf0 \\'c0}",
             b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset204 C;}}{\\*\\htmltag <b>}\\'c0}",
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\htmltag <b>}{\\f2 \\{}}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\htmltag <b>}{\\f2 \\bullet\\emdash}}",
+            // A table without the default font or associated default font.
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f1\\fcharset2 Symbol;}{\\f3\\fcharset0 Arial;}}{\\*\\htmltag <b>}a\\'e0}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff3{\\fonttbl{\\f3\\fcharset0 Arial;}}{\\*\\htmltag <b>}a}",
             // A right-to-left run uses the associated default font.
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0\\adeff1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset178 R;}}{\\*\\htmltag <b>}{\\rtlch \\'c7}}",
         ] {
@@ -1133,6 +1160,7 @@ mod tests {
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\stylesheet\\stshfhich2{\\s0 Normal;}}{\\*\\htmltag <b>}a}",
             // the default character formatting;
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}}{\\*\\defchp \\f0}{\\*\\htmltag <b>}a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\defchp \\f2}{\\*\\htmltag <b>}a}",
             // a code page or default font after the header, even in a
             // destination;
             b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0 A;}}{\\*\\htmltag <b>}\\ansicpg1251\\f0\\'c0}",
@@ -1165,15 +1193,38 @@ mod tests {
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset178 R;}}{\\*\\htmltag <b>}{\\rtlch\\af1 \\'c7}}",
             // a `\deff` after the header;
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset204 C;}}\\deff1{\\*\\htmltag <b>}\\'c0}",
-            // a font defined only in a font table inside another
-            // destination, or in a group within a font entry;
+            // a font table or style sheet written `{\*`, in a group, or
+            // inside another destination, or a font in a group within a
+            // font entry;
+            b"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1{\\*\\fonttbl{\\f0\\fcharset204 C;}}{\\*\\htmltag <b>}\\'e0}",
+            b"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1{{\\fonttbl{\\f0\\fcharset204 C;}}}{\\*\\htmltag <b>}\\'e0}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\stylesheet{\\s1\\f2 Sym;}}{\\*\\htmltag <b>}\\s1 a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{{\\stylesheet{\\s1\\f2 Sym;}}}{\\*\\htmltag <b>}\\s1 a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}}{\\info{\\fonttbl{\\f1\\fcharset204 C;}}}{\\*\\htmltag <b>}a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>\\fonttbl{\\f0\\fcharset0 A;}}a}",
             b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\unknown{\\fonttbl{\\f5\\fcharset0 A;}}}{\\*\\htmltag <b>}\\f5 a}",
             b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0{\\f1\\fcharset0 B;}\\fcharset0 A;}}{\\*\\htmltag <b>}\\f0 a}",
+            // a destination word after the start of its group, in a font
+            // entry, in text or in a tag;
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\colortbl\\fcharset204 A;}}{\\*\\htmltag <b>}\\'c0}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0 A;}{\\f1\\xe\\fcharset204 B;}}{\\*\\htmltag <b>}\\f1\\'c0}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\htmltag <b>}{\\f2\\info x}\\'c0}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>}a\\info b{\\*\\htmltag </b>}}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>\\info foo</b>}}",
+            // a character set given outside the fonts;
+            b"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>}\\cchs204 \\'c0}",
             // or a second `\fromhtml1`.
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\fromhtml1{\\*\\htmltag <b>}a}",
         ] {
             assert!(html(value).is_none(), "{}", String::from_utf8_lossy(value));
         }
+        // Outlook's list bullets: a Symbol font named by `\pnf` and
+        // `\pntext` in RTF-only content.
+        assert_eq!(
+            html(b"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1 \\deff0{\\fonttbl{\\f0\\fswiss Arial;}{\\f1\\fmodern Courier New;}{\\f2\\fnil\\fcharset2 Symbol;}}{\\*\\htmltag19 <html>}{\\*\\htmltag34 <body>}{\\*\\htmltag <ul>}\\htmlrtf {{\\*\\pn\\pnlvlblt\\pnf2\\pnindent360{\\pntxtb\\'b7}}\\htmlrtf0 {\\*\\htmltag <li>}\\htmlrtf {\\pntext\\f2\\'b7\\tab}\\htmlrtf0 caf\\'e9{\\*\\htmltag </li>}\\htmlrtf }\\htmlrtf0 {\\*\\htmltag </ul>}{\\*\\htmltag &nbsp;}\\htmlrtf \\'a0\\htmlrtf0 {\\*\\htmltag </body>}{\\*\\htmltag </html>}}")
+                .as_deref(),
+            Some("<html><body><ul><li>caf\u{e9}</li></ul>&nbsp;</body></html>")
+        );
         // A Symbol run in RTF-only content, braced or not, shows no text.
         for value in [
             &b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\htmltag <b>}\\htmlrtf \\f2 \\'b7\\f0 \\htmlrtf0 a}"[..],
