@@ -351,11 +351,22 @@ pub fn run_extract(config: ExtractConfig) -> PstdResult<ExtractionSummary> {
         tar.append_bytes(&["data", "non_mail.jsonl"], &non_mail_jsonl)?;
     }
     if config.readpst.output_profile == crate::config::OutputProfile::Icalendar {
+        let ics = serialize_icalendar(&output_calendars);
+        // Each record's recurrence status, by its leading part.
+        let mut recurrence_counts = std::collections::BTreeMap::new();
+        for record in output_calendars.iter() {
+            let status = record.recurrence_status.split("; ").next().unwrap_or("");
+            *recurrence_counts
+                .entry(status.to_string())
+                .or_insert(0usize) += 1;
+        }
         tar.append_bytes(
             &["outputs", "calendar-profile-status.json"],
             &serde_json::to_vec_pretty(&serde_json::json!({
                 "profile": "icalendar",
                 "record_count": output_calendars.len(),
+                // Series, standalone and moved-occurrence events written.
+                "event_count": ics.split("\r\n").filter(|line| *line == "BEGIN:VEVENT").count(),
                 "status": if output_calendars.is_empty() {
                     "calendar_records_unavailable"
                 } else {
@@ -364,14 +375,12 @@ pub fn run_extract(config: ExtractConfig) -> PstdResult<ExtractionSummary> {
                 "recurrence_status": if output_calendars.is_empty() {
                     "not_applicable"
                 } else {
-                    "recurrence_unavailable_source_properties_not_decoded"
+                    "recurrence_status_per_record"
                 },
+                "recurrence_status_counts": recurrence_counts,
             }))?,
         )?;
-        tar.append_bytes(
-            &["outputs", "appointments.ics"],
-            serialize_icalendar(&output_calendars).as_bytes(),
-        )?;
+        tar.append_bytes(&["outputs", "appointments.ics"], ics.as_bytes())?;
     }
     if config.readpst.output_profile == crate::config::OutputProfile::Vjournal {
         let journals = output_non_mail

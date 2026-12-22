@@ -1,20 +1,118 @@
 use crate::error::PstdResult;
 use crate::output::ids;
 use crate::output::metadata::RecipientRecord;
+use crate::pst::address_resolution::{
+    clean, parse_entry_id, resolve, IdentitySources, ParsedEntryId, UNRESOLVED,
+};
 use crate::pst::mapi::decode_string8_with_status;
 use crate::pst::mapi::{
-    decode_value, MapiValue, MapiValueType, PR_DISPLAY_NAME, PR_RECIPIENT_ADDRTYPE,
-    PR_RECIPIENT_DISPLAY_NAME, PR_RECIPIENT_EMAIL_ADDRESS, PR_RECIPIENT_TYPE, PR_SMTP_ADDRESS,
+    PR_DISPLAY_NAME, PR_RECIPIENT_ADDRTYPE, PR_RECIPIENT_DISPLAY_NAME, PR_RECIPIENT_EMAIL_ADDRESS,
+    PR_RECIPIENT_TYPE, PR_SMTP_ADDRESS,
 };
 use crate::pst::primitives::BlockId;
 use crate::pst::property_source::find_subnode_entry;
-use crate::pst::table_context::{TableContext, TableRow};
 use crate::pst::tc_reader::{read_table, TcSource, TcTable};
 
 /// Recipient-type flag bits (MAPI_P1, MAPI_SUBMITTED) that are not part of the role.
 const RECIPIENT_TYPE_FLAGS: u32 = 0xf000_0000;
 
 const NID_RECIPIENT_TABLE: u32 = 0x692;
+/// `PidTagEntryId` of a recipient row.
+const PR_ENTRYID: u32 = 0x0fff_0102;
+/// `PidTagRecipientEntryId`, which some writers store instead.
+const PR_RECIPIENT_ENTRYID: u32 = 0x5ff7_0102;
+
+/// The values one recipient row's cells hold.
+#[derive(Debug, Default)]
+struct RowSources {
+    display_name: Option<String>,
+    raw_address: Option<String>,
+    address_type: Option<String>,
+    smtp_address: Option<String>,
+    entry_id: Option<ParsedEntryId>,
+    recipient_entry_id: Option<ParsedEntryId>,
+}
+
+/// A recipient record from its row's values. The stored native address and
+/// type are kept as stored; the SMTP address is resolved from PST-contained
+/// evidence only.
+fn recipient_record(
+    message_key: &str,
+    recipient_type: String,
+    ordinal: usize,
+    row: RowSources,
+) -> RecipientRecord {
+    // `PidTagRecipientEntryId` stands in when `PidTagEntryId` names nothing
+    // usable.
+    let usable = |entry_id: &ParsedEntryId| {
+        !matches!(
+            entry_id,
+            ParsedEntryId::Malformed | ParsedEntryId::Unreadable
+        )
+    };
+    // An EntryID that cannot be read is noted when it is not the evidence.
+    let cells_unreadable = [
+        ("PidTagEntryId", &row.entry_id),
+        ("PidTagRecipientEntryId", &row.recipient_entry_id),
+    ]
+    .map(|(name, cell)| (name, matches!(cell, Some(ParsedEntryId::Unreadable))));
+    let entry_id = match (row.entry_id, row.recipient_entry_id) {
+        (Some(entry_id), _) if usable(&entry_id) => Some((entry_id, "PidTagEntryId")),
+        (entry_id, Some(recipient)) if usable(&recipient) || entry_id.is_none() => {
+            Some((recipient, "PidTagRecipientEntryId"))
+        }
+        (entry_id, _) => entry_id.map(|entry_id| (entry_id, "PidTagEntryId")),
+    };
+    let entry_id_source = entry_id.as_ref().map(|(_, name)| *name);
+    let resolution = resolve(&IdentitySources {
+        named: row.display_name.is_some(),
+        smtp_address: row.smtp_address.map(|value| (value, "PidTagSmtpAddress")),
+        email_address: row
+            .raw_address
+            .clone()
+            .map(|value| (value, "PidTagEmailAddress")),
+        address_type: row
+            .address_type
+            .clone()
+            .map(|value| (value, "PidTagAddressType")),
+        entry_id,
+        // An unreadable recipient cell drops the row before this point.
+        address_type_unreadable: false,
+        // The resolver notes the selected EntryID itself.
+        unreadable: cells_unreadable
+            .into_iter()
+            .filter(|(name, unreadable)| *unreadable && entry_id_source != Some(*name))
+            .map(|(name, _)| name)
+            .collect(),
+    });
+    let (smtp_address, resolution_status, resolution_evidence, named) = match resolution {
+        Some(resolution) => (
+            resolution.smtp_address,
+            resolution.status.to_string(),
+            Some(resolution.evidence),
+            resolution.entry_id_native_address,
+        ),
+        None => (None, UNRESOLVED.to_string(), Some("none".to_string()), None),
+    };
+    // With no stored native address, the one the EntryID names is kept; the
+    // resolver names none when a stored type contradicts it.
+    let (raw_address, address_type) = match (row.raw_address, named) {
+        (None, Some((address, kind))) => (Some(address), row.address_type.or(kind)),
+        (raw_address, _) => (raw_address, row.address_type),
+    };
+    RecipientRecord {
+        message_key: message_key.to_string(),
+        recipient_key: ids::recipient_key(message_key, &recipient_type, ordinal),
+        recipient_type,
+        display_name: row.display_name,
+        raw_address,
+        address_type,
+        smtp_address,
+        resolution_status,
+        resolution_evidence,
+        ordinal: ordinal as u64,
+    }
+}
 
 /// Read a message's recipient table from its subnode tree.
 ///
@@ -51,7 +149,7 @@ pub fn recipients_from_tc(
         let string = |tag: u32| -> PstdResult<Option<String>> {
             Ok(table
                 .string(source, row, (tag >> 16) as u16, decode)?
-                .and_then(clean_string))
+                .and_then(clean))
         };
         let recipient_type = match table.u32(row, PR_RECIPIENT_TYPE) {
             Some(value) if value & !RECIPIENT_TYPE_FLAGS == 0 => "originator".to_string(),
@@ -62,73 +160,32 @@ pub fn recipients_from_tc(
             Some(name) => Some(name),
             None => string(PR_RECIPIENT_DISPLAY_NAME)?,
         };
-        // Same address contract as the evidence-selected path: an address is SMTP
-        // only when the row carries PidTagSmtpAddress; otherwise the stored
-        // address is preserved as a native address and never relabelled.
-        let (raw_address, address_type, smtp_address, resolution_status) =
-            match string(PR_SMTP_ADDRESS)? {
-                Some(address) => (
-                    Some(address.clone()),
-                    Some("SMTP".to_string()),
-                    Some(address),
-                    "smtp_available".to_string(),
-                ),
-                None => match string(PR_RECIPIENT_EMAIL_ADDRESS)? {
-                    Some(address) => (
-                        Some(address),
-                        Some("native_email_address".to_string()),
-                        None,
-                        "raw_address_preserved".to_string(),
-                    ),
-                    None => (None, None, None, "address_unavailable".to_string()),
-                },
-            };
-        records.push(RecipientRecord {
-            message_key: message_key.to_string(),
-            recipient_key: ids::recipient_key(message_key, &recipient_type, ordinal),
+        let raw_address = string(PR_RECIPIENT_EMAIL_ADDRESS)?;
+        let address_type = string(PR_RECIPIENT_ADDRTYPE)?;
+        let smtp_address = string(PR_SMTP_ADDRESS)?;
+        // An EntryID cell that cannot be read is evidence of an unreadable
+        // identity, not a reason to drop the row; an empty one is absent.
+        let entry_id = |tag: u32| match table.bytes(source, row, tag) {
+            Ok(Some(raw)) if raw.is_empty() => None,
+            Ok(Some(raw)) => Some(parse_entry_id(&raw, fallback_charset)),
+            Ok(None) => None,
+            Err(_) => Some(ParsedEntryId::Unreadable),
+        };
+        records.push(recipient_record(
+            message_key,
             recipient_type,
-            display_name,
-            raw_address,
-            address_type,
-            smtp_address,
-            resolution_status,
-            ordinal: ordinal as u64,
-        });
+            ordinal,
+            RowSources {
+                display_name,
+                raw_address,
+                address_type,
+                smtp_address,
+                entry_id: entry_id(PR_ENTRYID),
+                recipient_entry_id: entry_id(PR_RECIPIENT_ENTRYID),
+            },
+        ));
     }
     Ok(records)
-}
-
-pub fn recipients_from_table(message_key: &str, table: &TableContext) -> Vec<RecipientRecord> {
-    table
-        .rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| recipient_from_row(message_key, row, index))
-        .collect()
-}
-
-pub fn recipient_from_row(message_key: &str, row: &TableRow, ordinal: usize) -> RecipientRecord {
-    let recipient_type_raw = integer_value(row, PR_RECIPIENT_TYPE);
-    let recipient_type = recipient_type_label(recipient_type_raw);
-    let display_name =
-        string_value(row, PR_RECIPIENT_DISPLAY_NAME).or_else(|| string_value(row, PR_DISPLAY_NAME));
-    let raw_address = string_value(row, PR_RECIPIENT_EMAIL_ADDRESS);
-    let address_type = string_value(row, PR_RECIPIENT_ADDRTYPE);
-    let smtp_address =
-        string_value(row, PR_SMTP_ADDRESS).or_else(|| smtp_from_raw(&raw_address, &address_type));
-    let resolution_status = resolution_status(&raw_address, &address_type, &smtp_address);
-
-    RecipientRecord {
-        message_key: message_key.to_string(),
-        recipient_key: ids::recipient_key(message_key, &recipient_type, ordinal),
-        recipient_type,
-        display_name,
-        raw_address,
-        address_type,
-        smtp_address,
-        resolution_status,
-        ordinal: ordinal as u64,
-    }
 }
 
 pub fn recipient_type_label(value: Option<i32>) -> String {
@@ -142,74 +199,147 @@ pub fn recipient_type_label(value: Option<i32>) -> String {
     }
 }
 
-fn row_value(row: &TableRow, tag: u32) -> Option<&[u8]> {
-    row.values
-        .iter()
-        .find(|(candidate, _)| *candidate == tag)
-        .map(|(_, value)| value.as_slice())
-}
-
-fn string_value(row: &TableRow, tag: u32) -> Option<String> {
-    row_value(row, tag)
-        .and_then(|raw| decode_value(MapiValueType::String, raw).ok())
-        .and_then(|value| match value {
-            MapiValue::String(value) => clean_string(value),
-            _ => None,
-        })
-}
-
-fn integer_value(row: &TableRow, tag: u32) -> Option<i32> {
-    row_value(row, tag)
-        .and_then(|raw| decode_value(MapiValueType::Integer32, raw).ok())
-        .and_then(|value| match value {
-            MapiValue::Integer32(value) => Some(value),
-            _ => None,
-        })
-}
-
-fn clean_string(value: String) -> Option<String> {
-    let cleaned = value.trim_matches('\0').trim().to_string();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
-}
-
-fn smtp_from_raw(raw_address: &Option<String>, address_type: &Option<String>) -> Option<String> {
-    let raw_address = raw_address.as_ref()?;
-    let address_type = address_type.as_deref().unwrap_or_default();
-    if address_type.eq_ignore_ascii_case("SMTP") || raw_address.contains('@') {
-        Some(raw_address.clone())
-    } else {
-        None
-    }
-}
-
-fn resolution_status(
-    raw_address: &Option<String>,
-    address_type: &Option<String>,
-    smtp_address: &Option<String>,
-) -> String {
-    if smtp_address.is_some() {
-        "smtp_available".to_string()
-    } else if raw_address.is_some() && address_type.is_some() {
-        "raw_address_preserved".to_string()
-    } else if raw_address.is_some() {
-        "raw_address_without_type".to_string()
-    } else {
-        "address_unavailable".to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{recipient_type_label, recipients_from_table};
-    use crate::pst::mapi::{
-        PR_RECIPIENT_ADDRTYPE, PR_RECIPIENT_DISPLAY_NAME, PR_RECIPIENT_EMAIL_ADDRESS,
-        PR_RECIPIENT_TYPE, PR_SMTP_ADDRESS,
-    };
-    use crate::pst::table_context::{TableContext, TableRow};
+    use super::{recipient_record, recipient_type_label, RowSources};
+    use crate::pst::address_resolution::ParsedEntryId;
+
+    fn record(
+        row: RowSources,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    ) {
+        let record = recipient_record("msg", "to".to_string(), 0, row);
+        (
+            record.raw_address,
+            record.address_type,
+            record.smtp_address,
+            record.resolution_status,
+            record.resolution_evidence.unwrap(),
+        )
+    }
+
+    fn address_book() -> ParsedEntryId {
+        ParsedEntryId::AddressBook {
+            object_type: 0,
+            x500_dn: "/O=ORG/CN=ANN".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_row_keeps_the_native_address_its_entry_id_names() {
+        let named = || RowSources {
+            display_name: Some("Ann".to_string()),
+            ..RowSources::default()
+        };
+        assert_eq!(
+            record(RowSources {
+                entry_id: Some(address_book()),
+                ..named()
+            }),
+            (
+                Some("/O=ORG/CN=ANN".to_string()),
+                Some("EX".to_string()),
+                None,
+                "native_exchange_address_only".to_string(),
+                "PidTagEntryId:address_book".to_string()
+            )
+        );
+        assert_eq!(
+            record(RowSources {
+                entry_id: Some(ParsedEntryId::OneOff {
+                    display_name: "Ann".to_string(),
+                    address_type: "SMTP".to_string(),
+                    email_address: "ann@example.test".to_string(),
+                }),
+                ..named()
+            }),
+            (
+                Some("ann@example.test".to_string()),
+                Some("SMTP".to_string()),
+                Some("ann@example.test".to_string()),
+                "smtp_derived_from_entryid".to_string(),
+                "PidTagEntryId:one_off".to_string()
+            )
+        );
+        // A stored type the EntryID contradicts keeps the address empty.
+        assert_eq!(
+            record(RowSources {
+                address_type: Some("SMTP".to_string()),
+                entry_id: Some(address_book()),
+                ..named()
+            }),
+            (
+                None,
+                Some("SMTP".to_string()),
+                None,
+                "unresolved".to_string(),
+                "PidTagEntryId:address_book; entry_id_type_conflict=PidTagEntryId".to_string()
+            )
+        );
+        // An unreadable EntryID is evidence; PidTagRecipientEntryId stands in
+        // for one that names nothing usable.
+        assert_eq!(
+            record(RowSources {
+                entry_id: Some(ParsedEntryId::Unreadable),
+                ..named()
+            })
+            .4,
+            "PidTagEntryId:unreadable"
+        );
+        assert_eq!(
+            record(RowSources {
+                entry_id: Some(ParsedEntryId::Malformed),
+                recipient_entry_id: Some(address_book()),
+                ..named()
+            })
+            .4,
+            "PidTagRecipientEntryId:address_book"
+        );
+        // An unreadable one stays in the evidence when another stands in.
+        assert_eq!(
+            record(RowSources {
+                entry_id: Some(ParsedEntryId::Unreadable),
+                recipient_entry_id: Some(address_book()),
+                ..named()
+            })
+            .4,
+            "PidTagRecipientEntryId:address_book; unreadable=PidTagEntryId"
+        );
+        // So does an unreadable PidTagRecipientEntryId, whichever EntryID is
+        // the evidence.
+        assert_eq!(
+            record(RowSources {
+                entry_id: Some(address_book()),
+                recipient_entry_id: Some(ParsedEntryId::Unreadable),
+                ..named()
+            })
+            .4,
+            "PidTagEntryId:address_book; unreadable=PidTagRecipientEntryId"
+        );
+        assert_eq!(
+            record(RowSources {
+                entry_id: Some(ParsedEntryId::Malformed),
+                recipient_entry_id: Some(ParsedEntryId::Unreadable),
+                ..named()
+            })
+            .4,
+            "PidTagEntryId:malformed; unreadable=PidTagRecipientEntryId"
+        );
+        assert_eq!(
+            record(RowSources {
+                entry_id: Some(ParsedEntryId::Contact),
+                recipient_entry_id: Some(address_book()),
+                ..named()
+            })
+            .4,
+            "PidTagEntryId:contact"
+        );
+    }
 
     #[test]
     fn maps_recipient_type_values() {
@@ -219,99 +349,5 @@ mod tests {
         assert_eq!(recipient_type_label(Some(4)), "reply_to");
         assert_eq!(recipient_type_label(Some(99)), "unknown_99");
         assert_eq!(recipient_type_label(None), "unknown");
-    }
-
-    #[test]
-    fn converts_recipient_rows_to_records() {
-        let table = TableContext {
-            columns: Vec::new(),
-            rows: vec![TableRow {
-                row_id: 0,
-                values: vec![
-                    (PR_RECIPIENT_TYPE, 1i32.to_le_bytes().to_vec()),
-                    (PR_RECIPIENT_DISPLAY_NAME, utf16le("Alice Example")),
-                    (PR_RECIPIENT_EMAIL_ADDRESS, utf16le("alice@example.com")),
-                    (PR_RECIPIENT_ADDRTYPE, utf16le("SMTP")),
-                ],
-            }],
-        };
-
-        let recipients = recipients_from_table("msg_123", &table);
-        assert_eq!(recipients.len(), 1);
-        assert_eq!(recipients[0].recipient_type, "to");
-        assert_eq!(recipients[0].display_name.as_deref(), Some("Alice Example"));
-        assert_eq!(
-            recipients[0].raw_address.as_deref(),
-            Some("alice@example.com")
-        );
-        assert_eq!(
-            recipients[0].smtp_address.as_deref(),
-            Some("alice@example.com")
-        );
-        assert_eq!(recipients[0].resolution_status, "smtp_available");
-        assert_eq!(recipients[0].ordinal, 0);
-    }
-
-    #[test]
-    fn preserves_exchange_style_raw_addresses() {
-        let table = TableContext {
-            columns: Vec::new(),
-            rows: vec![TableRow {
-                row_id: 0,
-                values: vec![
-                    (PR_RECIPIENT_TYPE, 2i32.to_le_bytes().to_vec()),
-                    (
-                        PR_RECIPIENT_EMAIL_ADDRESS,
-                        utf16le("/O=EXAMPLE/OU=ORG/CN=RECIPIENTS/CN=ALICE"),
-                    ),
-                    (PR_RECIPIENT_ADDRTYPE, utf16le("EX")),
-                ],
-            }],
-        };
-
-        let recipients = recipients_from_table("msg_123", &table);
-        assert_eq!(recipients[0].recipient_type, "cc");
-        assert_eq!(
-            recipients[0].raw_address.as_deref(),
-            Some("/O=EXAMPLE/OU=ORG/CN=RECIPIENTS/CN=ALICE")
-        );
-        assert_eq!(recipients[0].smtp_address, None);
-        assert_eq!(recipients[0].resolution_status, "raw_address_preserved");
-    }
-
-    #[test]
-    fn prefers_explicit_smtp_address() {
-        let table = TableContext {
-            columns: Vec::new(),
-            rows: vec![TableRow {
-                row_id: 0,
-                values: vec![
-                    (PR_RECIPIENT_TYPE, 3i32.to_le_bytes().to_vec()),
-                    (
-                        PR_RECIPIENT_EMAIL_ADDRESS,
-                        utf16le("/O=EXAMPLE/OU=ORG/CN=RECIPIENTS/CN=BOB"),
-                    ),
-                    (PR_RECIPIENT_ADDRTYPE, utf16le("EX")),
-                    (PR_SMTP_ADDRESS, utf16le("bob@example.com")),
-                ],
-            }],
-        };
-
-        let recipients = recipients_from_table("msg_123", &table);
-        assert_eq!(recipients[0].recipient_type, "bcc");
-        assert_eq!(
-            recipients[0].smtp_address.as_deref(),
-            Some("bob@example.com")
-        );
-        assert_eq!(recipients[0].resolution_status, "smtp_available");
-    }
-
-    fn utf16le(value: &str) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for unit in value.encode_utf16() {
-            bytes.extend_from_slice(&unit.to_le_bytes());
-        }
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes
     }
 }
