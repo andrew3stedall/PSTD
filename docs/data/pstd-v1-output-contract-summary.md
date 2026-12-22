@@ -166,7 +166,7 @@ absent when the message has no such identity. The classification is one of:
 | `native_exchange_address_only` | an `EX` native address, or an Address Book EntryID ([MS-OXCDATA] 2.2.5.2) X.500 DN, and no SMTP address in the PST: the Exchange directory holds it |
 | `native_address_only` | a native address of another or no stated type |
 | `external_directory_enrichment_required` | only an EntryID from another address-book provider |
-| `unresolved` | a named or referenced identity with no readable address, including a contact or personal distribution list EntryID ([MS-OXCDATA] 2.2.5.3 and 2.2.5.4: zero flags, version 3, a contact (type 4, index 0 to 5) or list (type 5, index 0xFF), and the contained EntryID's length, allowing Outlook's 3 unused bytes) |
+| `unresolved` | a named or referenced identity with no readable address, including a contact or personal distribution list EntryID ([MS-OXCDATA] 2.2.5.3 and 2.2.5.4: zero flags, version 3, a contact (type 4, index 0 to 5) or list (type 5, index 0xFF), and a contained message EntryID filling the rest, allowing Outlook's 3 unused bytes: a PST's own 24-byte EntryID of a normal message ([MS-PST] 2.4.3.2) or a 70-byte mailbox Message EntryID ([MS-OXCDATA] 2.2.4.2) with zero flags and pads and a private or public message type) |
 
 The evidence names the properties used, joined by `+`; an EntryID is named with
 its kind (`:one_off`, `:address_book`, `:contact`, `:unsupported_provider`,
@@ -175,9 +175,12 @@ address (the local part compared as stored, the domain in any case) is listed af
 `; conflicting=`; a message's stored SMTP address, native address or address type
 property that gives no value because a cell cannot be read, its stored Unicode
 bytes are not valid UTF-16 or its stored 8-bit bytes do not decode exactly in the
-message's code page, after `; unreadable=`, with an EntryID that cannot be read
-when another source is the evidence. An 8-bit twin gives the value when the
-Unicode one cannot or is blank.
+message's code page, after `; unreadable=`, with any EntryID (for a recipient,
+`PidTagEntryId` or `PidTagRecipientEntryId`) that cannot be read when another
+source is the evidence. Stored Unicode is readable only as whole UTF-16 with
+nothing but NULs after its first NUL. An 8-bit twin gives the value when the
+Unicode one cannot or is blank, for resolution and for the stored native address
+and type fields alike, before an EntryID is consulted.
 An EntryID whose bytes do not match its provider's layout, including one-off
 reserved flag bits or 8-bit strings that do not decode exactly in the code page,
 is malformed and resolves nothing. The RFC 822 profiles write the resolved SMTP

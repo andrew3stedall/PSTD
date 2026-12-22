@@ -118,7 +118,8 @@ pub fn parse_entry_id(raw: &[u8], charset: Option<&str>) -> ParsedEntryId {
         // [MS-OXCDATA] 2.2.5.3 and 2.2.5.4: zero flags, version 3, a contact
         // (4) with an email or fax index 0 to 5, or a personal distribution
         // list (5) with index 0xFF, then the contained object's EntryID,
-        // which Outlook may follow with 3 unused bytes.
+        // which Outlook may follow with 3 unused bytes, and which must be a
+        // message's.
         let word = |at: usize| {
             raw.get(at..at + 4)
                 .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("4")))
@@ -127,18 +128,42 @@ pub fn parse_entry_id(raw: &[u8], charset: Option<&str>) -> ParsedEntryId {
             (word(24), word(28)),
             (Some(4), Some(0..=5)) | (Some(5), Some(0xff))
         );
-        let sized = word(32)
+        let contained = word(32)
             .and_then(|count| usize::try_from(count).ok())
-            .filter(|count| *count > 0)
-            .and_then(|count| count.checked_add(36))
-            .is_some_and(|end| raw.len() == end || raw.len() == end + 3);
-        if flags == [0; 4] && word(20) == Some(3) && typed && sized {
+            .and_then(|count| {
+                let extra = raw.len().checked_sub(36)?.checked_sub(count)?;
+                (extra == 0 || extra == 3).then(|| &raw[36..36 + count])
+            })
+            .is_some_and(message_entry_id);
+        if flags == [0; 4] && word(20) == Some(3) && typed && contained {
             ParsedEntryId::Contact
         } else {
             ParsedEntryId::Malformed
         }
     } else {
         ParsedEntryId::OtherProvider
+    }
+}
+
+/// A message's EntryID as a contact or distribution list EntryID contains it:
+/// a PST's own, zero flags, the store's UID and a normal message's NID
+/// ([MS-PST] 2.4.3.2), or a mailbox's, zero flags and pads, a provider UID
+/// and a private or public message type ([MS-OXCDATA] 2.2.4.2).
+fn message_entry_id(raw: &[u8]) -> bool {
+    const NID_TYPE_NORMAL_MESSAGE: u8 = 0x04;
+    let nonzero = |bytes: &[u8]| bytes.iter().any(|byte| *byte != 0);
+    match raw.len() {
+        24 => {
+            raw[..4] == [0; 4] && nonzero(&raw[4..20]) && raw[20] & 0x1f == NID_TYPE_NORMAL_MESSAGE
+        }
+        70 => {
+            raw[..4] == [0; 4]
+                && nonzero(&raw[4..20])
+                && matches!(raw[20..22], [0x07, 0] | [0x09, 0])
+                && raw[44..46] == [0; 2]
+                && raw[68..70] == [0; 2]
+        }
+        _ => false,
     }
 }
 
@@ -610,7 +635,7 @@ fn exact_string8(raw: &[u8], charset: Option<&str>) -> Option<String> {
 }
 
 /// Stored UTF-16LE up to its first NUL, or none when the bytes are not whole,
-/// valid UTF-16.
+/// valid UTF-16 or anything but NULs follows the first.
 fn strict_utf16(raw: &[u8]) -> Option<String> {
     if !raw.len().is_multiple_of(2) {
         return None;
@@ -620,9 +645,15 @@ fn strict_utf16(raw: &[u8]) -> Option<String> {
         .0
         .iter()
         .map(|pair| u16::from_le_bytes(*pair))
-        .take_while(|unit| *unit != 0)
         .collect();
-    String::from_utf16(&units).ok()
+    let end = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(units.len());
+    if units[end..].iter().any(|unit| *unit != 0) {
+        return None;
+    }
+    String::from_utf16(&units[..end]).ok()
 }
 
 /// Trim terminators and surrounding space; an empty value is absent.
@@ -635,6 +666,16 @@ pub fn clean(value: String) -> Option<String> {
 mod tests {
     use super::*;
     use crate::pst::property_context::PropertyValue;
+
+    #[test]
+    fn stored_utf16_is_read_only_when_whole() {
+        let units =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        assert_eq!(strict_utf16(&units("ann@x\0\0")).as_deref(), Some("ann@x"));
+        assert_eq!(strict_utf16(&units("ann@x\0junk")), None);
+        assert_eq!(strict_utf16(&[0x61, 0, 0x62]), None);
+        assert_eq!(strict_utf16(&[0x00, 0xd8]), None);
+    }
 
     fn utf16z(value: &str) -> Vec<u8> {
         value
@@ -940,16 +981,28 @@ mod tests {
 
     #[test]
     fn a_contact_entry_id_is_not_a_directory() {
-        let contact = |kind: u32, index: u32, count: u32, bytes: usize| {
+        let contact = |kind: u32, index: u32, count: u32, contained: &[u8]| {
             let mut raw = vec![0; 4];
             raw.extend(CONTACT_PROVIDER);
             for word in [3u32, kind, index, count] {
                 raw.extend(word.to_le_bytes());
             }
-            raw.extend(vec![1; bytes]);
+            raw.extend(contained);
             raw
         };
-        let raw = contact(4, 0, 4, 4);
+        // A PST's own EntryID of a normal message ([MS-PST] 2.4.3.2) ...
+        let mut pst = vec![0; 4];
+        pst.extend([7; 16]);
+        pst.extend(0x0020_0024u32.to_le_bytes());
+        // ... and a mailbox's ([MS-OXCDATA] 2.2.4.2).
+        let mut mailbox = vec![0; 4];
+        mailbox.extend([9; 16]);
+        mailbox.extend([0x07, 0]);
+        for (byte, len) in [(1, 16), (2, 6), (0, 2), (3, 16), (4, 6), (0, 2)] {
+            mailbox.extend(vec![byte; len]);
+        }
+        assert_eq!(mailbox.len(), 70);
+        let raw = contact(4, 0, 24, &pst);
         let mut identity = sources();
         identity.entry_id = Some((parse_entry_id(&raw, None), "PidTagEntryId"));
         assert_eq!(
@@ -967,22 +1020,38 @@ mod tests {
             );
         }
         // [MS-OXCDATA] 2.2.5.3 and 2.2.5.4: a contact's index is 0 to 5, a
-        // distribution list's 0xFF, and the contained EntryID fills the
-        // rest, with up to 3 unused bytes Outlook may leave.
+        // distribution list's 0xFF, and the contained message EntryID fills
+        // the rest, with up to 3 unused bytes Outlook may leave.
+        let with = |base: &[u8], at: usize, value: u8| {
+            let mut changed = base.to_vec();
+            changed[at] = value;
+            changed
+        };
         for good in [
-            contact(4, 5, 4, 4),
-            contact(5, 0xff, 4, 4),
-            contact(4, 0, 4, 7),
+            contact(4, 5, 24, &pst),
+            contact(5, 0xff, 24, &pst),
+            contact(4, 0, 24, &[pst.clone(), vec![1; 3]].concat()),
+            contact(4, 0, 70, &mailbox),
+            contact(5, 0xff, 70, &with(&mailbox, 20, 0x09)),
         ] {
             assert_eq!(parse_entry_id(&good, None), ParsedEntryId::Contact);
         }
         for bad in [
-            contact(4, 6, 4, 4),
-            contact(5, 0, 4, 4),
-            contact(4, 0, 0, 0),
-            contact(4, 0, 4, 3),
-            contact(4, 0, 4, 5),
-            contact(4, 0, 4, 0)[..32].to_vec(),
+            contact(4, 6, 24, &pst),
+            contact(5, 0, 24, &pst),
+            contact(4, 0, 0, &[]),
+            contact(4, 0, 24, &pst[..23]),
+            contact(4, 0, 24, &[pst.clone(), vec![1]].concat()),
+            contact(4, 0, 24, &pst)[..32].to_vec(),
+            // Not a message's EntryID: four bytes, a folder's NID or type,
+            // set flags, a zero UID, or a set pad.
+            contact(4, 0, 4, &[1; 4]),
+            contact(4, 0, 24, &with(&pst, 20, 0x22)),
+            contact(4, 0, 24, &with(&pst, 0, 1)),
+            contact(4, 0, 24, &[vec![0; 20], pst[20..].to_vec()].concat()),
+            contact(4, 0, 70, &with(&mailbox, 20, 0x01)),
+            contact(4, 0, 70, &with(&mailbox, 44, 1)),
+            contact(4, 0, 70, &with(&mailbox, 69, 1)),
         ] {
             assert_eq!(parse_entry_id(&bad, None), ParsedEntryId::Malformed);
         }

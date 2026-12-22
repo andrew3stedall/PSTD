@@ -50,8 +50,12 @@ fn recipient_record(
             ParsedEntryId::Malformed | ParsedEntryId::Unreadable
         )
     };
-    // A PidTagEntryId that cannot be read is noted when another stands in.
-    let entry_id_unreadable = matches!(row.entry_id, Some(ParsedEntryId::Unreadable));
+    // An EntryID that cannot be read is noted when it is not the evidence.
+    let cells_unreadable = [
+        ("PidTagEntryId", &row.entry_id),
+        ("PidTagRecipientEntryId", &row.recipient_entry_id),
+    ]
+    .map(|(name, cell)| (name, matches!(cell, Some(ParsedEntryId::Unreadable))));
     let entry_id = match (row.entry_id, row.recipient_entry_id) {
         (Some(entry_id), _) if usable(&entry_id) => Some((entry_id, "PidTagEntryId")),
         (entry_id, Some(recipient)) if usable(&recipient) || entry_id.is_none() => {
@@ -74,10 +78,12 @@ fn recipient_record(
         entry_id,
         // An unreadable recipient cell drops the row before this point.
         address_type_unreadable: false,
-        unreadable: match &entry_id_source {
-            Some(name) if entry_id_unreadable && *name != "PidTagEntryId" => vec!["PidTagEntryId"],
-            _ => Vec::new(),
-        },
+        // The resolver notes the selected EntryID itself.
+        unreadable: cells_unreadable
+            .into_iter()
+            .filter(|(name, unreadable)| *unreadable && entry_id_source != Some(*name))
+            .map(|(name, _)| name)
+            .collect(),
     });
     let (smtp_address, resolution_status, resolution_evidence, named) = match resolution {
         Some(resolution) => (
@@ -303,6 +309,26 @@ mod tests {
             })
             .4,
             "PidTagRecipientEntryId:address_book; unreadable=PidTagEntryId"
+        );
+        // So does an unreadable PidTagRecipientEntryId, whichever EntryID is
+        // the evidence.
+        assert_eq!(
+            record(RowSources {
+                entry_id: Some(address_book()),
+                recipient_entry_id: Some(ParsedEntryId::Unreadable),
+                ..named()
+            })
+            .4,
+            "PidTagEntryId:address_book; unreadable=PidTagRecipientEntryId"
+        );
+        assert_eq!(
+            record(RowSources {
+                entry_id: Some(ParsedEntryId::Malformed),
+                recipient_entry_id: Some(ParsedEntryId::Unreadable),
+                ..named()
+            })
+            .4,
+            "PidTagEntryId:malformed; unreadable=PidTagRecipientEntryId"
         );
         assert_eq!(
             record(RowSources {

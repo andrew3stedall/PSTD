@@ -113,10 +113,7 @@ fn fill_native(
     named: Option<(String, Option<String>)>,
 ) {
     for value in [&mut *address, &mut *address_type] {
-        if value
-            .as_deref()
-            .is_some_and(|value| value.trim_matches('\0').trim().is_empty())
-        {
+        if value.as_deref().is_some_and(is_blank) {
             *value = None;
         }
     }
@@ -126,6 +123,21 @@ fn fill_native(
             *address_type = kind;
         }
     }
+}
+
+fn is_blank(value: &str) -> bool {
+    value
+        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+        .is_empty()
+}
+
+/// The first of a native field's Unicode and 8-bit values that is not
+/// blank, so a blank Unicode value gives way to a stored 8-bit one before
+/// the EntryID is consulted.
+fn first_nonblank(properties: &PropertyContext, tags: &[u32]) -> Option<String> {
+    tags.iter()
+        .filter_map(|tag| properties.string_value(*tag))
+        .find(|value| !is_blank(value))
 }
 
 /// Extraction fills the final statuses once body and attachment results are known.
@@ -180,8 +192,10 @@ pub(crate) fn message_fields(
         conversation_index.as_deref(),
     );
 
-    let sender_email =
-        properties.first_string_value(&[PR_SENDER_EMAIL_ADDRESS, PR_SENDER_EMAIL_ADDRESS_A]);
+    let sender_email = first_nonblank(
+        properties,
+        &[PR_SENDER_EMAIL_ADDRESS, PR_SENDER_EMAIL_ADDRESS_A],
+    );
     let mut message = MessageRecord {
         run_id: run_id.to_string(),
         pst_id: pst_id.to_string(),
@@ -195,28 +209,46 @@ pub(crate) fn message_fields(
         sender_name: properties.first_string_value(&[PR_SENDER_NAME, PR_SENDER_NAME_A]),
         sender_email: sender_email.clone(),
         sender_raw_address: sender_email,
-        sender_address_type: properties
-            .first_string_value(&[PR_SENDER_ADDRTYPE, PR_SENDER_ADDRTYPE_A]),
-        sent_representing_email: properties.first_string_value(&[
-            PR_SENT_REPRESENTING_EMAIL_ADDRESS,
-            PR_SENT_REPRESENTING_EMAIL_ADDRESS_A,
-        ]),
-        sent_representing_address_type: properties.first_string_value(&[
-            PR_SENT_REPRESENTING_ADDRTYPE,
-            PR_SENT_REPRESENTING_ADDRTYPE_A,
-        ]),
-        received_by_email: properties
-            .first_string_value(&[PR_RECEIVED_BY_EMAIL_ADDRESS, PR_RECEIVED_BY_EMAIL_ADDRESS_A]),
-        received_by_address_type: properties
-            .first_string_value(&[PR_RECEIVED_BY_ADDRTYPE, PR_RECEIVED_BY_ADDRTYPE_A]),
-        received_representing_email: properties.first_string_value(&[
-            PR_RECEIVED_REPRESENTING_EMAIL_ADDRESS,
-            PR_RECEIVED_REPRESENTING_EMAIL_ADDRESS_A,
-        ]),
-        received_representing_address_type: properties.first_string_value(&[
-            PR_RECEIVED_REPRESENTING_ADDRTYPE,
-            PR_RECEIVED_REPRESENTING_ADDRTYPE_A,
-        ]),
+        sender_address_type: first_nonblank(
+            properties,
+            &[PR_SENDER_ADDRTYPE, PR_SENDER_ADDRTYPE_A],
+        ),
+        sent_representing_email: first_nonblank(
+            properties,
+            &[
+                PR_SENT_REPRESENTING_EMAIL_ADDRESS,
+                PR_SENT_REPRESENTING_EMAIL_ADDRESS_A,
+            ],
+        ),
+        sent_representing_address_type: first_nonblank(
+            properties,
+            &[
+                PR_SENT_REPRESENTING_ADDRTYPE,
+                PR_SENT_REPRESENTING_ADDRTYPE_A,
+            ],
+        ),
+        received_by_email: first_nonblank(
+            properties,
+            &[PR_RECEIVED_BY_EMAIL_ADDRESS, PR_RECEIVED_BY_EMAIL_ADDRESS_A],
+        ),
+        received_by_address_type: first_nonblank(
+            properties,
+            &[PR_RECEIVED_BY_ADDRTYPE, PR_RECEIVED_BY_ADDRTYPE_A],
+        ),
+        received_representing_email: first_nonblank(
+            properties,
+            &[
+                PR_RECEIVED_REPRESENTING_EMAIL_ADDRESS,
+                PR_RECEIVED_REPRESENTING_EMAIL_ADDRESS_A,
+            ],
+        ),
+        received_representing_address_type: first_nonblank(
+            properties,
+            &[
+                PR_RECEIVED_REPRESENTING_ADDRTYPE,
+                PR_RECEIVED_REPRESENTING_ADDRTYPE_A,
+            ],
+        ),
         sender_smtp_address,
         sender_address_resolution,
         sender_address_evidence,
@@ -359,9 +391,9 @@ mod tests {
     use super::{message_from_properties, status_row};
     use crate::pst::mapi::{
         MapiValue, PR_CLIENT_SUBMIT_TIME, PR_IMPORTANCE, PR_MESSAGE_FLAGS, PR_PRIORITY,
-        PR_READ_RECEIPT_REQUESTED, PR_RECEIVED_BY_EMAIL_ADDRESS, PR_SENDER_EMAIL_ADDRESS,
-        PR_SENSITIVITY, PR_SUBJECT, PR_SUBJECT_A, PR_TRANSPORT_MESSAGE_HEADERS,
-        PR_TRANSPORT_MESSAGE_HEADERS_A,
+        PR_READ_RECEIPT_REQUESTED, PR_RECEIVED_BY_EMAIL_ADDRESS, PR_SENDER_ADDRTYPE,
+        PR_SENDER_ADDRTYPE_A, PR_SENDER_EMAIL_ADDRESS, PR_SENDER_EMAIL_ADDRESS_A, PR_SENSITIVITY,
+        PR_SUBJECT, PR_SUBJECT_A, PR_TRANSPORT_MESSAGE_HEADERS, PR_TRANSPORT_MESSAGE_HEADERS_A,
     };
     use crate::pst::primitives::NodeId;
     use crate::pst::property_context::{PropertyContext, PropertyValue};
@@ -499,12 +531,46 @@ mod tests {
             "folder_123",
             "/Inbox",
             NodeId(42),
-            &PropertyContext::from_values(values),
+            &PropertyContext::from_values(values.clone()),
             None,
         );
         assert_eq!(message.sender_raw_address.as_deref(), Some("/O=ORG/CN=ANN"));
         assert_eq!(message.sender_email, message.sender_raw_address);
         assert_eq!(message.sender_address_type.as_deref(), Some("EX"));
+
+        // A stored 8-bit address outranks the EntryID when the Unicode one is
+        // blank, and so does its 8-bit type.
+        for (tag, value) in [
+            (PR_SENDER_EMAIL_ADDRESS_A, "ann@example.test"),
+            (PR_SENDER_ADDRTYPE, ""),
+            (PR_SENDER_ADDRTYPE_A, "SMTP"),
+        ] {
+            values.insert(
+                tag,
+                PropertyValue {
+                    tag,
+                    name: String::new(),
+                    raw: Vec::new(),
+                    decoded: Some(MapiValue::String(value.to_string())),
+                    status: "selected".to_string(),
+                },
+            );
+        }
+        let message = message_from_properties(
+            "run_123",
+            "pst_123",
+            "folder_123",
+            "/Inbox",
+            NodeId(42),
+            &PropertyContext::from_values(values),
+            None,
+        );
+        assert_eq!(
+            message.sender_raw_address.as_deref(),
+            Some("ann@example.test")
+        );
+        assert_eq!(message.sender_email, message.sender_raw_address);
+        assert_eq!(message.sender_address_type.as_deref(), Some("SMTP"));
     }
 
     #[test]

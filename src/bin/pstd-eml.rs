@@ -7,6 +7,7 @@ use chrono::{DateTime, FixedOffset, Utc};
 use pstd::engine::metadata::extract_metadata;
 use pstd::output::headers::{
     encode_display_name, encode_mime_parameter, encode_unstructured_value, normalize_content_id,
+    sender_header_address,
 };
 use pstd::output::metadata::{AttachmentRecord, BodyRecord, MessageRecord, RecipientRecord};
 use pstd::pst::attachments::{AttachmentMetadata, AttachmentPayload};
@@ -682,12 +683,8 @@ fn build_eml_with_attachment_mode(
     unavailable_attachment_count: usize,
 ) -> Option<Vec<u8>> {
     let subject = clean_header(message.subject.as_deref()?)?;
-    let sender_address = message
-        .sender_smtp_address
-        .as_deref()
-        .or(message.sender_email.as_deref())
-        .or(message.sender_raw_address.as_deref())
-        .and_then(clean_header)?;
+    // The first candidate that is still an address once cleaned.
+    let sender_address = sender_header_address(message)?;
     let sender_name = message.sender_name.as_deref().and_then(clean_header);
     let from = format_address(sender_name.as_deref(), &sender_address);
     let to =
@@ -1467,6 +1464,25 @@ mod tests {
         assert!(eml.contains("Hello\r\nworld"));
         assert!(eml.contains("<b>Rich body</b>"));
         assert!(eml.ends_with("--pstd-alternative-7f6a8d2b--\r\n"));
+    }
+
+    #[test]
+    fn a_sender_that_cleans_to_nothing_gives_way_to_the_next() {
+        let bodies = MessageBodies {
+            text: None,
+            html: Some("<p>x</p>".to_string()),
+            rtf: None,
+        };
+        let mut blank = message();
+        blank.sender_smtp_address = Some(" \u{7}".to_string());
+        blank.sender_email = Some("\0".to_string());
+        blank.sender_raw_address = Some("raw@example.com".to_string());
+        let eml = build_eml(&blank, &[recipient(0, "to")], &bodies, &[]).unwrap();
+        let eml = String::from_utf8(eml).unwrap();
+        assert!(
+            eml.contains("From: Fixture Sender <raw@example.com>\r\n"),
+            "{eml}"
+        );
     }
 
     #[test]
