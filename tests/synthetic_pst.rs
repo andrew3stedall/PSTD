@@ -158,6 +158,57 @@ fn generation_is_deterministic_and_covers_every_scenario() {
     assert_eq!(parsed["messages"].as_array().unwrap().len(), MESSAGES);
 }
 
+/// Every recovered message has one row per body representation; an HTML-only
+/// message's text is derived from its HTML, never stored as a source body (#607).
+#[test]
+fn html_only_messages_get_a_derived_text_representation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, manifest) = generate(dir.path(), "mailbox.pst");
+    let extraction = extract(&input, &dir.path().join("out"));
+    let messages = top_level_messages(&extraction);
+    let mut representations: HashMap<String, Vec<Value>> = HashMap::new();
+    for row in extraction.rows("body_representations") {
+        representations
+            .entry(text(&row, "message_key"))
+            .or_default()
+            .push(row);
+    }
+    let mut html_only = 0;
+    for expected in manifest.messages.iter().filter(|m| m.recoverable()) {
+        let Some(row) = messages.get(&format!("node_{:x}", expected.node_id)) else {
+            continue;
+        };
+        let rows = &representations[&text(row, "message_key")];
+        let kinds: Vec<String> = rows.iter().map(|row| text(row, "representation")).collect();
+        assert_eq!(kinds, ["text", "html", "rtf"], "message {}", expected.index);
+        if expected.scenario != Scenario::HtmlOnly {
+            continue;
+        }
+        html_only += 1;
+        let (derived, html) = (&rows[0], &rows[1]);
+        assert_eq!(text(html, "origin"), "source");
+        assert_eq!(text(derived, "origin"), "derived");
+        assert_eq!(
+            text(derived, "coverage"),
+            "DERIVED_REPRESENTATION_AVAILABLE"
+        );
+        assert_eq!(text(derived, "transformation"), "html_to_text_v1");
+        assert_eq!(derived["source_body_key"], html["body_key"]);
+        assert_eq!(derived["source_sha256"], html["sha256"]);
+        assert_eq!(
+            extraction.payload(derived["archive_path"].as_str()),
+            Some(format!("html body {}", expected.index).as_bytes())
+        );
+        assert_eq!(text(&rows[2], "coverage"), "SOURCE_BODY_MISS");
+    }
+    assert!(html_only > 0, "the mailbox has HTML-only messages");
+    // Derived text never becomes a source body.
+    assert!(extraction
+        .rows("bodies")
+        .iter()
+        .all(|row| !text(row, "archive_path").starts_with("bodies/derived/")));
+}
+
 #[test]
 fn extraction_matches_the_manifest_and_contains_every_fault() {
     let dir = tempfile::tempdir().unwrap();

@@ -70,6 +70,7 @@ data/
   recipients.jsonl
   message_references.jsonl
   bodies.jsonl
+  body_representations.jsonl
   email_content.jsonl
   attachments.jsonl
   attachment_text.jsonl (when `--attachment-text office-pdf` is enabled)
@@ -80,6 +81,7 @@ data/
 bodies/
   <message-key>.txt
   <message-key>.html
+  derived/<message-key>.<transformation>.txt|html
 
 attachments/
   <message-key>/
@@ -196,6 +198,60 @@ cell; an unreadable EntryID cell is recorded as `PidTagEntryId:unreadable` (or
 ### Bodies
 
 Body records should identify body type, archive path, encoding, size, hash, and status. Raw body artefacts remain available as files in TAR; the reconstruction JSONL additionally embeds exact base64 bytes so a consumer can rebuild the message without reopening the PST.
+
+### Body representations
+
+`body_representations.jsonl` has three rows per message, `text`, `html` and `rtf`,
+saying how each representation Outlook can show is available:
+
+| `origin` | `coverage` | Meaning |
+|---|---|---|
+| `source` | `SOURCE_BODY_PRESENT` | the PST stores it: the row repeats the `bodies.jsonl` key, path, size and hash |
+| `derived` | `DERIVED_REPRESENTATION_AVAILABLE` | PSTD computed it from a stored body: `source_body_key` and `source_sha256` name the input, `transformation` the rule, and the UTF-8 result is at `archive_path` under `bodies/derived/` |
+| `unavailable` | `SOURCE_BODY_MISS` | neither; `status` is `not_derived; reason=…` |
+
+The transformations are `html_to_text_v1` (text from HTML), `rtf_to_text_v1` (text
+from RTF that does not encapsulate HTML), `rtf_fromhtml_to_html_v1` (the HTML an RTF
+body encapsulates with `\fromhtml1`) and `rtf_fromhtml_to_text_v1`. Text comes from
+HTML before RTF; HTML that does not decode gives way to RTF, and its reason stands if
+RTF gives no text either. Every derived row has `status: derived_lossy`: markup,
+formatting and layout are dropped. A derived HTML payload is UTF-8 and starts with a
+byte order mark, which overrides the charset its `<meta>` tag may still declare. A
+stored body that is empty counts as absent, so a message with an empty plain-text body
+may get a derived text row.
+
+HTML stored as a string property is already UTF-8; HTML stored as bytes is read by its
+byte order mark, else by the charset its first `<meta>` tag declares (in the first
+4 KiB, outside comments), else as UTF-8 when it is valid UTF-8. RTF text is read only
+from the document group, in each font's code page (`\cpg`, else `\fcharset`, where
+`\fcharset0` is Windows-1252, else the document's `\ansicpg`); where text may be in a
+font or character set (`\cchs`) PSTD cannot decode, only ASCII is read. Hidden
+(`\v`) and deleted (`\deleted`) text, footnotes, bookmarks, index and table-of-contents
+entries are dropped. The reasons in `not_derived; reason=…` are:
+
+| Reason | Meaning |
+|---|---|
+| `no_source_body` | no stored HTML or RTF body to derive from |
+| `encrypted_source` | the message's body is encrypted |
+| `html_charset_unknown` | HTML with no byte order mark or declared charset that is not UTF-8 |
+| `html_charset_unsupported` | a declared charset PSTD does not know |
+| `html_undecodable` | bytes that are not valid in their charset |
+| `rtf_invalid` | RTF that fails validation (#708) |
+| `rtf_not_html_encapsulated` | no HTML recovered from the RTF body, so no HTML is derived |
+| `rtf_fromhtml_unrecovered` | the RTF encapsulates HTML that was not recovered, so its RTF text is not the body either |
+| `rtf_groups`, `rtf_control` | malformed groups or control words, or content after the document group other than NULs and white space |
+| `rtf_destination` | a destination word or `\*` after the start of its group, which readers treat differently |
+| `rtf_formatting_unsupported` | alternative ANSI and Unicode text (`\upr`) or a character set in the default character formatting (`\defchp`), which are not followed |
+| `rtf_font_table` | a font table a reader may skip or read (`{\*\fonttbl`, or one in another destination) |
+| `rtf_code_page_unsupported` | non-ASCII text in a code page PSTD cannot decode, or where a font's `\cpg` and `\fcharset`, or its associated font, disagree; any text in a font defined twice or a Symbol font with a `\cpg` |
+| `rtf_symbol_font` | text in a Symbol font other than a list bullet or space |
+| `rtf_undecodable` | bytes or `\uN` values that do not decode |
+| `rtf_derivation_unsupported` | RTF is never derived |
+| `derived_body_empty` | the derived body would be empty |
+| `derived_body_too_large` | the derived body would be larger than 16 MiB |
+
+Derived bodies never replace source bodies: `bodies.jsonl`, `email_content.jsonl`
+and the EML, mbox and MSG profiles use source bodies only.
 
 ### Reconstructible email content
 

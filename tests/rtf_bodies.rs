@@ -99,3 +99,69 @@ fn outlook_rtf_bodies_are_decoded() {
         );
     }
 }
+
+/// Each body payload in one extraction, by archive path.
+fn body_files(input: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let output = tempfile::tempdir().expect("output directory");
+    let config = pstd::config::ExtractConfig {
+        input: input.to_path_buf(),
+        output: output.path().to_path_buf(),
+        overwrite: true,
+        manifest_only: false,
+        archive_format: "tar".to_string(),
+        data_format: "jsonl".to_string(),
+        tar_shard_size_mb: 1024,
+        progress: "none".to_string(),
+        log_level: "info".to_string(),
+        profile: "balanced".to_string(),
+        readpst: Default::default(),
+    };
+    pstd::engine::runner::run_extract(config).expect("extraction succeeds");
+    let mut files = std::collections::BTreeMap::new();
+    for shard in std::fs::read_dir(output.path().join("archives")).expect("archives directory") {
+        let shard = std::fs::File::open(shard.expect("entry").path()).expect("shard opens");
+        for entry in tar::Archive::new(shard).entries().expect("tar entries") {
+            let mut entry = entry.expect("tar entry");
+            let path = entry.path().expect("path").to_string_lossy().into_owned();
+            if path.starts_with("bodies/") && !path.starts_with("bodies/derived/") {
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).expect("payload");
+                files.insert(path, bytes);
+            }
+        }
+    }
+    files
+}
+
+/// Outlook's RTF bodies give the text Outlook stored beside them (#607):
+/// the decoded RTF ends with a NUL after its last brace.
+#[test]
+fn outlook_rtf_bodies_give_their_stored_text() {
+    let mut compared = 0;
+    for fixture in ["java-libpst-dist-list.pst", "tika-various-body-types.pst"] {
+        let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/upstream")
+            .join(fixture);
+        let files = body_files(&input);
+        for (path, bytes) in &files {
+            let Some(stem) = path.strip_suffix(".rtf") else {
+                continue;
+            };
+            let decoded = pstd::pst::rtf::validate(bytes)
+                .decoded
+                .expect("Outlook RTF decodes");
+            assert!(decoded.ends_with(b"}\0"), "{fixture} {path}");
+            let text = pstd::output::derived_bodies::rtf_to_text(&decoded);
+            let stored = String::from_utf8(files[&format!("{stem}.txt")].clone()).expect("utf-8");
+            // Derived text trims each line and the end.
+            let stored = stored
+                .split("\r\n")
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            assert_eq!(text.as_deref(), Ok(stored.trim_end()), "{fixture} {path}");
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 4);
+}

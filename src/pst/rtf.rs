@@ -617,7 +617,7 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
         .then_some(html)
 }
 
-fn read_control(input: &[u8], start: usize) -> Option<(String, Option<i32>, usize)> {
+pub(crate) fn read_control(input: &[u8], start: usize) -> Option<(String, Option<i32>, usize)> {
     let mut index = start.checked_add(1)?;
     let first = *input.get(index)?;
     if matches!(first, b'{' | b'}' | b'\\') {
