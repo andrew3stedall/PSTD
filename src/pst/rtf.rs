@@ -456,8 +456,9 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                             state.htmltag = true;
                         }
                         "bin" => return None,
-                        // The default character formatting `\plain` restores.
-                        "defchp" => return None,
+                        // The default character formatting `\plain` restores,
+                        // and a character set outside the fonts.
+                        "defchp" | "cchs" => return None,
                         // A reader that knows these reads them all the same,
                         // so fonts are defined only by the document's own.
                         "fonttbl" | "stylesheet" => return None,
@@ -1213,6 +1214,7 @@ mod tests {
             b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>\\info foo</b>}}",
             // a character set given outside the fonts;
             b"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>}\\cchs204 \\'c0}",
+            b"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>}{\\*\\cchs204 \\'c0}x}",
             // or a second `\fromhtml1`.
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\fromhtml1{\\*\\htmltag <b>}a}",
         ] {
