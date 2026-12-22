@@ -153,7 +153,9 @@ find Bcc participants; without it BCC rows are still refused. Existing indexes n
 ## Find every match of a search
 
 `POST /v1/lists` counts every match exactly and saves the list, up to 100,000 matches. It can be read page by page
-for 30 days or exported as CSV. Each time, messages are read again under the current access policy. See
+for 30 days or exported as CSV. Each time, messages are read again under the current access policy. Over 45M
+messages, lists for five combined filters took under 0.9 s, and a common word alone up to 25 s
+([results](../operations/search-index-45m-find-all.md)). See
 [every match](../../search-index/api/README.md#every-match).
 
 ## Nodes and volumes compared for combined searches of 45M messages
