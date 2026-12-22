@@ -119,7 +119,18 @@ struct Query {
     /// Field and clause.
     text: Vec<(usize, Clause)>,
     files: Option<Files>,
+    /// A clause for the subject, the body, or the name or text of one attachment.
+    anywhere: Option<Clause>,
     limit: usize,
+}
+
+impl Query {
+    /// Every text clause. Each must hold in one source of a matching message.
+    fn clauses(&self) -> impl Iterator<Item = &Clause> {
+        let files = self.files.iter().flat_map(|f| &f.text);
+        let bound = self.text.iter().chain(files).map(|(_, c)| c);
+        bound.chain(&self.anywhere)
+    }
 }
 
 /// Conditions for one attachment.
@@ -451,6 +462,7 @@ fn parse(line: &[u8]) -> Parsed<Query> {
                 "subject" => q.text.push((SUBJECT, text_clause(k, v)?)),
                 "body" => q.text.push((BODY, text_clause(k, v)?)),
                 "attachment" => q.files = Some(files(v)?),
+                "anywhere" => q.anywhere = Some(text_clause(k, v)?),
                 "limit" => match v {
                     Json::Whole(n @ 1..=50) => q.limit = *n as usize,
                     _ => return invalid("limit must be a whole number from 1 to 50"),
@@ -524,6 +536,43 @@ enum Filter {
     Near(Box<Near>),
     /// One attachment of the message meets all conditions.
     Files(Vec<Filter>),
+    /// One clause in any of several fields.
+    Any(Vec<Place>),
+}
+
+/// The fields that an `anywhere` clause looks into, cheapest first, and their names.
+const ANYWHERE: [(usize, &str); 4] = [
+    (SUBJECT, "subject"),
+    (BODY, "body"),
+    (NAME, "attachment_name"),
+    (CONTENT, "attachment_content"),
+];
+
+/// One field of an `anywhere` clause.
+struct Place {
+    filter: Filter,
+    /// No message from the last one asked for up to this one, exclusive, is a candidate.
+    at: u32,
+    /// Whether message `at` is a candidate.
+    hit: bool,
+}
+
+impl Place {
+    fn seek(&mut self, view: View, from: u32, limit: u32) -> Res<Option<u32>> {
+        if self.at < from {
+            (self.at, self.hit) = (from, false);
+        }
+        if !self.hit && self.at < limit {
+            let found = self.filter.seek_candidate(view, self.at, limit)?;
+            (self.at, self.hit) = (found.unwrap_or(limit), found.is_some());
+        }
+        Ok((self.hit && self.at < limit).then_some(self.at))
+    }
+
+    /// Whether the field of message `unit`, which was just sought, matches.
+    fn holds(&mut self, view: View, unit: u32) -> Res<bool> {
+        Ok(self.hit && self.at == unit && self.filter.verify(view, unit)?)
+    }
 }
 
 impl Filter {
@@ -674,6 +723,33 @@ impl Filter {
         }
     }
 
+    /// The same clause for each field of [`ANYWHERE`].
+    fn anywhere(view: View, clause: &Clause) -> Res<Option<Self>> {
+        // The lists of a word span all fields, so they are read once. Without a filter for
+        // one field there is none for the others.
+        let Some(first) = Self::text(view, ANYWHERE[0].0, clause)? else {
+            return Ok(None);
+        };
+        let mut places = Vec::with_capacity(ANYWHERE.len());
+        for (field, _) in ANYWHERE {
+            let base = view.part.field(field);
+            let filter = match &first {
+                Self::Words(_, groups) => Self::Words(base, groups.clone()),
+                Self::Near(near) => Self::Near(Box::new(near.for_field(base))),
+                _ => return Err(damaged()),
+            };
+            places.push(Place {
+                filter: match field {
+                    NAME | CONTENT => Self::Files(vec![filter]),
+                    _ => filter,
+                },
+                at: 0,
+                hit: false,
+            });
+        }
+        Ok(Some(Self::Any(places)))
+    }
+
     fn facets(view: View, names: &[Vec<u8>]) -> Res<Option<Self>> {
         let View { part, reads } = view;
         let c = part.counts();
@@ -694,6 +770,8 @@ impl Filter {
             Self::Words(_, groups) => total(&groups[0]),
             Self::Near(n) => n.cursors[0].0.count.into(),
             Self::Files(f) => f[0].estimate(),
+            // All places share the same lists.
+            Self::Any(p) => p[0].filter.estimate(),
         }
     }
 
@@ -701,14 +779,16 @@ impl Filter {
     fn needs_verify(&self) -> bool {
         match self {
             Self::Near(n) => !n.exact_from_cursors,
+            Self::Any(p) => p.iter().any(|p| p.filter.needs_verify()),
             _ => false,
         }
     }
 
-    /// Whether advancing this filter may itself read text (only nested `Files` with unverified `Near`).
+    /// Whether advancing this filter may itself read text (only `Files` with unverified `Near`).
     fn scans_text(&self) -> bool {
         match self {
             Self::Files(f) => f.iter().any(|x| x.needs_verify() || x.scans_text()),
+            Self::Any(p) => p.iter().any(|p| p.filter.scans_text()),
             _ => false,
         }
     }
@@ -747,6 +827,16 @@ impl Filter {
                 let found = all(filters, view, a, b)?;
                 Ok(found.map(|a| docs.attachments.partition_point(|&x| x <= a) as u32 - 1))
             }
+            Self::Any(places) => {
+                // Later places need not look past what an earlier one found.
+                let (mut end, mut first) = (limit, None);
+                for place in places {
+                    if let Some(unit) = place.seek(view, from, end)? {
+                        (end, first) = (unit + 1, Some(unit));
+                    }
+                }
+                Ok(first)
+            }
         }
     }
 
@@ -754,6 +844,14 @@ impl Filter {
     fn verify(&mut self, view: View, unit: u32) -> Res<bool> {
         match self {
             Self::Near(near) if !near.exact_from_cursors => near.verify(view, unit),
+            Self::Any(places) => {
+                for place in places {
+                    if place.holds(view, unit)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
             _ => Ok(true),
         }
     }
@@ -811,6 +909,7 @@ fn all(filters: &mut [Filter], view: View, from: u32, limit: u32) -> Res<Option<
     Ok(None)
 }
 
+#[derive(Clone)]
 struct WordRef {
     word: String,
     direct_code: Option<u32>,
@@ -850,6 +949,25 @@ struct Near {
 const FAR: u64 = 8;
 
 impl Near {
+    /// The same clause for the field that starts at source `base`, before any search.
+    fn for_field(&self, base: u32) -> Self {
+        Self {
+            base,
+            cursors: self.cursors.clone(),
+            exact_from_cursors: self.exact_from_cursors,
+            floor: self.floor,
+            last_at: (u32::MAX, 0),
+            words: self.words.clone(),
+            order: self.order.clone(),
+            gaps: self.gaps.clone(),
+            span: self.span,
+            codes: vec![],
+            text: TextReader::new(),
+            ids: vec![],
+            block: None,
+        }
+    }
+
     /// Finds the next window in `at..end` where all cursors align.
     fn next_window(&mut self, at: u32, end: u32) -> Res<Option<u32>> {
         let mut at = at.max(self.floor);
@@ -1002,6 +1120,16 @@ impl Near {
     }
 }
 
+/// Attachments from `a` up to `b` that pass all filters, numbered from `a`.
+fn places(filters: &mut [Filter], view: View, a: u32, b: u32) -> Res<Vec<u32>> {
+    let (mut out, mut from) = (vec![], a);
+    while let Some(x) = all(filters, view, from, b)? {
+        out.push(x - a);
+        from = x + 1;
+    }
+    Ok(out)
+}
+
 /// Whether `words` occur in order within `span` words.
 fn ordered(text: &[u32], words: &[u32], span: u64) -> bool {
     // For each number of words, the latest start of such a sequence so far.
@@ -1037,6 +1165,8 @@ struct Candidate {
     states: Vec<u8>,
     /// Places of the matching attachments in the message.
     matched: Vec<u32>,
+    /// Where the `anywhere` clause holds: number in [`ANYWHERE`] and place of the attachment.
+    anywhere: Option<Vec<(usize, Option<u32>)>>,
 }
 
 #[derive(Serialize)]
@@ -1049,6 +1179,16 @@ pub(crate) struct Hit {
     from: Vec<String>,
     attachments: Vec<FileOut>,
     matched_attachments: Vec<String>,
+    /// Only for a query with `anywhere`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_anywhere: Option<Vec<SourceOut>>,
+}
+
+#[derive(Serialize)]
+struct SourceOut {
+    field: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachment_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1383,26 +1523,15 @@ impl Index {
                 }
                 Ok(())
             };
-            for (_, c) in &q.text {
+            for c in q.clauses() {
                 check_clause(c, &mut mask)?;
                 if mask == 0 {
                     break;
                 }
             }
-            if mask != 0 {
-                if let Some(files) = &q.files {
-                    for (_, c) in &files.text {
-                        check_clause(c, &mut mask)?;
-                        if mask == 0 {
-                            break;
-                        }
-                    }
-                }
-            }
         }
         if let Some((number, open)) = &slot.pairs {
-            let files = q.files.iter().flat_map(|f| &f.text);
-            for (_, clause) in q.text.iter().chain(files) {
+            for clause in q.clauses() {
                 let Clause::Near { words, extra, .. } = clause else {
                     continue;
                 };
@@ -1481,10 +1610,8 @@ impl Index {
             visit.push(i);
         }
         let has_filters = !q.facets.is_empty()
-            || !q.text.is_empty()
-            || q.files
-                .as_ref()
-                .is_some_and(|f| !f.facets.is_empty() || !f.text.is_empty());
+            || q.files.as_ref().is_some_and(|f| !f.facets.is_empty())
+            || q.clauses().next().is_some();
         let hunt = Hunt {
             index: self,
             query: q,
@@ -1567,6 +1694,12 @@ impl Index {
             arrange(&mut inner);
             filters.push(Filter::Files(inner));
         }
+        if let Some(clause) = &q.anywhere {
+            let Some(f) = Filter::anywhere(view, clause)? else {
+                return Ok(());
+            };
+            filters.push(f);
+        }
         for names in &q.facets {
             let Some(f) = Filter::facets(view, names)? else {
                 return Ok(());
@@ -1634,12 +1767,30 @@ impl Index {
                 docs.attachments[doc as usize + 1],
             );
             let mut matched = vec![];
+            let mut anywhere = None;
             for f in &mut filters {
-                let Filter::Files(inner) = f else { continue };
-                let mut from = a;
-                while let Some(x) = all(inner, view, from, b)? {
-                    matched.push(x - a);
-                    from = x + 1;
+                match f {
+                    Filter::Files(inner) => matched = places(inner, view, a, b)?,
+                    Filter::Any(all) => {
+                        let mut out = vec![];
+                        for (i, place) in all.iter_mut().enumerate() {
+                            // A place was not sought past what an earlier one found.
+                            place.seek(view, doc, doc + 1)?;
+                            if !place.holds(view, doc)? {
+                                continue;
+                            }
+                            match &mut place.filter {
+                                Filter::Files(inner) => {
+                                    let found = places(inner, view, a, b)?;
+                                    out.extend(found.into_iter().map(|x| (i, Some(x))));
+                                }
+                                _ => out.push((i, None)),
+                            }
+                        }
+                        out.sort_by_key(|&(i, x)| (x, i));
+                        anywhere = Some(out);
+                    }
+                    _ => {}
                 }
             }
             found.push(Candidate {
@@ -1648,6 +1799,7 @@ impl Index {
                 doc,
                 states: docs.states[a as usize..b as usize].to_vec(),
                 matched,
+                anywhere,
             });
         }
         Ok(())
@@ -1738,6 +1890,23 @@ fn card(f: &mut Fields, c: Option<&Candidate>) -> Option<Option<Hit>> {
             .iter()
             .map(|&m| keys.get(m as usize).cloned())
             .collect::<Option<_>>()?,
+        matched_anywhere: match &c.anywhere {
+            Some(found) => Some(
+                found
+                    .iter()
+                    .map(|&(i, file)| {
+                        Some(SourceOut {
+                            field: ANYWHERE[i].1,
+                            attachment_key: match file {
+                                Some(m) => Some(keys.get(m as usize)?.clone()),
+                                None => None,
+                            },
+                        })
+                    })
+                    .collect::<Option<_>>()?,
+            ),
+            None => None,
+        },
     }))
 }
 

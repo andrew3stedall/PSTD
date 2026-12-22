@@ -99,7 +99,7 @@ def search(mail, q):
              "any_participant": ["FROM", "TO", "CC"]}
     hits = []
     for m in mail:
-        matched = []
+        matched, anywhere = [], None
         for key, value in q.items():
             if key == "limit":
                 continue
@@ -120,6 +120,14 @@ def search(mail, q):
                 ok = clause(value, m["subject"] or "")
             elif key == "body":
                 ok = clause(value, "".join(m["body"]))
+            elif key == "anywhere":
+                anywhere = [{"field": f} for f, text in (("subject", m["subject"] or ""), ("body", "".join(m["body"])))
+                            if clause(value, text)]
+                for a in sorted(m["files"], key=lambda a: a["key"].encode()):
+                    anywhere += [{"field": f"attachment_{f}", "attachment_key": a["key"]}
+                                 for f, text in (("name", a["name"] or ""), ("content", "".join(a["text"])))
+                                 if clause(value, text)]
+                ok = bool(anywhere)
             else:
                 matched = [a["key"] for a in m["files"]
                            if ("name" not in value or name_matches(value["name"], a["name"]))
@@ -129,7 +137,7 @@ def search(mail, q):
             if not ok:
                 break
         else:
-            hits.append((m, sorted(matched, key=str.encode)))
+            hits.append((m, sorted(matched, key=str.encode), anywhere))
     hits.sort(key=lambda h: order(h[0]))
     return [expected_hit(*h) for h in hits[:q.get("limit", 50)]]
 
@@ -138,8 +146,9 @@ def order(m):
     return (m["sent_us"] is None, -(m["sent_us"] or 0), m["msg_key"].encode())
 
 
-def expected_hit(m, matched):
+def expected_hit(m, matched, anywhere):
     return {
+        **({} if anywhere is None else {"matched_anywhere": anywhere}),
         "key": m["msg_key"], "rev": m["rev"], "scope": m["scope_id"], "sent_us": m["sent_us"],
         "subject": m["subject"],
         "from": [p["smtp_exact"] or p["display_name"] or "" for p in m["people"]
@@ -377,7 +386,8 @@ class Maker:
     def query(self, mail):
         r, q = self.r, {}
         for key in r.sample(["sender", "recipient", "cc", "any_participant", "domain", "date_range",
-                             "scopes", "subject", "body", "attachment", "body", "attachment"],
+                             "scopes", "subject", "body", "attachment", "body", "attachment",
+                             "anywhere", "anywhere"],
                             r.choice([1, 1, 1, 2, 3])):
             if key == "domain":
                 q[key] = {"exact": r.choice(["a.example", "B.example", "sub.b.example", "no.example"])}
@@ -390,7 +400,7 @@ class Maker:
                     del q[key][r.choice(["from", "before"])]
             elif key == "scopes":
                 q[key] = r.sample(["t1", "t2", "t9"], r.choice([1, 2]))
-            elif key in ("subject", "body"):
+            elif key in ("subject", "body", "anywhere"):
                 q[key] = self.clause()
             elif key == "attachment":
                 q[key] = {}
@@ -449,6 +459,28 @@ class Search(Base):
         self.assertEqual(self.keys(sha, {"attachment": {"content": {"all": ["gross", "revenue"]}}}), [])
         self.assertEqual(self.keys(sha, {"attachment": {"name": {"exact": "fy25.xlsx"}}}), ["split", "same", "name"])
 
+    def test_anywhere(self):
+        phrase = {"phrase": "net revenue"}
+        mail = [
+            message("subject", 9, "Net revenue"), message("body", 8, body=["the net rev", "enue"]),
+            message("name", 7, files=[attached("a", "net revenue.pdf")]),
+            message("text", 6, files=[attached("a", text=["other"]), attached("b", text=["net revenue"])]),
+            message("all", 5, "net revenue", ["net revenue"], files=[attached("a", "net revenue.txt", ["net revenue"])]),
+            # Words in separate sources are not one match.
+            message("apart", 4, "net", ["revenue"], files=[attached("a", "net.pdf", ["revenue"])]),
+            message("none", 3, "revenue net")]
+        sha = self.build(self.export(self.spec([mail])))
+        self.assertEqual(self.keys(sha, {"anywhere": phrase}), ["subject", "body", "name", "text", "all"])
+        found = self.compare(sha, mail, [
+            {"anywhere": phrase}, {"anywhere": {"all": ["net", "revenue"]}}, {"anywhere": {"all": ["net"]}},
+            {"anywhere": phrase, "limit": 2}, {"anywhere": phrase, "body": {"all": ["net"]}},
+            {"anywhere": {"ordered": {"text": "revenue net"}}},
+            {"anywhere": phrase, "attachment": {"content": {"all": ["other"]}}}])
+        self.assertEqual(found, 7)
+        self.assertEqual(self.keys(sha, {"anywhere": {"all": ["missing"]}}), [])
+        for bad in ({}, {"phrase": "a", "all": ["a"]}, {"exact": "a"}, "net"):
+            self.assertEqual(self.query(sha, [{"anywhere": bad}])[0]["error"]["code"], "invalid_query")
+
     def test_top_fifty_across_segments(self):
         # Interleaved times. A dense word, a rare word and a late match.
         mail = [message(f"k{i:05}", (i * 7919) % 20011 * 10**6, "common common" if i % 3 else "common rare",
@@ -458,6 +490,7 @@ class Search(Base):
             {"subject": {"phrase": "common"}}, {"subject": {"phrase": "common common"}},
             {"subject": {"phrase": "common rare"}, "body": {"all": ["common", "text"]}},
             {"body": {"phrase": "text needle"}}, {"body": {"phrase": "needle text"}},
+            {"anywhere": {"phrase": "text needle"}}, {"anywhere": {"all": ["rare"]}}, {"anywhere": {"phrase": "common common"}},
             {"date_range": {"from": "1970-01-01T01:00:00Z", "before": "1970-01-01T01:01:00Z"}},
             {"scopes": ["t1"]}, {"subject": {"all": ["missing"]}}])
 
@@ -492,6 +525,7 @@ class Search(Base):
         phrase = lambda n: {"phrase": " ".join(pick.choices(words, k=n))}
         queries = [{"body": phrase(pick.choice([2, 2, 3, 4]))} for _ in range(300)]
         queries += [{"attachment": {"content": phrase(2)}} for _ in range(50)]
+        queries += [{"anywhere": phrase(n)} for n in (2, 3) for _ in range(50)]
         queries += [{"body": {"phrase": " ".join(pick.choice(mail)["body"][0].split()[i:i + n])}}
                     for i in range(5, 105) for n in (3, 5)]
         self.assertGreater(self.compare(paired, mail, queries), 50)
@@ -1016,6 +1050,13 @@ class Service(Base):
             {"field": "attachment_name", "attachment_key": "x"},
             {"field": "attachment_content", "attachment_key": "x"},
         ])
+        everywhere = {"query": {"anywhere": {"phrase": "net revenue"}, "subject": {"all": ["net"]}}}
+        found = call("search_mail", everywhere, 200)
+        self.assertEqual([hit["matched_sources"] for hit in found["hits"]], [
+            [{"field": "subject"}, {"field": "attachment_content", "attachment_key": "x"}], [{"field": "subject"}]])
+        self.assertNotIn("matched_anywhere", found["hits"][0])
+        self.assertEqual(found["coverage_warnings"], ["attachment_text_coverage_unknown"])
+        call("search_mail", {**everywhere, "require_complete": True}, 409)
         content = {"query": {"attachment": {"content": {"all": ["missing"]}}}}
         self.assertEqual(call("search_mail", content, 200)["coverage_warnings"],
                          ["attachment_text_coverage_unknown"])

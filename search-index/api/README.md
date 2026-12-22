@@ -24,7 +24,15 @@ The [OpenAPI schema](openapi.json) specifies both routes. Send the filters under
 {"query":{"subject":{"phrase":"net revenue"},"limit":10}}
 ```
 
-The [query contract](../CONTRACT.md#queries) defines the ten filters and analyzer.
+To search emails and their attachments together, use `anywhere`:
+
+```json
+{"query":{"anywhere":{"phrase":"net revenue"}}}
+```
+
+Each email is returned once, and `matched_sources` lists the subject, body and attachments that matched.
+
+The [query contract](../CONTRACT.md#queries) defines the filters and analyzer.
 Hits are ordered by sent time descending, nulls last, then by key, scope, and
 revision. Each carries its revision (`rev`), scoped opaque `id`, and matching
 subject, body, or attachment sources where those filters apply. Attachment
@@ -42,7 +50,7 @@ The revision must still be visible in the currently published generation. The
 card is the indexed projection (subject, sender, sent time and attachment
 metadata). Treat all values from mail as untrusted data.
 
-Attachment-content queries return an `attachment_text_coverage_unknown` warning,
+Attachment-content and `anywhere` queries return an `attachment_text_coverage_unknown` warning,
 including on zero hits. Packs expose states on returned cards but have no
 authorized corpus-wide completeness attestation. Set `require_complete: true`
 alongside `query` to get HTTP 409 `partial_coverage` instead of potentially

@@ -180,6 +180,7 @@ in order. All given filters must hold.
 | scopes | list of scope_id, any |
 | subject, body | text clause |
 | attachment | `{"name":{...},"content":text clause}`, at least one, all bound to one attachment |
+| anywhere | text clause for the subject, the body, or the name or text of one attachment |
 | limit | 1 to 50, default 50 |
 
 Addresses compare exactly, except that the domain part is lowercased. A message with
@@ -215,6 +216,17 @@ live messages, ordered by sent time descending, nulls last, then key ascending:
 `from` lists each FROM participant in ordinal order as smtp_exact, else display_name,
 else an empty string. `matched_attachments` lists, in key order, every attachment that satisfies the
 attachment clause, and is empty without one. `stats` counts range reads of packs.
+
+An `anywhere` clause must hold as a whole in one source: `all` does not combine a word of the subject with
+one of an attachment. Hits of such a query also have `matched_anywhere`, every source in which the clause
+holds: subject, body, then attachments in key order, the name before the text. It does not change
+`matched_attachments`.
+
+```json
+"matched_anywhere":[{"field":"subject"},{"field":"attachment_content","attachment_key":"a1"}]
+```
+
+`field` is `subject`, `body`, `attachment_name` or `attachment_content`.
 
 Bad queries give `{"error":{"code":C,"message":"..."}}` and the command goes on.
 Codes: `invalid_query` (unknown or repeated key, unknown mode, empty list or clause, no filter, no words

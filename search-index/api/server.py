@@ -175,6 +175,10 @@ class Gateway:
                     for key in hit["matched_attachments"]
                     for field in ("name", "content") if field in query.get("attachment", {})
                 )
+                hit["matched_sources"].extend(
+                    source for source in hit.pop("matched_anywhere", [])
+                    if source not in hit["matched_sources"]
+                )
         result = {"generation": response["generation"],
                   "coverage_warnings": response["coverage_warnings"]}
         if searching:
