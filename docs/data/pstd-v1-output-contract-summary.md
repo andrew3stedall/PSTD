@@ -177,8 +177,9 @@ entries are dropped. The reasons in `not_derived; reason=…` are:
 | `rtf_fromhtml_unrecovered` | the RTF encapsulates HTML that was not recovered, so its RTF text is not the body either |
 | `rtf_groups`, `rtf_control` | malformed groups or control words, or content after the document group other than NULs and white space |
 | `rtf_destination` | a destination word or `\*` after the start of its group, which readers treat differently |
+| `rtf_formatting_unsupported` | alternative ANSI and Unicode text (`\upr`) or a character set in the default character formatting (`\defchp`), which are not followed |
 | `rtf_font_table` | a font table a reader may skip or read (`{\*\fonttbl`, or one in another destination) |
-| `rtf_code_page_unsupported` | non-ASCII text in a code page PSTD cannot decode, or where a font's `\cpg` and `\fcharset`, or its associated font, disagree |
+| `rtf_code_page_unsupported` | non-ASCII text in a code page PSTD cannot decode, or where a font's `\cpg` and `\fcharset`, or its associated font, disagree; any text in a font defined twice or a Symbol font with a `\cpg` |
 | `rtf_symbol_font` | text in a Symbol font other than a list bullet or space |
 | `rtf_undecodable` | bytes or `\uN` values that do not decode |
 | `rtf_derivation_unsupported` | RTF is never derived |

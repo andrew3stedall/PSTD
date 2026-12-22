@@ -278,6 +278,7 @@ fn bounded(text: String) -> Result<Vec<u8>, &'static str> {
 /// Anything else is not guessed.
 fn decode_html(bytes: &[u8], encoding: Option<&str>) -> Result<String, &'static str> {
     if encoding == Some("utf-8") {
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
         return String::from_utf8(bytes.to_vec()).map_err(|_| "html_undecodable");
     }
     let decode = |encoding: &'static Encoding, bytes: &[u8]| {
@@ -325,8 +326,11 @@ fn meta_charset(bytes: &[u8]) -> Option<String> {
             continue;
         };
         while let Some(at) = attributes.find("charset") {
+            // The attribute name `charset`, not the end of a longer one.
+            let whole = !attributes[..at]
+                .ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
             attributes = &attributes[at + "charset".len()..];
-            if let Some(value) = attributes.trim_start().strip_prefix('=') {
+            if let Some(value) = attributes.trim_start().strip_prefix('=').filter(|_| whole) {
                 let value = value.trim_start().trim_start_matches(['"', '\'']);
                 return Some(
                     value
@@ -361,7 +365,25 @@ const BLOCK_TAGS: [&str; 17] = [
     "hr",
     "pre",
 ];
-const SKIPPED_TAGS: [&str; 5] = ["script", "style", "head", "title", "xml"];
+const SKIPPED_TAGS: [&str; 2] = ["head", "xml"];
+
+/// The input after the closing tag of raw-text element `name` (`script`,
+/// `style` or `title`), whose content has no tags or comments; or nothing.
+fn after_raw_text<'a>(rest: &'a str, name: &str) -> &'a str {
+    let close = rest.match_indices("</").find(|(at, _)| {
+        let after = &rest.as_bytes()[at + 2..];
+        after
+            .get(..name.len())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name.as_bytes()))
+            && after
+                .get(name.len())
+                .is_none_or(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>'))
+    });
+    close.map_or("", |(at, _)| {
+        let tag = &rest[at..];
+        tag.get(tag_end(tag) + 1..).unwrap_or("")
+    })
+}
 
 /// Text from HTML: tags removed, `script`, `style`, `head`, `title` and
 /// `xml` content dropped, block elements as line breaks, entities decoded,
@@ -372,24 +394,6 @@ pub fn html_to_text(html: &str) -> String {
     let mut rest = html;
     let mut pending_space = false;
     while !rest.is_empty() {
-        // Script, style and title content is text up to its closing tag,
-        // with no other tags or comments in it.
-        if let Some(name) = skipping
-            .as_deref()
-            .filter(|name| matches!(*name, "script" | "style" | "title"))
-        {
-            let close = rest.match_indices("</").find(|(at, _)| {
-                rest[at + 2..]
-                    .get(..name.len())
-                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
-            });
-            rest = close.map_or("", |(at, _)| {
-                let tag = &rest[at..];
-                tag.get(tag_end(tag) + 1..).unwrap_or("")
-            });
-            skipping = None;
-            continue;
-        }
         if let Some(after) = rest.strip_prefix("<!--") {
             rest = after.find("-->").map_or("", |end| &after[end + 3..]);
             continue;
@@ -406,6 +410,14 @@ pub fn html_to_text(html: &str) -> String {
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == ':')
                 .collect::<String>()
                 .to_ascii_lowercase();
+            // Script, style and title content is dropped, in the head too.
+            if !closing
+                && matches!(name.as_str(), "script" | "style" | "title")
+                && !tag.ends_with('/')
+            {
+                rest = after_raw_text(rest, &name);
+                continue;
+            }
             if let Some(skipped) = &skipping {
                 // `</head>` is optional: `<body>` ends the head too.
                 if (closing && name == *skipped) || (skipped == "head" && name == "body") {
@@ -856,6 +868,8 @@ enum FontCode {
     Page(Option<&'static Encoding>),
     /// The Symbol character set, whose bytes are glyphs.
     Symbol,
+    /// A font whose bytes could be read more than one way: none is read.
+    Refused,
 }
 
 /// A font-table entry's `\fcharsetN` and `\cpgN`.
@@ -863,12 +877,19 @@ enum FontCode {
 struct FontDefinition {
     charset: Option<i32>,
     code_page: Option<i32>,
+    /// Whether the font, or its `\fcharset` or `\cpg`, is given twice.
+    twice: bool,
 }
 
 impl FontDefinition {
     fn code(self, document: Option<&'static Encoding>) -> FontCode {
         // 0 is ANSI and 1 the default, neither a code page of its own.
+        if self.twice {
+            return FontCode::Refused;
+        }
         let charset = match self.charset {
+            // A Symbol font that also names a code page is not settled.
+            Some(2) if self.code_page.is_some() => return FontCode::Refused,
             Some(2) => return FontCode::Symbol,
             // ANSI is Windows-1252, whatever the document's code page.
             Some(0) if document == Some(encoding_rs::WINDOWS_1252) => document,
@@ -904,6 +925,8 @@ struct Group {
     /// Whether nothing has been read in the group yet, where a destination
     /// may start.
     at_start: bool,
+    /// Inside `\defchp`, the formatting `\plain` restores.
+    defaults: bool,
 }
 
 /// The text read so far, with the bytes and the UTF-16 unit still waiting for
@@ -936,6 +959,7 @@ impl RtfText {
                 }
                 return Ok(());
             }
+            FontCode::Refused => return Err("rtf_code_page_unsupported"),
             FontCode::Page(encoding) => encoding,
         };
         if bytes.is_ascii() {
@@ -985,6 +1009,8 @@ struct RtfFonts {
     document: Option<&'static Encoding>,
     default_font: Option<i32>,
     associated_default: Option<i32>,
+    /// The font `\defchp` names.
+    restored_font: Option<i32>,
     defined: BTreeMap<i32, FontDefinition>,
 }
 
@@ -1045,6 +1071,7 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
         document: Some(encoding_rs::WINDOWS_1252),
         default_font: None,
         associated_default: None,
+        restored_font: None,
         defined: BTreeMap::new(),
     };
     // The depth of the font table's group while inside it.
@@ -1059,6 +1086,7 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
         cchs: false,
         hidden: false,
         at_start: false,
+        defaults: false,
     }];
     let mut to_skip = 0u32;
     let mut index = 0;
@@ -1100,18 +1128,22 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
                 let at_start = std::mem::take(&mut group.at_start);
                 if word == "bin" {
                     // Raw bytes that can hold anything, braces included.
-                    let length = usize::try_from(number.unwrap_or(0));
+                    let length = usize::try_from(number.ok_or("rtf_control")?);
                     index = length
                         .ok()
                         .and_then(|length| index.checked_add(length))
                         .filter(|end| *end <= input.len())
                         .ok_or("rtf_control")?;
                 }
-                // A `\uN` character's fallback: control words and symbols
-                // count as one character each.
+                // A `\uN` character's fallback: an escaped byte, binary data
+                // or a control that stands for a character counts as one
+                // character; any other control ends the fallback.
                 if to_skip > 0 {
-                    to_skip -= 1;
-                    continue;
+                    if matches!(word.as_str(), "'" | "bin") || control_character(&word).is_some() {
+                        to_skip -= 1;
+                        continue;
+                    }
+                    to_skip = 0;
                 }
                 if word == "'" {
                     if !group.skip && !group.hidden {
@@ -1127,6 +1159,16 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
                     // The HTML an encapsulating document holds is not
                     // recovered, so its RTF text is not the body either.
                     "fromhtml" => return Err("rtf_fromhtml_unrecovered"),
+                    // Alternative ANSI and Unicode text (`\upr`) is not
+                    // followed, nor a character set that `\plain` would
+                    // restore from `\defchp`.
+                    "upr" => return Err("rtf_formatting_unsupported"),
+                    "defchp" => {
+                        group.skip = true;
+                        group.defaults = true;
+                    }
+                    "cchs" if group.defaults => return Err("rtf_formatting_unsupported"),
+                    "f" if group.defaults => fonts.restored_font = number,
                     // A destination starts its group: a reader may skip one
                     // elsewhere or read what follows it.
                     "*" if !at_start => return Err("rtf_destination"),
@@ -1158,17 +1200,23 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
                     "f" if font_table.is_some() => {
                         let font = number.ok_or("rtf_control")?;
                         group.font = Some(font);
-                        fonts.defined.entry(font).or_default();
+                        fonts
+                            .defined
+                            .entry(font)
+                            .and_modify(|definition| definition.twice = true)
+                            .or_default();
                     }
                     "fcharset" | "cpg" if font_table.is_some() => {
                         let value = number.ok_or("rtf_control")?;
                         let font = group.font.ok_or("rtf_control")?;
                         let definition = fonts.defined.entry(font).or_default();
-                        if word == "cpg" {
-                            definition.code_page = Some(value);
+                        let field = if word == "cpg" {
+                            &mut definition.code_page
                         } else {
-                            definition.charset = Some(value);
-                        }
+                            &mut definition.charset
+                        };
+                        let twice = field.replace(value).is_some();
+                        definition.twice |= twice;
                     }
                     "f" => group.font = number,
                     "af" => group.associated_font = number,
@@ -1180,12 +1228,16 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
                         group.font = None;
                         group.associated_font = None;
                         group.associated = false;
-                        group.cchs = false;
+                        // Where `\defchp`'s font decodes differently from the
+                        // default, which one applies now is not settled.
+                        group.cchs = fonts
+                            .restored_font
+                            .is_some_and(|font| fonts.code(Some(font)) != fonts.code(None));
                         group.hidden = false;
                     }
                     "uc" => {
-                        group.unicode_skip =
-                            u32::try_from(number.unwrap_or(1)).map_err(|_| "rtf_control")?
+                        group.unicode_skip = u32::try_from(number.ok_or("rtf_control")?)
+                            .map_err(|_| "rtf_control")?
                     }
                     "u" if !group.skip => {
                         let value = number.ok_or("rtf_control")?;
@@ -1354,6 +1406,33 @@ mod tests {
             Ok("\u{20ac} x")
         );
         assert_eq!(text(br"{\rtf1\uc-1 a}"), Err("rtf_control"));
+        // Any other control ends a fallback, and is read.
+        assert_eq!(
+            text(br"{\rtf1\uc1\u65\fromhtml1 x}"),
+            Err("rtf_fromhtml_unrecovered")
+        );
+        assert_eq!(
+            text(br"{\rtf1\uc1\u65\*\generator SECRET;}"),
+            Err("rtf_destination")
+        );
+        assert_eq!(text(br"{\rtf1\uc1\u65\b ?}").as_deref(), Ok("A?"));
+        assert_eq!(text(br"{\rtf1 a\bin b}"), Err("rtf_control"));
+        // `\defchp`'s font matters only where it decodes differently.
+        let restored = |charset: &str| {
+            let rtf = format!("{{\\rtf1\\ansi\\deff0{{\\fonttbl{{\\f0 A;}}{{\\f1\\fcharset{charset} B;}}}}{{\\*\\defchp\\f1}}\\plain \\'e9}}");
+            rtf_to_text(rtf.as_bytes())
+        };
+        assert_eq!(restored("0").as_deref(), Ok("\u{e9}"));
+        assert_eq!(restored("204"), Err("rtf_code_page_unsupported"));
+        // Alternative text and a restored character set are not followed.
+        assert_eq!(
+            text(br"{\rtf1 {\upr{?}{\*\ud{caf\u233?}}}}"),
+            Err("rtf_formatting_unsupported")
+        );
+        assert_eq!(
+            text(br"{\rtf1{\*\defchp\cchs1}\plain a}"),
+            Err("rtf_formatting_unsupported")
+        );
         // A destination after the start of its group, as #708 refuses.
         for value in [
             &br"{\rtf1 a{\b x\info y}z}"[..],
@@ -1417,6 +1496,19 @@ mod tests {
             text(br"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0\fcharset0 A;}{\f1\fcharset128 J;}}\f0\dbch\af1\loch caf\'e9}").as_deref(),
             Ok("caf\u{e9}")
         );
+        // A font given twice, or a Symbol font with a code page.
+        for value in [
+            &br"{\rtf1\ansi{\fonttbl{\f0\fcharset0 A;}{\f0\fcharset204 B;}}\f0 a}"[..],
+            br"{\rtf1\ansi{\fonttbl{\f0\fcharset0\fcharset204 A;}}\f0 a}",
+            br"{\rtf1\ansi{\fonttbl{\f0\fcharset2\cpg1252 S;}}\f0 \'b7}",
+        ] {
+            assert_eq!(
+                text(value),
+                Err("rtf_code_page_unsupported"),
+                "{}",
+                String::from_utf8_lossy(value)
+            );
+        }
         // Mac and PC code pages.
         assert_eq!(text(br"{\rtf1\mac \'8e}").as_deref(), Ok("\u{e9}"));
         assert_eq!(text(br"{\rtf1\pc \'82}"), Err("rtf_code_page_unsupported"));
@@ -1479,6 +1571,13 @@ mod tests {
             decode_html(b"<meta charset=\"utf-8\"><p>\xff", None),
             Err("html_undecodable")
         );
+        // A BOM on stored UTF-8 is not text; `charset` only as a whole name.
+        assert_eq!(
+            decode_html(b"\xef\xbb\xbf<p>Hi", Some("utf-8")).as_deref(),
+            Ok("<p>Hi")
+        );
+        let suffixed = b"<meta data-charset=\"foo\" charset=\"windows-1252\"><p>caf\xe9";
+        assert!(decode_html(suffixed, None).unwrap().ends_with("caf\u{e9}"));
         // A byte order mark; a UTF-16 label in ASCII-readable bytes is UTF-8.
         let utf16: Vec<u8> = [0xff, 0xfe]
             .into_iter()
@@ -1501,6 +1600,19 @@ mod tests {
         assert_eq!(html_to_text("<script>var a='<!--';</script>After"), "After");
         assert_eq!(html_to_text("<style>a>b{}</STYLE >After"), "After");
         assert_eq!(html_to_text("<title>open"), "");
+        // Only the element's own closing tag ends it, in the head too.
+        assert_eq!(
+            html_to_text("<script>var s = \"</scripture>\";</script>Hello"),
+            "Hello"
+        );
+        assert_eq!(
+            html_to_text("<head><style>/* <body> */</style></head><body>Hello</body>"),
+            "Hello"
+        );
+        assert_eq!(
+            html_to_text("<head><script>var s = \"</head>\";</script></head><body>Hello</body>"),
+            "Hello"
+        );
     }
 
     #[test]
@@ -1545,6 +1657,23 @@ mod tests {
             "not_derived; reason=html_charset_unknown"
         );
         assert_eq!(text("invalid").status, "not_derived; reason=rtf_invalid");
+    }
+
+    #[test]
+    fn an_empty_stored_body_counts_as_absent() {
+        let payloads = [
+            body_payload("empty", "text", Vec::new(), Some("utf-8")),
+            body_payload("empty", "html", b"<p>Hi</p>".to_vec(), Some("utf-8")),
+        ];
+        let records = body_representations(["empty"], &payloads, |_| {
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+        assert_eq!(records[0].coverage, DERIVED_REPRESENTATION_AVAILABLE);
+        assert_eq!(
+            records[0].transformation.as_deref(),
+            Some("html_to_text_v1")
+        );
     }
 
     #[test]
