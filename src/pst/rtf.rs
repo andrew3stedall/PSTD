@@ -523,6 +523,8 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     "af" if !state.skip => {
                         fonts.untracked.insert(number?);
                     }
+                    // The default character formatting, starred or not.
+                    "defchp" => return None,
                     // `\*` marks a destination only at the start of a group.
                     "*" if !group_start => return None,
                     "*" => state.ignorable = true,
@@ -564,7 +566,7 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                         // sheet define fonts; one anywhere else may still
                         // be read, so recovers nothing.
                         let table = matches!(destination, "fonttbl" | "stylesheet");
-                        if table && (state.skip || depth != 3) {
+                        if table && (state.skip || state.htmltag || depth != 3) {
                             return None;
                         }
                         state.fonttbl = destination == "fonttbl";
@@ -1152,6 +1154,7 @@ mod tests {
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\stylesheet\\stshfhich2{\\s0 Normal;}}{\\*\\htmltag <b>}a}",
             // the default character formatting;
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}}{\\*\\defchp \\f0}{\\*\\htmltag <b>}a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\defchp \\f2}{\\*\\htmltag <b>}a}",
             // a code page or default font after the header, even in a
             // destination;
             b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0 A;}}{\\*\\htmltag <b>}\\ansicpg1251\\f0\\'c0}",
@@ -1192,6 +1195,7 @@ mod tests {
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\stylesheet{\\s1\\f2 Sym;}}{\\*\\htmltag <b>}\\s1 a}",
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{{\\stylesheet{\\s1\\f2 Sym;}}}{\\*\\htmltag <b>}\\s1 a}",
             b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}}{\\info{\\fonttbl{\\f1\\fcharset204 C;}}}{\\*\\htmltag <b>}a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>\\fonttbl{\\f0\\fcharset0 A;}}a}",
             b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\unknown{\\fonttbl{\\f5\\fcharset0 A;}}}{\\*\\htmltag <b>}\\f5 a}",
             b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0{\\f1\\fcharset0 B;}\\fcharset0 A;}}{\\*\\htmltag <b>}\\f0 a}",
             // or a second `\fromhtml1`.
