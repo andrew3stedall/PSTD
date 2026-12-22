@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 const LZFU_MAGIC: u32 = 0x7546_5a4c;
 const MELA_MAGIC: u32 = 0x414c_454d;
 const MAX_RTF_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -175,6 +177,20 @@ struct HtmlState {
     ignorable: bool,
     /// Nothing but line breaks since the group's `{`.
     group_start: bool,
+    /// Inside a `{\*\htmltag` destination, whose escapes use the header's
+    /// code page and whose other control words are ignored
+    /// ([MS-OXRTFEX] 2.2.3.2).
+    htmltag: bool,
+    /// Inside the font table, whose fonts' code pages are noted.
+    fonttbl: bool,
+    /// Inside the stylesheet, whose styles' fonts are noted.
+    stylesheet: bool,
+    /// The font `\fN` selected, if any; otherwise the default font. Whether
+    /// formatting in `\htmlrtf` content applies is not settled, so `font`
+    /// follows every `\fN` and `\plain`, and `visible_font` only those in
+    /// visible content; text is shown in both.
+    font: Option<i32>,
+    visible_font: Option<i32>,
 }
 
 /// Destinations whose text is never HTML.
@@ -186,13 +202,53 @@ const SKIP_DESTINATIONS: &[&str] = &[
     "pict",
     "object",
     "generator",
+    // Index and table-of-contents entries.
+    "xe",
+    "tc",
 ];
 
-/// The RTF header of an HTML-encapsulating document ([MS-OXRTFEX] 2.1.3.1.1):
-/// whether it starts `{\rtf1`, one of its first ten tokens is exactly
+/// The control words [MS-OXRTFEX] 2.1.3.1.4.2 gives a meaning in an HTML
+/// tag, with the structural `\*` and `\htmltag`; any other is ignored there.
+const HTMLTAG_CONTROLS: &[&str] = &[
+    "*",
+    "htmltag",
+    "par",
+    "\r",
+    "\n",
+    "tab",
+    "{",
+    "}",
+    "\\",
+    "lquote",
+    "rquote",
+    "ldblquote",
+    "rdblquote",
+    "bullet",
+    "endash",
+    "emdash",
+    "~",
+    "_",
+    "'",
+    "u",
+    "uc",
+];
+
+/// What an HTML-encapsulating document's header says.
+struct FromHtmlHeader {
+    /// The document code page is an explicit `\ansicpg1252`.
+    cp1252: bool,
+    /// `\deffN` and `\adeffN`, the default and default associated fonts.
+    deff: Option<i32>,
+    adeff: Option<i32>,
+    /// Where the header's control words end.
+    end: usize,
+}
+
+/// The RTF header of an HTML-encapsulating document ([MS-OXRTFEX] 2.1.3.1.1),
+/// if it starts `{\rtf1`, one of its first ten tokens is exactly
 /// `\fromhtml1` and none is `\fromtext`, all before the first group, text or
-/// binary data; and whether its code page is Windows-1252.
-fn fromhtml_header(input: &[u8]) -> Option<bool> {
+/// binary data, and it names each default font at most once.
+fn fromhtml_header(input: &[u8]) -> Option<FromHtmlHeader> {
     if input.first() != Some(&b'{') {
         return None;
     }
@@ -201,7 +257,8 @@ fn fromhtml_header(input: &[u8]) -> Option<bool> {
         return None;
     }
     // `{` and `\rtf1` are the first two tokens.
-    let (mut fromhtml, mut cp1252, mut tokens) = (false, true, 2usize);
+    let (mut fromhtml, mut cp1252, mut tokens) = (false, None, 2usize);
+    let (mut deff, mut adeff) = (None, None);
     while let Some(byte) = input.get(index) {
         match byte {
             // Only control words; an escaped character is text.
@@ -214,16 +271,21 @@ fn fromhtml_header(input: &[u8]) -> Option<bool> {
                 match word.as_str() {
                     // Any other `\fromhtml` token makes the marker unclear.
                     "fromhtml"
-                        if tokens <= 10
+                        if !fromhtml
+                            && tokens <= 10
                             && input.get(index..next)?.trim_ascii_end() == b"\\fromhtml1" =>
                     {
                         fromhtml = true
                     }
                     "fromhtml" => return None,
                     "fromtext" => return None,
-                    // Any other code page, even beside 1252, rules it out.
-                    "ansicpg" => cp1252 &= number == Some(1252),
-                    "mac" | "pc" | "pca" => cp1252 = false,
+                    // Only an explicit `\ansicpg1252` is Windows-1252; any
+                    // other code page, even beside it, rules it out.
+                    "ansicpg" => cp1252 = Some(cp1252 != Some(false) && number == Some(1252)),
+                    "mac" | "pc" | "pca" => cp1252 = Some(false),
+                    "deff" if deff.is_none() => deff = Some(number?),
+                    "adeff" if adeff.is_none() => adeff = Some(number?),
+                    "deff" | "adeff" => return None,
                     _ => {}
                 }
                 index = next;
@@ -232,20 +294,109 @@ fn fromhtml_header(input: &[u8]) -> Option<bool> {
             _ => break,
         }
     }
-    fromhtml.then_some(cp1252)
+    fromhtml.then_some(FromHtmlHeader {
+        cp1252: cp1252 == Some(true),
+        deff,
+        adeff,
+        end: index,
+    })
+}
+
+/// What a document says about its fonts, to check that text outside HTML
+/// tags is in Windows-1252: that is, in the current font's code page
+/// ([MS-OXRTFEX] 2.2.3.2).
+///
+/// Only the current font (`\fN`, `\plain`) is tracked. Everything else that
+/// can choose a font for text (default and associated default fonts,
+/// associated fonts, styles and style-sheet defaults) is not, so every font
+/// it names must be ANSI; and every font the table defines must be ANSI or
+/// a Symbol font, which text must then never be shown in.
+#[derive(Default)]
+struct FontUse {
+    /// Each font-table font's `\fcharsetN` and `\cpgN`, and whether any of
+    /// them is given twice.
+    defined: HashMap<i32, (Option<i32>, Option<i32>, bool)>,
+    /// The font-table entry being read.
+    entry: Option<i32>,
+    /// The fonts text is shown in; `None` is the default font.
+    shown: HashSet<Option<i32>>,
+    /// Fonts named by `\afN`, a style or a style-sheet default.
+    untracked: HashSet<i32>,
+}
+
+impl FontUse {
+    fn define(&mut self, font: i32) {
+        self.entry = Some(font);
+        self.defined
+            .entry(font)
+            .and_modify(|(_, _, twice)| *twice = true)
+            .or_insert((None, None, false));
+    }
+
+    /// Note the entry's `\fcharset` (`code_page` false) or `\cpg`.
+    fn describe(&mut self, code_page: bool, value: Option<i32>) -> Option<()> {
+        let (charset, cpg, twice) = self.defined.get_mut(&self.entry?)?;
+        let field = if code_page { cpg } else { charset };
+        *twice |= field.is_some();
+        *field = Some(value.unwrap_or(-1));
+        Some(())
+    }
+
+    /// A font is ANSI when defined once and everything it says agrees: an
+    /// ANSI (0) or no `\fcharset`, and a `\cpg1252` or no `\cpg`. Which of
+    /// the two wins when they disagree is not settled, so neither does.
+    fn ansi(&self, font: i32) -> bool {
+        matches!(
+            self.defined.get(&font),
+            Some((None | Some(0), None | Some(1252), false))
+        )
+    }
+
+    /// A Symbol font: `\fcharset2`, no `\cpg`, defined once.
+    fn symbol(&self, font: i32) -> bool {
+        matches!(self.defined.get(&font), Some((Some(2), None, false)))
+    }
+
+    /// Whether the document's text can only be Windows-1252 (see
+    /// [`FontUse`]). With no `\deff` or `\adeff`, a default font is font 0
+    /// if the table defines one, else the header's code page applies.
+    fn all_ansi(&self, header: &FromHtmlHeader) -> bool {
+        let zero = self.defined.contains_key(&0).then_some(0);
+        let default = header.deff.or(zero);
+        let defined = self
+            .defined
+            .keys()
+            .all(|font| self.ansi(*font) || self.symbol(*font));
+        defined
+            && self
+                .shown
+                .iter()
+                .filter_map(|font| font.or(default))
+                .chain(self.untracked.iter().copied())
+                .chain(default)
+                .chain(header.adeff.or(zero))
+                .all(|font| self.ansi(font))
+    }
 }
 
 fn recover_fromhtml(input: &[u8]) -> Option<String> {
     // Escaped bytes are read as Windows-1252 only, so another code page
     // recovers nothing rather than the wrong characters.
-    let cp1252 = fromhtml_header(input)?;
+    let header = fromhtml_header(input)?;
+    let cp1252 = header.cp1252;
     let mut output = String::new();
     let mut stack = vec![HtmlState {
         skip: false,
         htmlrtf: false,
         ignorable: false,
         group_start: false,
+        htmltag: false,
+        fonttbl: false,
+        stylesheet: false,
+        font: None,
+        visible_font: None,
     }];
+    let mut fonts = FontUse::default();
     let mut index = 0usize;
     while index < input.len() {
         if index > 0 && stack.len() == 1 {
@@ -275,12 +426,19 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                 if stack.len() == 1 || stack.last()?.ignorable {
                     return None;
                 }
-                stack.pop();
+                // A font-table entry ends with its group.
+                if stack.pop()?.fonttbl {
+                    fonts.entry = None;
+                }
                 index += 1;
             }
             b'\\' => {
                 let (word, number, next) = read_control(input, index)?;
+                let at = index;
                 index = next;
+                // The document's group is 2 deep, its font table 3 and the
+                // table's entries 4.
+                let depth = stack.len();
                 let state = stack.last_mut()?;
                 let group_start = std::mem::take(&mut state.group_start);
                 if std::mem::take(&mut state.ignorable) {
@@ -288,12 +446,21 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     // RTF-only content, but not a destination that is never
                     // HTML; any other destination is skipped.
                     match word.as_str() {
-                        "htmltag" => state.htmlrtf = false,
+                        "htmltag" => {
+                            state.htmlrtf = false;
+                            state.htmltag = true;
+                        }
                         "bin" => return None,
+                        // The default character formatting `\plain` restores.
+                        "defchp" => return None,
+                        // Character, section and table styles are `{\*\cs`,
+                        // `{\*\ds` and `{\*\ts` groups in the style sheet, so
+                        // their fonts are still collected.
                         destination
                             if destination.starts_with(|c: char| c.is_ascii_alphabetic()) =>
                         {
-                            state.skip = true
+                            state.skip = true;
+                            state.fonttbl = false;
                         }
                         _ => return None,
                     }
@@ -307,8 +474,47 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     }
                     continue;
                 }
+                // In a tag, other control words are ignored; `\upr` and a
+                // destination still hide their text.
+                if state.htmltag
+                    && !HTMLTAG_CONTROLS.contains(&word.as_str())
+                    && word != "upr"
+                    && !SKIP_DESTINATIONS.contains(&word.as_str())
+                {
+                    continue;
+                }
                 let text = !state.skip && !state.htmlrtf;
                 match word.as_str() {
+                    // Fonts are defined directly in the font table, in an
+                    // entry or its own group, never a group within that.
+                    "f" | "fcharset" | "cpg" if state.fonttbl && depth > 4 => return None,
+                    "f" if state.fonttbl => fonts.define(number?),
+                    "fcharset" if state.fonttbl => fonts.describe(false, number)?,
+                    "cpg" if state.fonttbl => fonts.describe(true, number)?,
+                    "f" | "af" if state.stylesheet => {
+                        fonts.untracked.insert(number?);
+                    }
+                    "stshfdbch" | "stshfloch" | "stshfhich" | "stshfbi" => {
+                        fonts.untracked.insert(number?);
+                    }
+                    // The default fonts and code page are the header's alone.
+                    "deff" | "adeff" | "ansi" | "ansicpg" | "mac" | "pc" | "pca"
+                        if at >= header.end =>
+                    {
+                        return None
+                    }
+                    // The current font, under both readings of RTF-only
+                    // content.
+                    "f" | "plain" if !state.skip => {
+                        let font = if word == "f" { Some(number?) } else { None };
+                        state.font = font;
+                        if text {
+                            state.visible_font = font;
+                        }
+                    }
+                    "af" if !state.skip => {
+                        fonts.untracked.insert(number?);
+                    }
                     // `\*` marks a destination only at the start of a group.
                     "*" if !group_start => return None,
                     "*" => state.ignorable = true,
@@ -317,20 +523,39 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     "htmlrtf" => state.htmlrtf = number != Some(0),
                     "par" | "line" | "\r" | "\n" if text => output.push('\n'),
                     "tab" if text => output.push('\t'),
+                    // A soft hyphen in an HTML tag ([MS-OXRTFEX] 2.1.3.1.4.2).
+                    "_" if text && state.htmltag => output.push('\u{ad}'),
                     special if text && special_char(special).is_some() => {
                         output.push(special_char(special)?)
                     }
                     "'" if text && !cp1252 => return None,
-                    "'" if text => output.push(cp1252_char(number? as u8)?),
+                    "'" if text => {
+                        if !state.htmltag {
+                            fonts.shown.extend([state.font, state.visible_font]);
+                        }
+                        output.push(cp1252_char(number? as u8)?)
+                    }
                     // A Unicode character is not decoded, so recover nothing
                     // rather than its fallback text.
-                    "u" if text => return None,
-                    "{" | "}" | "\\" if text => output.push_str(&word),
+                    "u" | "upr" if text => return None,
+                    "{" | "}" | "\\" if text => {
+                        if !state.htmltag {
+                            fonts.shown.extend([state.font, state.visible_font]);
+                        }
+                        output.push_str(&word)
+                    }
                     // Nor is another control symbol.
                     symbol if text && !symbol.starts_with(|c: char| c.is_ascii_alphabetic()) => {
                         return None
                     }
-                    destination if SKIP_DESTINATIONS.contains(&destination) => state.skip = true,
+                    destination if SKIP_DESTINATIONS.contains(&destination) => {
+                        // Only the document's own font table and style
+                        // sheet define fonts.
+                        state.fonttbl = destination == "fonttbl" && !state.skip && depth == 3;
+                        state.stylesheet |=
+                            destination == "stylesheet" && !state.skip && depth == 3;
+                        state.skip = true;
+                    }
                     _ => {}
                 }
             }
@@ -342,10 +567,17 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     }
                     state.group_start = false;
                 }
+                // `;` ends a font-table entry.
+                if byte == b';' && state.fonttbl {
+                    fonts.entry = None;
+                }
                 if !state.skip && !state.htmlrtf && byte != b'\r' && byte != b'\n' {
                     // RTF text is 7-bit; other bytes are escaped.
                     if !byte.is_ascii() {
                         return None;
+                    }
+                    if !state.htmltag {
+                        fonts.shown.extend([state.font, state.visible_font]);
                     }
                     output.push(byte as char);
                 }
@@ -353,7 +585,7 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
             }
         }
     }
-    if stack.len() != 1 {
+    if stack.len() != 1 || !fonts.all_ansi(&header) {
         return None;
     }
     let html = output.trim().to_string();
@@ -773,7 +1005,7 @@ mod tests {
         );
         // Special characters are decoded.
         assert_eq!(
-            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}A\\~B\\emdash C\\'93}")
+            validate(b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>}A\\~B\\emdash C\\'93}")
                 .recovered_html
                 .as_deref(),
             Some("<b>A\u{a0}B\u{2014}C\u{201c}")
@@ -804,13 +1036,13 @@ mod tests {
         // tokens, and nothing may follow the document's group.
         for header in [
             &b"{\\rtf1\\fromtext\\fromhtml1{\\*\\htmltag <b>}x}"[..],
-            b"{\\rtf1\\a\\b\\c\\d\\e\\f\\g\\h\\fromhtml1{\\*\\htmltag <b>}x}",
+            b"{\\rtf1\\a\\b\\c\\d\\e\\k\\g\\h\\fromhtml1{\\*\\htmltag <b>}x}",
             b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}x}<i>",
         ] {
             assert!(validate(header).recovered_html.is_none());
         }
         assert_eq!(
-            validate(b"{\\rtf1\\a\\b\\c\\d\\e\\f\\g\\fromhtml1{\\*\\htmltag <b>}x}\r\n\0")
+            validate(b"{\\rtf1\\a\\b\\c\\d\\e\\k\\g\\fromhtml1{\\*\\htmltag <b>}x}\r\n\0")
                 .recovered_html
                 .as_deref(),
             Some("<b>x")
@@ -842,6 +1074,190 @@ mod tests {
             "rtf_valid_lzfu; html_recovered_fromhtml1"
         );
         assert_eq!(compressed.recovered_html.as_deref(), Some("<b>x"));
+    }
+
+    #[test]
+    fn text_outside_tags_needs_an_ansi_font() {
+        let html = |value: &[u8]| validate(value).recovered_html;
+        // Outlook's shape: an ANSI default font, and a Symbol font used only
+        // in RTF-only content.
+        assert_eq!(
+            html(b"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fswiss\\fcharset0 Arial;}{\\f2\\fnil\\fcharset2 Symbol;}}{\\*\\htmltag <p>}\\htmlrtf {\\f2 \\'b7}\\htmlrtf0 caf\\'e9 don\\'92t{\\*\\htmltag </p>}}")
+                .as_deref(),
+            Some("<p>caf\u{e9} don\u{2019}t</p>")
+        );
+        // Text shown in a font that is not ANSI, wherever its definition
+        // is, in a font not defined, or after `\plain` restores a default
+        // font that is not ANSI, recovers nothing.
+        let cyrillic = b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset204 Arial;}}\\f0{\\*\\htmltag <b>}\\'c0}";
+        assert!(html(cyrillic).is_none());
+        assert!(validate(cyrillic).decoded.is_some());
+        for value in [
+            &b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 Symbol;}}{\\*\\htmltag <b>}{\\f2 a}}"[..],
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f1\\fcharset1 B;}}{\\*\\htmltag <b>}\\f1 a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>}\\f1 a{\\fonttbl{\\f1\\cpg1251 X;}}}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\htmltag <b>}\\f5 a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset2 S;}}{\\*\\htmltag <b>}\\f0 a\\plain b}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset0 A;}{\\f0\\fcharset2 S;}}{\\*\\htmltag <b>}\\f0 a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f2\\fcharset2 S;}}{\\stylesheet{\\s1\\f2 Sym;}}{\\*\\htmltag <b>}\\s1 a}",
+        ] {
+            assert!(html(value).is_none());
+        }
+        // Defaults come from the header only, fonts are defined directly in
+        // the font table and each entry ends with its `;` or group, `\plain`
+        // in RTF-only content does nothing, and an omitted `\deff` is font 0.
+        for value in [
+            &b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset204 C;}}{\\*\\generator \\deff0}{\\*\\htmltag <b>}\\'c0}"[..],
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0\\deff0{\\fonttbl{\\f0\\fcharset0 A;}}{\\*\\htmltag <b>}a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0{\\*\\panose \\f1}\\cpg1251 A;}}{\\*\\htmltag <b>}\\f0 a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset0 A;}{\\fcharset204\\f1 C;}}{\\*\\htmltag <b>}\\f1\\'c0}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset204 C;}}{\\*\\htmltag <b>}\\f1\\htmlrtf\\plain x\\htmlrtf0 \\'c0}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset204 C;}}{\\*\\htmltag <b>}\\'c0}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\htmltag <b>}{\\f2 \\{}}",
+            // A right-to-left run uses the associated default font.
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0\\adeff1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset178 R;}}{\\*\\htmltag <b>}{\\rtlch \\'c7}}",
+        ] {
+            assert!(html(value).is_none(), "{}", String::from_utf8_lossy(value));
+        }
+        // A font that is neither ANSI nor Symbol recovers nothing, used or
+        // not, and so does a Symbol font a style, an associated font or a
+        // default names.
+        for value in [
+            &b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0\\adeff1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset178 R;}}{\\*\\htmltag <b>}\\'c7}"[..],
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset204 C;}}{\\*\\htmltag <b>}a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\stylesheet{\\s1\\f2 Sym;}}{\\*\\htmltag <b>}a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff2{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\htmltag <b>}\\f0 a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\htmltag <b>}{\\rtlch\\af2 a}}",
+            // a style-sheet default font, wherever it is;
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0\\stshfloch2{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\htmltag <b>}a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\stylesheet\\stshfhich2{\\s0 Normal;}}{\\*\\htmltag <b>}a}",
+            // the default character formatting;
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}}{\\*\\defchp \\f0}{\\*\\htmltag <b>}a}",
+            // a code page or default font after the header, even in a
+            // destination;
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0 A;}}{\\*\\htmltag <b>}\\ansicpg1251\\f0\\'c0}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl\\deff1{\\f0\\fcharset0 A;}{\\f1\\fcharset0 B;}}{\\*\\htmltag <b>}a}",
+            // or Symbol shown by a font switch in RTF-only content.
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\htmltag <b>}\\f2\\htmlrtf\\f0\\htmlrtf0 a}",
+        ] {
+            assert!(html(value).is_none(), "{}", String::from_utf8_lossy(value));
+        }
+        // Each of these could show a font that is not ANSI under some
+        // reading, so recovers nothing:
+        for value in [
+            // a `\cpg` and `\fcharset` that disagree, in either order, or a
+            // `\cpg` given twice;
+            &b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset204\\cpg1252 A;}}{\\*\\htmltag <b>}\\f0\\'c7}"[..],
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\cpg1252\\fcharset204 A;}}{\\*\\htmltag <b>}\\f0\\'c7}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\cpg1251\\cpg1252 A;}}{\\*\\htmltag <b>}\\f0\\'c7}",
+            // a character style, written `{\*\cs`, naming a Symbol font;
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\stylesheet{\\*\\cs1\\f2 Sym;}}{\\*\\htmltag <b>}{\\cs1 a}}",
+            // a style with no font of its own over a default that is not ANSI;
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset204 C;}}{\\stylesheet{\\s1 Normal;}}{\\*\\htmltag <b>}\\f0\\s1 a}",
+            // `\plain` in RTF-only content, restoring such a default;
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset204 C;}}{\\*\\htmltag <b>}\\f0\\htmlrtf\\plain\\htmlrtf0 \\'c0}",
+            // an associated run started in RTF-only content, by `\fcs`, or
+            // with no `\adeff` and an associated font 0 that is not ANSI, or
+            // an explicit `\af`;
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0\\adeff1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset178 R;}}{\\*\\htmltag <b>}\\htmlrtf\\rtlch\\htmlrtf0 \\'c7}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset178 R;}}{\\*\\htmltag <b>}\\fcs0\\af1\\fcs1 \\'c7}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff1{\\fonttbl{\\f0\\fcharset178 R;}{\\f1\\fcharset0 A;}}{\\*\\htmltag <b>}\\f1{\\rtlch \\'c7}}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset178 R;}}{\\*\\htmltag <b>}{\\rtlch\\af1 \\'c7}}",
+            // a `\deff` after the header;
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset204 C;}}\\deff1{\\*\\htmltag <b>}\\'c0}",
+            // a font defined only in a font table inside another
+            // destination, or in a group within a font entry;
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\*\\unknown{\\fonttbl{\\f5\\fcharset0 A;}}}{\\*\\htmltag <b>}\\f5 a}",
+            b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0{\\f1\\fcharset0 B;}\\fcharset0 A;}}{\\*\\htmltag <b>}\\f0 a}",
+            // or a second `\fromhtml1`.
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\fromhtml1{\\*\\htmltag <b>}a}",
+        ] {
+            assert!(html(value).is_none(), "{}", String::from_utf8_lossy(value));
+        }
+        // A Symbol run in RTF-only content, braced or not, shows no text.
+        for value in [
+            &b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\htmltag <b>}\\htmlrtf \\f2 \\'b7\\f0 \\htmlrtf0 a}"[..],
+            b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 A;}{\\f2\\fcharset2 S;}}{\\*\\htmltag <b>}\\htmlrtf {\\f2 \\'b7\\plain}\\htmlrtf0 a}",
+        ] {
+            assert_eq!(html(value).as_deref(), Some("<b>a"));
+        }
+        // ANSI styles, associated fonts and style-sheet defaults are fine.
+        assert_eq!(
+            html(b"{\\rtf1\\ansicpg1252\\fromhtml1\\deff0\\stshfloch0{\\fonttbl{\\f0\\fcharset0 A;}{\\f1 B;}{\\f2\\fcharset2 S;}}{\\stylesheet{\\s1\\f1 N;}{\\*\\cs2\\f0 C;}}{\\*\\htmltag <b>}\\s1{\\rtlch\\af1 a}}")
+                .as_deref(),
+            Some("<b>a")
+        );
+        // A Windows-1252 font code page is ANSI, and escapes in a tag use the
+        // header's code page whatever the font.
+        assert_eq!(
+            html(b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\cpg1252 A;}}{\\*\\htmltag <b>}\\f0\\'c0}")
+                .as_deref(),
+            Some("<b>\u{c0}")
+        );
+        assert_eq!(
+            html(b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset2 S;}}\\f1{\\*\\htmltag <b \\'c0>}}")
+                .as_deref(),
+            Some("<b \u{c0}>")
+        );
+        // Escaped bytes need an explicit `\ansicpg1252`.
+        for value in [
+            &b"{\\rtf1\\fromhtml1{\\*\\htmltag <b \\'c0>}}"[..],
+            b"{\\rtf1\\ansi\\fromhtml1{\\*\\htmltag <b>}\\'c0}",
+        ] {
+            assert!(html(value).is_none());
+        }
+    }
+
+    #[test]
+    fn html_tags_have_their_own_control_words() {
+        // `\_` is a soft hyphen in a tag, a non-breaking hyphen outside.
+        assert_eq!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b a\\_b>}c\\_d}")
+                .recovered_html
+                .as_deref(),
+            Some("<b a\u{ad}b>c\u{2011}d")
+        );
+        // `\htmlrtf` in a tag is ignored.
+        assert_eq!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b\\htmlrtf >}x}")
+                .recovered_html
+                .as_deref(),
+            Some("<b>x")
+        );
+        // Other control words in a tag are ignored, `\line` and `\cpg`
+        // included.
+        assert_eq!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b\\line \\cpg1251 \\f9 >}x}")
+                .recovered_html
+                .as_deref(),
+            Some("<b>x")
+        );
+        // Index entries are not text.
+        assert_eq!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}shown{\\xe index term}}")
+                .recovered_html
+                .as_deref(),
+            Some("<b>shown")
+        );
+        // In a tag, `\upr` still recovers nothing and a destination stays
+        // hidden.
+        assert!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>{\\upr{x}{\\*\\ud{y}}}</b>}}")
+                .recovered_html
+                .is_none()
+        );
+        assert_eq!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>{\\xe index}</b>}}")
+                .recovered_html
+                .as_deref(),
+            Some("<b></b>")
+        );
+        // `\upr` carries Unicode text, which is not decoded.
+        assert!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}{\\upr{x}{\\*\\ud{y}}}}")
+                .recovered_html
+                .is_none()
+        );
     }
 
     #[test]

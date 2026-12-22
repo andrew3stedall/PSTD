@@ -27,12 +27,29 @@ written. HTML is recovered only when the RTF starts `{\rtf1`, `\fromhtml1` is on
 tokens of its header and no other `\fromhtml` or `\fromtext` is, and nothing follows the document's group.
 `\binN` data is never read as markup, `\htmlrtf0` ends RTF-only content, and an
 `\htmltag` inside a font table or other non-HTML destination stays hidden. Escaped bytes
-are read as Windows-1252 only, so another document code page (`\ansicpg`, `\mac`, `\pc`
-or `\pca`) recovers nothing; a font's own `\fcharset` is not considered. A `\uN` Unicode
-character, which is not decoded yet, or an unknown control symbol also recovers nothing;
-special characters such as `\~`, `\emdash` and `\lquote` are decoded. A bare
-`\htmltag` outside a `{\*\htmltag` group, or a `\*` not at the start of a group, is
-malformed. A malformed control escape makes RTF invalid. Uncompressed RTF is accepted with either raw size and
+are read as Windows-1252 only, so a document without an explicit `\ansicpg1252`, or with
+another code page (`\ansicpg`, `\mac`, `\pc` or `\pca`), recovers nothing. Outside an
+HTML tag, text is in the current font's code page, so only fonts that cannot show
+anything else are accepted. Every font defined directly in the document's font table
+(in an entry, not a group within one or a table inside another destination) must be
+ANSI (no `\fcharset` or `\fcharset0`, and no `\cpg` or `\cpg1252`, given once) or a
+Symbol font (`\fcharset2`). The current font (`\fN`, `\plain`) is tracked per group,
+and text shown in a Symbol or undefined font recovers nothing; whether formatting in
+`\htmlrtf` content applies is not settled, so text is checked in its font under
+both readings. Every other font that can apply to text (the default and associated
+default fonts, `\afN`, style and style-sheet default fonts) must be ANSI. Default fonts
+and code pages are read from the header only: a second `\fromhtml1`, a `\deff`,
+`\adeff`, `\ansi`, `\ansicpg`, `\mac`, `\pc` or `\pca` after it, or a
+`{\*\defchp` group, recovers nothing, and an omitted default is font 0 if the table
+defines it. Outlook's Symbol font, used only in `\htmlrtf` content, does not
+count. Inside a tag, escapes use the header's code page, `\_` is a soft hyphen, and
+control words other than those [MS-OXRTFEX] 2.1.3.1.4.2 lists (such as `\htmlrtf`,
+`\line` or `\cpg`) are ignored, though `\upr` and non-HTML destinations still hide their
+text. A `\uN` or `\upr` Unicode character, which is not decoded
+yet, or an unknown control symbol also recovers nothing; index and table-of-contents
+entries (`\xe`, `\tc`) are not text; special characters such as `\~`, `\emdash` and
+`\lquote` are decoded. A bare `\htmltag` outside a `{\*\htmltag` group, or a `\*` not at
+the start of a group, is malformed. A malformed control escape makes RTF invalid. Uncompressed RTF is accepted with either raw size and
 any CRC, as [MS-OXRTFCP] says readers ignore it. An escaped brace or `\binN` data in RTF
 no longer counts as a group. The stored body bytes in `bodies/` are unchanged.
 
