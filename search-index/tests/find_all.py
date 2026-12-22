@@ -140,7 +140,7 @@ def plan(rate, seconds, seed):
     return list(zip(dues, mix))
 
 
-def offer(sock, jobs, workers, request, quick=None, broad=0):
+def offer(sock, jobs, workers, request, quick=None, broad=0, every=False):
     """Latencies from the planned start, and errors. With `quick`, requests that take more seconds move to
     `broad` other workers."""
     todo, moved, done, late, errors = queue.Queue(), queue.Queue(), [], [], []
@@ -178,6 +178,8 @@ def offer(sock, jobs, workers, request, quick=None, broad=0):
     for t in others:
         t.join()
     split = {"quick": stats(done), "moved": stats(late)} if quick else {}
+    if every:
+        split.update(quick_ms=sorted(round(x, 1) for x in done), moved_ms=sorted(round(x, 1) for x in late))
     return {**stats(done + late), **split, "errors": len(errors), "error_codes": sorted(set(errors)),
             "took_s": round(time.monotonic() - start, 1)}
 
@@ -192,6 +194,8 @@ def main():
     parser.add_argument("--rates", default="1,3")
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--finders", type=int, default=2)
+    parser.add_argument("--beside", type=int, default=1, help="0 leaves that part out")
+    parser.add_argument("--keep-cache", action="store_true", help="do not evict the index before each part")
     parser.add_argument("--quick", type=float, default=3)
     parser.add_argument("--broad", type=int, default=1)
     parser.add_argument("--search-rate", type=float, default=5)
@@ -209,7 +213,8 @@ def main():
     search = lambda q: {"search": {"token": TOKEN, "query": q}}
 
     def part(name, run):
-        evict(args.root)
+        if not args.keep_cache:
+            evict(args.root)
         service = Service(args.root, args.work / "state", args.work / "s", script)
         try:
             pid = service.process.pid
@@ -225,7 +230,7 @@ def main():
     for rate in map(float, filter(None, args.rates.split(","))):
         part(f"offered-{rate:g}", lambda sock: log(
             "find_all_offered", rate=rate, finders=args.finders, broad=args.broad, quick_s=args.quick,
-            **offer(sock, plan(rate, args.seconds, 70), args.finders, find, args.quick, args.broad)))
+            **offer(sock, plan(rate, args.seconds, 70), args.finders, find, args.quick, args.broad, True)))
 
     def beside(sock, busy):
         stop, made, moved, late = threading.Event(), [], queue.Queue(), []
@@ -260,7 +265,7 @@ def main():
             t.join()
         log("beside", busy=busy, rate=args.search_rate, searches=out, lists=stats(made), moved_lists=stats(late))
 
-    for busy in (False, True):
+    for busy in (False, True) if args.beside else ():
         part(f"beside-{busy}", lambda sock: beside(sock, busy))
 
 
