@@ -7,6 +7,7 @@
 Corpora are generated once under WORK_DIR and reused. All builds must return the same
 hits. Medians are printed and raw numbers go to WORK_DIR/results-SHARDSxDOCS.json.
 """
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -68,6 +69,37 @@ def queries(seed=1):
         for i in range(30)]
     out["miss_word"] = absent_words(r)
     return out
+
+
+def advanced(seed=1):
+    """Searches as people combine them. `any_*` look for a clause in the email or its attachments.
+    `all5_*` have five filters: a time range, a domain in any role, words anywhere, a subject with
+    one word or another, and a sender to leave out. The name tells what is special."""
+    r = random.Random(f"advanced {seed}")
+    pick = lambda lo, hi: word(r.randrange(lo, hi))
+
+    def five(anywhere, days=365, subjects=(0, 30)):
+        # The corpus has a message every 7 s back from 14 November 2023, for ten years at 45M.
+        end = datetime(2023, 11, 15, tzinfo=timezone.utc) - timedelta(days=r.randrange(max(1, 3650 - days)))
+        who = r.randrange(900)
+        return {"date_range": {"from": (end - timedelta(days=days)).isoformat(), "before": end.isoformat()},
+                "domain": {"exact": f"org{who}.example"}, "anywhere": anywhere,
+                "subject": {"any": [{"all": [pick(*subjects)]}, {"all": [pick(*subjects)]}]},
+                "not": {"sender": [f"person.{who}@org{who}.example"]}}
+    mid = lambda: {"all": [pick(100, 2000)]}
+    sets = {
+        "any_word": lambda: {"anywhere": mid()},
+        "any_rare": lambda: {"anywhere": {"all": [pick(50000, 400000)]}},
+        "any_phrase": lambda: {"anywhere": {"phrase": f"{pick(0, 12)} {pick(0, 12)} {pick(0, 300)}"}},
+        "any_no_phrase": lambda: {"anywhere": {"phrase": f"{pick(30, 300)} {pick(30, 300)} {pick(30, 300)}"}},
+        "all5_month": lambda: five(mid(), 30),
+        "all5_year": lambda: five(mid()),
+        "all5_decade": lambda: five(mid(), 3650),
+        "all5_phrase": lambda: five({"phrase": f"{pick(0, 30)} {pick(0, 300)}"}),
+        "all5_rare_word": lambda: five({"all": [pick(50000, 400000)]}, 3650),
+        "all5_rare_subject": lambda: five(mid(), 3650, (100, 2000)),
+    }
+    return {name: [make() for _ in range(30)] for name, make in sets.items()}
 
 
 def short_hash(word):

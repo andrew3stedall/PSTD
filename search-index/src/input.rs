@@ -1,7 +1,7 @@
 //! Reads and checks an export.
 use crate::{
     build::{Batch, DocIn, FileIn, PersonIn, ROW},
-    part::STATES,
+    part::{BCC, STATES},
     sha::{hex, Hasher},
     text::{WordLimit, UNICODE},
     Res,
@@ -574,10 +574,13 @@ impl ChunkText {
     }
 }
 
-/// The most words to keep of one attachment's text, and how many attachments had more.
+/// What to take from an export, and how many attachments had more text than that.
 #[derive(Default)]
-pub struct AttachmentLimit {
+pub struct Intake {
+    /// The most words of one attachment's text.
     pub words: Option<usize>,
+    /// Whether Bcc participants are allowed.
+    pub bcc: bool,
     pub cut: AtomicU64,
 }
 
@@ -589,7 +592,7 @@ pub fn read_shard(
     dir: &Path,
     sink: &mut dyn Sink,
     prefetch_threads: usize,
-    limit: &AttachmentLimit,
+    limit: &Intake,
 ) -> Res<()> {
     let head = Table::open(&spec.head, dir)?;
     let people = Table::open(&spec.participant, dir)?;
@@ -715,7 +718,9 @@ pub fn read_shard(
                     b"FROM" => 0,
                     b"TO" => 1,
                     b"CC" => 2,
-                    _ => return Err("role_name is not FROM, TO or CC".into()),
+                    b"BCC" if limit.bcc => BCC,
+                    b"BCC" => return Err("a BCC row needs --include-bcc".into()),
+                    _ => return Err("role_name is not FROM, TO, CC or BCC".into()),
                 };
                 let name = display_name.maybe_string()?;
                 address_type.maybe_string()?;

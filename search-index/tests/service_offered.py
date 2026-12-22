@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-from bench import queries
+from bench import advanced, queries
 from service_load import (EXE, HERE, TOKEN, Service, canonical, connect, cpu_seconds, evict, percentile,
                           proc_fields)
 
@@ -73,14 +73,14 @@ def worker(sock, manifest, plan, start, conn):
     conn.send(rows)
 
 
-def arrivals(rate, seconds):
+def arrivals(rate, seconds, source=queries):
     """Planned start times, and as many different queries in random order."""
     rng, at, dues = random.Random(701), 0.0, []
     while (at := at + rng.expovariate(rate)) < seconds:
         dues.append(at)
     seen, mix = set(), []
     for seed in itertools.count(1):
-        fresh = [(name, q) for name, group in queries(seed).items() for q in group
+        fresh = [(name, q) for name, group in source(seed).items() for q in group
                  if (key := json.dumps(q)) not in seen and not seen.add(key)]
         rng.shuffle(fresh)
         mix += fresh
@@ -90,7 +90,8 @@ def arrivals(rate, seconds):
 
 def references(args, mix):
     """The digest of the expected hits of each query."""
-    path = args.work / f"reference-{args.manifest[:16]}-{len(mix)}.json"
+    kind = "-advanced" if getattr(args, "mix", "") == "advanced" else ""
+    path = args.work / f"reference-{args.manifest[:16]}-{len(mix)}{kind}.json"
     if not path.exists():
         source = args.work / "queries.jsonl"
         source.write_text("".join(json.dumps(q) + "\n" for _, q in mix))
@@ -121,7 +122,7 @@ def summary(rows):
     ms = sorted(r[1] for r in rows)
     return {"n": len(rows), **{f"p{p}_ms": round(percentile(ms, p), 1) for p in (50, 95, 99)},
             "max_ms": round(ms[-1], 1), "over_1s": sum(x > 1000 for x in ms),
-            "median_reads": sorted(r[3] for r in rows)[len(rows) // 2], "max_reads": max(r[3] for r in rows),
+            "median_reads": sorted(r[3] for r in rows)[len(rows) // 2], "max_reads": max(r[3] for r in rows), "errors": sum(r[2] != "ok" for r in rows),
             "max_mib": round(max(r[4] for r in rows) / (1 << 20), 1)}
 
 
@@ -136,6 +137,8 @@ def main():
     parser.add_argument("--keep-cache", action="store_true", help="do not evict the index first")
     parser.add_argument("--warm-up", type=int, default=0,
                         help="searches to send first, each looking for a phrase in every part")
+    parser.add_argument("--mix", choices=("classic", "advanced"), default="classic",
+                        help="`advanced` has the searches of `bench.advanced`")
     parser.add_argument("--serve", default="", help="more options for `mail-index serve`")
     parser.add_argument("--binary", type=Path, default=EXE)
     args = parser.parse_args()
@@ -147,7 +150,7 @@ def main():
         "grants": {TOKEN: [f"scope-{i}" for i in range(5)]}, "expires_unix": int(time.time()) + 86400}))
     (args.work / "state/current").write_text(args.manifest)
 
-    dues, mix = arrivals(args.rate, args.seconds)
+    dues, mix = arrivals(args.rate, args.seconds, advanced if args.mix == "advanced" else queries)
     plan = [(due, name, q, want) for due, (name, q), want in zip(dues, mix, references(args, mix))]
     script = program(args)
 
@@ -185,7 +188,7 @@ def main():
     finally:
         service.stop()
     result = {
-        "serve": args.serve, "read_delay_us": args.read_delay_us, "rate": args.rate, "seconds": args.seconds,
+        "serve": args.serve, "mix": args.mix, "read_delay_us": args.read_delay_us, "rate": args.rate, "seconds": args.seconds,
         "start_s": round(start_s, 2), "warm_up": args.warm_up, "warm_up_s": round(warm_up_s, 2), "planned": len(plan), "statuses": dict(collections.Counter(r[2] for r in rows)), **summary(rows),
         "second_half": summary([r for r in rows if r[5] > args.seconds / 2]),
         "storage_mb_per_search": round(read / 1e6 / len(rows), 2),

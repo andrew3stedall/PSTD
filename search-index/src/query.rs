@@ -108,12 +108,16 @@ enum Clause {
         gaps: Option<Vec<Vec<u8>>>,
         extra: u64,
     },
+    /// One of these, none of which is `Any`.
+    Any(Vec<Clause>),
 }
 
 #[derive(Default)]
 struct Query {
     /// Facets of which one must hold, for each filter.
     facets: Vec<Vec<Vec<u8>>>,
+    /// Facets of which none may hold.
+    without: Vec<Vec<u8>>,
     /// Time range from inclusive, before exclusive.
     range: Option<(Option<i64>, Option<i64>)>,
     /// Field and clause.
@@ -271,6 +275,22 @@ fn clause(mode: &str, v: &Json) -> Parsed<Clause> {
             }
             Ok(clause)
         }
+        "any" => {
+            let Json::List(list) = v else {
+                return invalid("any must be a list");
+            };
+            if list.is_empty() {
+                return invalid("any must not be empty");
+            }
+            let mut out = vec![];
+            for v in list {
+                match text_clause("any", v)? {
+                    Clause::Any(_) => return invalid("any must not hold another any"),
+                    clause => out.push(clause),
+                }
+            }
+            Ok(Clause::Any(out))
+        }
         _ => invalid("a text clause has an unknown mode"),
     }
 }
@@ -354,6 +374,44 @@ fn micros(s: &str) -> Option<i64> {
     Some((days * 86_400 + hour * 3600 + minute * 60 + second - offset) * 1_000_000 + fraction)
 }
 
+/// Facets of a filter on participants, of which one must hold. `None` for another key.
+fn people(k: &str, v: &Json) -> Parsed<Option<Vec<Vec<u8>>>> {
+    const ROLES: [&str; 4] = ["from", "to", "cc", "bcc"];
+    let every = 0..ROLES.len() as u8;
+    let roles = match k {
+        "sender" => 0..1,
+        "recipient" => 1..2,
+        "cc" => 2..3,
+        "bcc" => BCC..BCC + 1,
+        "any_participant" => every,
+        "domain" => {
+            let (mut exact, mut roles) = (None, every);
+            for (k, v) in object(k, v)? {
+                match &k[..] {
+                    "exact" => exact = Some(string(k, v)?.to_lowercase()),
+                    "role" => {
+                        let role = string(k, v)?;
+                        let Some(role) = ROLES.iter().position(|r| *r == role) else {
+                            return invalid("role must be from, to, cc or bcc");
+                        };
+                        roles = role as u8..role as u8 + 1;
+                    }
+                    _ => return invalid("domain has an unknown key"),
+                }
+            }
+            let Some(exact) = exact else {
+                return invalid("domain needs exact");
+            };
+            let facets = roles.map(|r| domain_facet(r, exact.as_bytes()));
+            return Ok(Some(facets.collect()));
+        }
+        _ => return Ok(None),
+    };
+    let list: BTreeSet<_> = strings(k, v)?.into_iter().map(address).collect();
+    let facets = roles.flat_map(|r| list.iter().map(move |a| address_facet(r, a.as_bytes())));
+    Ok(Some(facets.collect()))
+}
+
 fn files(v: &Json) -> Parsed<Files> {
     let mut out = Files::default();
     for (k, v) in object("attachment", v)? {
@@ -400,46 +458,6 @@ fn parse(line: &[u8]) -> Parsed<Query> {
     for (k, v) in object("the query", &json)? {
         let mut step = || -> Parsed<()> {
             match &k[..] {
-                "sender" | "recipient" | "cc" | "any_participant" => {
-                    let roles = match &k[..] {
-                        "sender" => 0..1,
-                        "recipient" => 1..2,
-                        "cc" => 2..3,
-                        _ => 0..3,
-                    };
-                    let list = strings(k, v)?
-                        .into_iter()
-                        .map(address)
-                        .collect::<BTreeSet<_>>();
-                    let roles = roles.map(|r| FACET_ROLE + r);
-                    q.facets.push(
-                        roles
-                            .flat_map(|r| list.iter().map(move |a| facet(r, a)))
-                            .collect(),
-                    );
-                }
-                "domain" => {
-                    let (mut exact, mut roles) = (None, 0..3);
-                    for (k, v) in object(k, v)? {
-                        match &k[..] {
-                            "exact" => exact = Some(string(k, v)?.to_lowercase()),
-                            "role" => {
-                                roles = match string(k, v)? {
-                                    "from" => 0..1,
-                                    "to" => 1..2,
-                                    "cc" => 2..3,
-                                    _ => return invalid("role must be from, to or cc"),
-                                }
-                            }
-                            _ => return invalid("domain has an unknown key"),
-                        }
-                    }
-                    let Some(exact) = exact else {
-                        return invalid("domain needs exact");
-                    };
-                    q.facets
-                        .push(roles.map(|r| facet(FACET_DOMAIN + r, &exact)).collect());
-                }
                 "date_range" => {
                     let (mut from, mut before) = (None, None);
                     for (k, v) in object(k, v)? {
@@ -467,7 +485,18 @@ fn parse(line: &[u8]) -> Parsed<Query> {
                     Json::Whole(n @ 1..=50) => q.limit = *n as usize,
                     _ => return invalid("limit must be a whole number from 1 to 50"),
                 },
-                _ => return invalid("the query has an unknown key"),
+                "not" => {
+                    for (k, v) in object(k, v)? {
+                        match people(k, v)? {
+                            Some(facets) => q.without.extend(facets),
+                            None => return invalid("not has an unknown key"),
+                        }
+                    }
+                }
+                _ => match people(k, v)? {
+                    Some(facets) => q.facets.push(facets),
+                    None => return invalid("the query has an unknown key"),
+                },
             }
             filters += usize::from(k != "limit");
             Ok(())
@@ -531,12 +560,14 @@ fn total(cursors: &[Cursor]) -> u64 {
 enum Filter {
     /// Any of these lists.
     Units(Vec<Cursor>),
+    /// None of these lists.
+    Without(Vec<Cursor>),
     /// One word of each group in the same source of the field that starts at source `.0`.
     Words(u32, Vec<Vec<Cursor>>),
     Near(Box<Near>),
     /// One attachment of the message meets all conditions.
     Files(Vec<Filter>),
-    /// One clause in any of several fields.
+    /// One of several clauses, or one clause in any of several fields.
     Any(Vec<Place>),
 }
 
@@ -548,16 +579,27 @@ const ANYWHERE: [(usize, &str); 4] = [
     (CONTENT, "attachment_content"),
 ];
 
-/// One field of an `anywhere` clause.
+/// One of the choices of [`Filter::Any`].
 struct Place {
     filter: Filter,
-    /// No message from the last one asked for up to this one, exclusive, is a candidate.
+    /// Number in [`ANYWHERE`] of the field, for an `anywhere` clause.
+    field: Option<usize>,
+    /// No unit from the last one asked for up to this one, exclusive, is a candidate.
     at: u32,
-    /// Whether message `at` is a candidate.
+    /// Whether unit `at` is a candidate.
     hit: bool,
 }
 
 impl Place {
+    fn new(filter: Filter, field: Option<usize>) -> Self {
+        Self {
+            filter,
+            field,
+            at: 0,
+            hit: false,
+        }
+    }
+
     fn seek(&mut self, view: View, from: u32, limit: u32) -> Res<Option<u32>> {
         if self.at < from {
             (self.at, self.hit) = (from, false);
@@ -569,7 +611,7 @@ impl Place {
         Ok((self.hit && self.at < limit).then_some(self.at))
     }
 
-    /// Whether the field of message `unit`, which was just sought, matches.
+    /// Whether `unit`, which was just sought, matches.
     fn holds(&mut self, view: View, unit: u32) -> Res<bool> {
         Ok(self.hit && self.at == unit && self.filter.verify(view, unit)?)
     }
@@ -581,6 +623,15 @@ impl Filter {
         let base = part.field(field);
         let windows = part.counts().windows;
         match clause {
+            Clause::Any(clauses) => {
+                let mut places = vec![];
+                for clause in clauses {
+                    if let Some(filter) = Self::text(view, field, clause)? {
+                        places.push(Place::new(filter, None));
+                    }
+                }
+                Ok((!places.is_empty()).then_some(Self::Any(places)))
+            }
             Clause::All(groups) => {
                 let mut out = vec![];
                 for group in groups {
@@ -725,27 +776,33 @@ impl Filter {
 
     /// The same clause for each field of [`ANYWHERE`].
     fn anywhere(view: View, clause: &Clause) -> Res<Option<Self>> {
+        if let Clause::Any(clauses) = clause {
+            let mut places = vec![];
+            for clause in clauses {
+                if let Some(Self::Any(more)) = Self::anywhere(view, clause)? {
+                    places.extend(more);
+                }
+            }
+            return Ok((!places.is_empty()).then_some(Self::Any(places)));
+        }
         // The lists of a word span all fields, so they are read once. Without a filter for
         // one field there is none for the others.
         let Some(first) = Self::text(view, ANYWHERE[0].0, clause)? else {
             return Ok(None);
         };
         let mut places = Vec::with_capacity(ANYWHERE.len());
-        for (field, _) in ANYWHERE {
+        for (i, (field, _)) in ANYWHERE.into_iter().enumerate() {
             let base = view.part.field(field);
             let filter = match &first {
                 Self::Words(_, groups) => Self::Words(base, groups.clone()),
                 Self::Near(near) => Self::Near(Box::new(near.for_field(base))),
                 _ => return Err(damaged()),
             };
-            places.push(Place {
-                filter: match field {
-                    NAME | CONTENT => Self::Files(vec![filter]),
-                    _ => filter,
-                },
-                at: 0,
-                hit: false,
-            });
+            let filter = match field {
+                NAME | CONTENT => Self::Files(vec![filter]),
+                _ => filter,
+            };
+            places.push(Place::new(filter, Some(i)));
         }
         Ok(Some(Self::Any(places)))
     }
@@ -770,8 +827,10 @@ impl Filter {
             Self::Words(_, groups) => total(&groups[0]),
             Self::Near(n) => n.cursors[0].0.count.into(),
             Self::Files(f) => f[0].estimate(),
-            // All places share the same lists.
-            Self::Any(p) => p[0].filter.estimate(),
+            // The fields of a clause share the same lists.
+            Self::Any(p) => p.iter().map(|p| p.filter.estimate()).max().unwrap_or(0),
+            // Nearly everything passes.
+            Self::Without(_) => u64::MAX,
         }
     }
 
@@ -797,6 +856,13 @@ impl Filter {
     fn seek_candidate(&mut self, view: View, from: u32, limit: u32) -> Res<Option<u32>> {
         match self {
             Self::Units(cursors) => Ok(seek(cursors, from)?.filter(|&v| v < limit)),
+            Self::Without(cursors) => {
+                let mut unit = from;
+                while unit < limit && seek(cursors, unit)? == Some(unit) {
+                    unit += 1;
+                }
+                Ok((unit < limit).then_some(unit))
+            }
             Self::Words(base, groups) => {
                 let windows = &view.part.sources(view.reads)?.windows;
                 let end = windows[(*base + limit) as usize];
@@ -1296,6 +1362,40 @@ impl Index {
     }
 }
 
+/// Slots of `mask` whose parts may have the words of a clause.
+fn may_hold(pack: &RoutingPack, clause: &Clause, mut mask: u64, reads: &Reads) -> Res<u64> {
+    match clause {
+        Clause::All(groups) => {
+            for group in groups {
+                let mut any = 0;
+                for w in group {
+                    if any & mask == mask {
+                        break;
+                    }
+                    any |= pack.may_have(FilterKind::Word, w.as_bytes(), reads)?;
+                }
+                mask &= any;
+            }
+            Ok(mask)
+        }
+        Clause::Near { words, .. } => {
+            for (i, w) in words.iter().enumerate() {
+                if mask != 0 && !words[..i].contains(w) {
+                    mask &= pack.may_have(FilterKind::Word, w.as_bytes(), reads)?;
+                }
+            }
+            Ok(mask)
+        }
+        Clause::Any(clauses) => {
+            let mut any = 0;
+            for clause in clauses {
+                any |= may_hold(pack, clause, mask & !any, reads)?;
+            }
+            Ok(any)
+        }
+    }
+}
+
 /// A pair pack once opened, with the reads and bytes that took.
 type OpenPairs = OnceLock<(PairPack, u64, u64)>;
 
@@ -1492,39 +1592,8 @@ impl Index {
             }
         }
         if mask != 0 {
-            let check_clause = |clause: &Clause, mask: &mut u64| -> Res<()> {
-                match clause {
-                    Clause::All(groups) => {
-                        for group in groups {
-                            let mut gmask = 0u64;
-                            for w in group {
-                                gmask |= rpack.may_have(FilterKind::Word, w.as_bytes(), reads)?;
-                                if (gmask & *mask) == *mask {
-                                    break;
-                                }
-                            }
-                            *mask &= gmask;
-                            if *mask == 0 {
-                                break;
-                            }
-                        }
-                    }
-                    Clause::Near { words, .. } => {
-                        for (i, w) in words.iter().enumerate() {
-                            if words[..i].iter().any(|prev| prev == w) {
-                                continue;
-                            }
-                            *mask &= rpack.may_have(FilterKind::Word, w.as_bytes(), reads)?;
-                            if *mask == 0 {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            };
             for c in q.clauses() {
-                check_clause(c, &mut mask)?;
+                mask = may_hold(rpack, c, mask, reads)?;
                 if mask == 0 {
                     break;
                 }
@@ -1532,15 +1601,35 @@ impl Index {
         }
         if let Some((number, open)) = &slot.pairs {
             for clause in q.clauses() {
-                let Clause::Near { words, extra, .. } = clause else {
-                    continue;
-                };
-                if mask != 0 && *extra == 0 && words.len() >= 2 {
-                    mask &= self.aligned(*number, open, words, mask, reads)?;
-                }
+                mask = self.may_align(*number, open, clause, mask, reads)?;
             }
         }
         Ok(mask)
+    }
+
+    /// Slots of `mask` that a pair pack does not rule out for a clause.
+    fn may_align(
+        &self,
+        number: usize,
+        open: &OpenPairs,
+        clause: &Clause,
+        mask: u64,
+        reads: &Reads,
+    ) -> Res<u64> {
+        match clause {
+            Clause::Near { words, extra, .. } if mask != 0 && *extra == 0 && words.len() >= 2 => {
+                Ok(mask & self.aligned(number, open, words, mask, reads)?)
+            }
+            Clause::Any(clauses) => {
+                let mut any = 0;
+                for clause in clauses {
+                    // Slots that passed already need no other choice.
+                    any |= self.may_align(number, open, clause, mask & !any, reads)?;
+                }
+                Ok(any)
+            }
+            _ => Ok(mask),
+        }
     }
 
     /// Slots of `mask` in which the pairs of a phrase can line up, as far as a pair pack
@@ -1706,6 +1795,15 @@ impl Index {
             };
             filters.push(f);
         }
+        let mut without = vec![];
+        for name in &q.without {
+            if let Some(Filter::Units(lists)) = Filter::facets(view, std::slice::from_ref(name))? {
+                without.extend(lists);
+            }
+        }
+        if !without.is_empty() {
+            filters.push(Filter::Without(without));
+        }
         arrange(&mut filters);
         // Times and attachments are read when a range or cutoff needs them, or once a
         // message passes, so a part without one does not read them.
@@ -1771,9 +1869,10 @@ impl Index {
             for f in &mut filters {
                 match f {
                     Filter::Files(inner) => matched = places(inner, view, a, b)?,
-                    Filter::Any(all) => {
+                    Filter::Any(all) if all[0].field.is_some() => {
                         let mut out = vec![];
-                        for (i, place) in all.iter_mut().enumerate() {
+                        for place in all {
+                            let i = place.field.ok_or_else(damaged)?;
                             // A place was not sought past what an earlier one found.
                             place.seek(view, doc, doc + 1)?;
                             if !place.holds(view, doc)? {
@@ -1788,6 +1887,8 @@ impl Index {
                             }
                         }
                         out.sort_by_key(|&(i, x)| (x, i));
+                        // Several choices of `any` can hold in one place.
+                        out.dedup();
                         anywhere = Some(out);
                     }
                     _ => {}

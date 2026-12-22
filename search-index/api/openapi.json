@@ -102,7 +102,7 @@
   },
   "components": {
     "schemas": {
-      "TextClause": {
+      "SimpleClause": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
@@ -160,6 +160,72 @@
         "minProperties": 1,
         "maxProperties": 1
       },
+      "TextClause": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "phrase": {
+            "type": "string",
+            "minLength": 1
+          },
+          "ordered": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "text": {
+                "type": "string",
+                "minLength": 1
+              },
+              "max_extra_words": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "text"
+            ]
+          },
+          "all": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "broad": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "text": {
+                "type": "string",
+                "minLength": 1
+              },
+              "language": {
+                "const": "en"
+              },
+              "lemma": {
+                "const": true
+              }
+            },
+            "required": [
+              "text",
+              "language",
+              "lemma"
+            ]
+          },
+          "any": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/SimpleClause"
+            },
+            "description": "At least one of these clauses."
+          }
+        },
+        "minProperties": 1,
+        "maxProperties": 1
+      },
       "Query": {
         "type": "object",
         "additionalProperties": false,
@@ -181,6 +247,14 @@
             }
           },
           "cc": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "bcc": {
             "type": "array",
             "minItems": 1,
             "items": {
@@ -216,7 +290,8 @@
                 "enum": [
                   "from",
                   "to",
-                  "cc"
+                  "cc",
+                  "bcc"
                 ]
               }
             },
@@ -312,6 +387,14 @@
                       "language",
                       "lemma"
                     ]
+                  },
+                  "any": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "$ref": "#/components/schemas/SimpleClause"
+                    },
+                    "description": "At least one of these clauses."
                   }
                 },
                 "minProperties": 1,
@@ -363,6 +446,38 @@
                         "broad"
                       ]
                     }
+                  },
+                  {
+                    "not": {
+                      "required": [
+                        "phrase",
+                        "any"
+                      ]
+                    }
+                  },
+                  {
+                    "not": {
+                      "required": [
+                        "ordered",
+                        "any"
+                      ]
+                    }
+                  },
+                  {
+                    "not": {
+                      "required": [
+                        "all",
+                        "any"
+                      ]
+                    }
+                  },
+                  {
+                    "not": {
+                      "required": [
+                        "broad",
+                        "any"
+                      ]
+                    }
                   }
                 ]
               },
@@ -379,6 +494,75 @@
               }
             ],
             "description": "Matches the subject, the body, or the name or text of one attachment. The whole clause must match in one of them."
+          },
+          "not": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "sender": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "recipient": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "cc": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "bcc": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "any_participant": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "domain": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "exact": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "role": {
+                    "enum": [
+                      "from",
+                      "to",
+                      "cc",
+                      "bcc"
+                    ]
+                  }
+                },
+                "required": [
+                  "exact"
+                ]
+              }
+            },
+            "minProperties": 1,
+            "description": "Leaves out messages for which any of these filters holds."
           },
           "limit": {
             "type": "integer",
@@ -441,6 +625,16 @@
           {
             "required": [
               "anywhere"
+            ]
+          },
+          {
+            "required": [
+              "bcc"
+            ]
+          },
+          {
+            "required": [
+              "not"
             ]
           }
         ]

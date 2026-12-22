@@ -62,6 +62,12 @@ pub const CONTENT: usize = 3;
 pub const FACET_ROLE: u8 = 1; // 1 FROM, 2 TO, 3 CC, then the address
 pub const FACET_DOMAIN: u8 = 4; // 4 FROM, 5 TO, 6 CC, then the domain
 pub const FACET_SCOPE: u8 = 7;
+/// Bcc participants, then [`BCC_ADDRESS`] or [`BCC_DOMAIN`] and the value.
+pub const FACET_BCC: u8 = 0;
+const BCC_ADDRESS: u8 = 1;
+const BCC_DOMAIN: u8 = 2;
+/// Role of a Bcc participant. FROM, TO and CC are 0 to 2.
+pub const BCC: u8 = 3;
 pub const FACET_BASENAME: u8 = 8;
 pub const FACET_EXTENSION: u8 = 9;
 
@@ -1054,6 +1060,22 @@ fn save_gaps(
         .iter()
         .for_each(|&i| put_bytes(&mut pack.out, names.get(i, &mut [0; 16])));
     pack.end(Section::GapNames);
+}
+
+/// Facet of a participant's address.
+pub fn address_facet(role: u8, address: &[u8]) -> Vec<u8> {
+    match role {
+        BCC => [&[FACET_BCC, BCC_ADDRESS], address].concat(),
+        _ => [&[FACET_ROLE + role], address].concat(),
+    }
+}
+
+/// Facet of the domain of a participant's address.
+pub fn domain_facet(role: u8, domain: &[u8]) -> Vec<u8> {
+    match role {
+        BCC => [&[FACET_BCC, BCC_DOMAIN], domain].concat(),
+        _ => [&[FACET_DOMAIN + role], domain].concat(),
+    }
 }
 
 /// Number of messages or attachments, whichever a facet lists.
