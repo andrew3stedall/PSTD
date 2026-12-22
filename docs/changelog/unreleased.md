@@ -10,8 +10,10 @@ when PSTD computed it from a stored body (text from HTML or RTF, or the HTML an 
 body encapsulates), or `SOURCE_BODY_MISS` with a reason. A derived body is written
 under `bodies/derived/` with its input body's key and hash and the transformation
 used. Derived bodies never replace source bodies, and EML, mbox and MSG output is
-unchanged. Nothing is derived from encrypted bodies, invalid RTF or HTML whose
-charset is unknown.
+unchanged. Nothing is derived from encrypted bodies, invalid RTF, HTML whose
+charset is unknown, or RTF text in a font PSTD cannot decode. Text from Outlook's own
+RTF bodies matches the plain text Outlook stored beside them on the upstream
+fixtures.
 
 ## Compressed RTF bodies from Outlook decode (#607)
 

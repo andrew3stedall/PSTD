@@ -149,12 +149,39 @@ saying how each representation Outlook can show is available:
 The transformations are `html_to_text_v1` (text from HTML), `rtf_to_text_v1` (text
 from RTF that does not encapsulate HTML), `rtf_fromhtml_to_html_v1` (the HTML an RTF
 body encapsulates with `\fromhtml1`) and `rtf_fromhtml_to_text_v1`. Text comes from
-HTML before RTF. Every derived row has `status: derived_lossy`: markup, formatting
-and layout are dropped. Nothing is derived from HTML whose charset is neither
-declared, given by a byte order mark, nor valid UTF-8 (`html_charset_unknown`), from
-RTF that fails validation (`rtf_invalid`) or uses a code page PSTD cannot decode,
-from an encrypted body (`encrypted_source`), or into RTF
-(`rtf_derivation_unsupported`). A derived body larger than 16 MiB is not written.
+HTML before RTF; HTML that does not decode gives way to RTF, and its reason stands if
+RTF gives no text either. Every derived row has `status: derived_lossy`: markup,
+formatting and layout are dropped. A derived HTML payload is UTF-8 and starts with a
+byte order mark, which overrides the charset its `<meta>` tag may still declare. A
+stored body that is empty counts as absent, so a message with an empty plain-text body
+may get a derived text row.
+
+HTML stored as a string property is already UTF-8; HTML stored as bytes is read by its
+byte order mark, else by the charset its first `<meta>` tag declares (in the first
+4 KiB, outside comments), else as UTF-8 when it is valid UTF-8. RTF text is read only
+from the document group, in each font's code page (`\cpg`, else `\fcharset`, else the
+document's `\ansicpg`); where text may be in a font PSTD cannot decode, only ASCII is
+read. The reasons in `not_derived; reason=…` are:
+
+| Reason | Meaning |
+|---|---|
+| `no_source_body` | no stored HTML or RTF body to derive from |
+| `encrypted_source` | the message's body is encrypted |
+| `html_charset_unknown` | HTML with no byte order mark or declared charset that is not UTF-8 |
+| `html_charset_unsupported` | a declared charset PSTD does not know |
+| `html_undecodable` | bytes that are not valid in their charset |
+| `rtf_invalid` | RTF that fails validation (#708) |
+| `rtf_not_html_encapsulated` | no HTML recovered from the RTF body, so no HTML is derived |
+| `rtf_fromhtml_unrecovered` | the RTF encapsulates HTML that was not recovered, so its RTF text is not the body either |
+| `rtf_groups`, `rtf_control` | malformed groups or control words, or content after the document group other than NULs and white space |
+| `rtf_font_table` | a font table a reader may skip or read (`{\*\fonttbl`, or one in another destination) |
+| `rtf_code_page_unsupported` | non-ASCII text in a code page PSTD cannot decode, or where a font's `\cpg` and `\fcharset`, or its associated font, disagree |
+| `rtf_symbol_font` | text in a Symbol font other than a list bullet or space |
+| `rtf_undecodable` | bytes or `\uN` values that do not decode |
+| `rtf_derivation_unsupported` | RTF is never derived |
+| `derived_body_empty` | the derived body would be empty |
+| `derived_body_too_large` | the derived body would be larger than 16 MiB |
+
 Derived bodies never replace source bodies: `bodies.jsonl`, `email_content.jsonl`
 and the EML, mbox and MSG profiles use source bodies only.
 
