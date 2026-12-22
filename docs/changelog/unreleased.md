@@ -150,6 +150,12 @@ sender, recipient or domain. With `mail-index build --include-bcc yes`, `bcc`, `
 find Bcc participants; without it BCC rows are still refused. Existing indexes need no rebuild for `any` and
 `not`. See [the contract](../../search-index/CONTRACT.md#queries).
 
+## Nodes and volumes compared for combined searches of 45M messages
+
+Nine more setups ran the combined searches. HIGHMEM_X64_S with a 30,000 IOPS volume serves 10 searches/s for about
+$429 a month in business hours. Only the index in memory, about $784, serves 25/s and 50/s. See
+[the comparison](../operations/search-index-45m-combined.md#other-nodes-and-volumes).
+
 ## Combined searches of 45M messages are too slow on the chosen node
 
 With five filters combined, 9 of 49 searches took over a second even at 1/s, and about 5 to 6 a second is the

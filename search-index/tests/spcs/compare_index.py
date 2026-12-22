@@ -9,7 +9,9 @@ called `plain`, the one with them `pairs`.
 
 `serve` copies both to DISK, checks every pack, and does RUNS, separated by commas. A run is
 `NAME:GENERATION:RATE:SECONDS:WARM_UP:PRELOAD_MIB`, and starts a new service from an evicted page
-cache. MIX chooses the searches of `service_offered.py`. Every line is JSON. The process sleeps after `finished`.
+cache. With PRELOAD_MIB `all`, every pack is in memory before the service starts. MIX chooses the
+searches of `service_offered.py`. After a run whose median is over STOP_P50_MS, the runs of the same
+name are skipped: list rates in rising order. Every line is JSON. The process sleeps after `finished`.
 """
 import json
 import os
@@ -80,18 +82,30 @@ def serve(stage, disk):
     log("hydrated", result=json.loads(out.stdout))
     plain = f"manifests/{names['plain']}.json"
     shutil.copyfile(stage / plain, disk / "index" / plain)
+    stop, overloaded, loaded = float(ENV.get("STOP_P50_MS", "inf")), set(), None
     for name, generation, rate, seconds, warm_up, preload in runs():
         label = f"{name}-{rate}"
-        serve = f"--read-budget-mib 1024 --preload-mib {preload}"
+        if name in overloaded:
+            log("skipped", label=label)
+            continue
+        whole = preload == "all"
+        if whole and loaded != generation:
+            packs = large_index.packs_of(disk / "index", names[generation])["packs"]
+            log("loaded", **large_index.load(disk / "index", packs))
+            loaded = generation
+        serve = f"--read-budget-mib 1024 --preload-mib {0 if whole else preload}"
         out = subprocess.run([sys.executable, TESTS / "service_offered.py", disk / "index",
                               names[generation], work, "--rate", rate, "--seconds", seconds,
-                              "--warm-up", warm_up, "--mix", ENV.get("MIX", "classic"), "--serve", serve], capture_output=True, text=True)
+                              "--warm-up", warm_up, "--mix", ENV.get("MIX", "classic"), "--serve", serve,
+                              *(["--keep-cache"] if whole else [])], capture_output=True, text=True)
         try:
             result = json.loads(out.stdout)
         except ValueError:
             log("offered_failed", label=label, err=out.stderr[-400:])
             continue
         classes = result.pop("by_class")
+        if result["p50_ms"] > stop:
+            overloaded.add(name)
         log("offered", label=label, **result)
         log("classes", label=label, ms={k: [v["p50_ms"], v["p99_ms"], v["max_ms"], v["over_1s"]]
                                         for k, v in classes.items()})
