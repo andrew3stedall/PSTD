@@ -150,6 +150,11 @@ sender, recipient or domain. With `mail-index build --include-bcc yes`, `bcc`, `
 find Bcc participants; without it BCC rows are still refused. Existing indexes need no rebuild for `any` and
 `not`. See [the contract](../../search-index/CONTRACT.md#queries).
 
+## Combined searches of 45M messages are too slow on the chosen node
+
+With five filters combined, 9 of 49 searches took over a second even at 1/s, and about 5 to 6 a second is the
+most the node completes. See [the results](../operations/search-index-45m-combined.md).
+
 ## One search over emails and their attachments
 
 The `anywhere` filter matches a text clause in the subject, the body, or the name or text of any attachment.
