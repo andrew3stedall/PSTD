@@ -315,9 +315,11 @@ fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> 
 /// [MS-PST] 2.3.4.4 writes them: a block other than the last that is not
 /// 8,192 bytes once its trailer and 64-byte alignment are added (so its
 /// rows and dead space hold more than 8,112 bytes, or 8,116 in ANSI files),
-/// or a last block that ends with part of a row. A full last data block may
-/// end with dead space, which readers ignore; a matrix stored in the heap is
-/// one allocation, so any bytes after its last whole row are a partial row.
+/// or a last block that ends with part of a row. A last data block may end
+/// with dead space, too few bytes for another row in the block its trailer
+/// and 64-byte alignment make, which readers ignore; a matrix stored in the
+/// heap is one allocation, so any bytes after its last whole row are a
+/// partial row.
 fn matrix_padding_issue(
     matrix: &[Vec<u8>],
     row_size: usize,
@@ -334,10 +336,15 @@ fn matrix_padding_issue(
             ));
         }
     }
+    // The last block's own size, with its trailer and 64-byte alignment,
+    // gives the rows it can hold; bytes too few for another are dead space.
     let partial = last.len() % row_size;
     let dead_space = !in_heap
-        && limit
-            .is_some_and(|limit| last.len() <= limit && last.len() / row_size == limit / row_size);
+        && limit.is_some_and(|limit| {
+            let trailer = 8192 - limit;
+            let extent = (last.len() + trailer).div_ceil(64) * 64;
+            last.len() <= limit && last.len() / row_size == (extent - trailer) / row_size
+        });
     (partial != 0 && !dead_space).then(|| {
         format!(
             "row matrix block {} ends with a partial row of length {partial}",
@@ -1205,6 +1212,40 @@ mod tests {
         // Its structure issue is the layout's.
         let table = read_table(fixture.source(), BlockId(0x10), None).unwrap();
         assert_eq!(table.rows.len(), 1);
+        assert!(table
+            .structure_issue
+            .unwrap()
+            .contains("not at its fixed place"));
+    }
+
+    #[test]
+    fn a_row_block_under_8192_bytes_keeps_its_rows_but_not_its_cells() {
+        // 128-byte rows: the four LTP columns, then a bitmap at byte 127.
+        let mut tcinfo = ltp_tcinfo(0x7f);
+        for (at, boundary) in [124u16, 124, 127, 128].into_iter().enumerate() {
+            tcinfo[2 + 2 * at..4 + 2 * at].copy_from_slice(&boundary.to_le_bytes());
+        }
+        let row = |row_id: u32| {
+            let mut bytes = vec![0; 128];
+            bytes[0..4].copy_from_slice(&row_id.to_le_bytes());
+            bytes[127] = 0xe0;
+            bytes
+        };
+        let index: Vec<(u32, u32)> = (0..64).map(|slot| (slot + 1, slot)).collect();
+        let fixture = Fixture::new(&[
+            (0x10, one_block_table(tcinfo, &index, vec![0])),
+            (0x22, sl_leaf(&[(0x7f, 0x32)])),
+            (0x32, xblock(&[0x30, 0x34])),
+            // 63 whole rows, all that fit, but 8,064 bytes.
+            (0x30, (1..=63).flat_map(row).collect()),
+            (0x34, row(64)),
+        ]);
+        let table = read_table(fixture.source(), BlockId(0x10), Some(BlockId(0x22))).unwrap();
+        assert_eq!(table.rows.len(), 64);
+        assert_eq!(
+            table.structure_issue.as_deref(),
+            Some("row matrix block 0 holds 8064 bytes, too few for an 8,192-byte block")
+        );
     }
 
     #[test]
@@ -1557,17 +1598,26 @@ mod tests {
         assert!(padding(&[vec![0; 8113], vec![0; 128]], 8).is_none());
         assert!(padding(&[vec![0; 8116], vec![0; 128]], 4).is_some());
         assert!(padding(&[vec![0; 8117], vec![0; 128]], 4).is_none());
-        // A full last data block may end with dead space; a last block of
-        // fewer rows, or a matrix in the heap, may not.
+        // A last data block may end with dead space, too few bytes for
+        // another row in its 64-byte-aligned block; a matrix in the heap may
+        // not.
         let row = 17;
         let full_last = vec![0; 480 * row + 16];
         assert_eq!(
             matrix_padding_issue(std::slice::from_ref(&full_last), row, Some(8), false),
             None
         );
+        // Two rows and 3 or 14 dead bytes fit a 64-byte block with its 16-byte
+        // trailer; three rows and 5 bytes leave room for more rows in 128.
+        for dead in [3, 14] {
+            assert_eq!(
+                matrix_padding_issue(&[vec![0; 2 * row + dead]], row, Some(8), false),
+                None
+            );
+        }
         assert_eq!(
-            matrix_padding_issue(&[vec![0; 2 * row + 3]], row, Some(8), false).as_deref(),
-            Some("row matrix block 0 ends with a partial row of length 3")
+            matrix_padding_issue(&[vec![0; 3 * row + 5]], row, Some(8), false).as_deref(),
+            Some("row matrix block 0 ends with a partial row of length 5")
         );
         assert_eq!(
             matrix_padding_issue(&[full_last], row, Some(8), true).as_deref(),
