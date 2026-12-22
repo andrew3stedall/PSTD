@@ -146,6 +146,7 @@ FacetDir and FacetLists hold facets. A facet is a kind byte and a value:
 
 | Kind | Value | Postings |
 |---|---|---|
+| 0 | byte 1 and smtp_exact, or byte 2 and domain, of a BCC participant | messages |
 | 1, 2, 3 | smtp_exact of a FROM, TO, CC participant | messages |
 | 4, 5, 6 | domain of a FROM, TO, CC participant | messages |
 | 7 | scope_id | messages |

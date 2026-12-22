@@ -42,6 +42,7 @@ FIXTURE = str(RELEASE / "examples" / "export_fixture")
 CORPUS = str(RELEASE / "examples" / "gen_corpus")
 STATES = ["INDEXED", "ENCRYPTED", "FAILED", "UNSUPPORTED", "PENDING"]
 QUICK = "--quick" in sys.argv
+BCC = ("--include-bcc", "yes")
 
 LEMMAS = {}
 for line in (HERE / "lemma_en.txt").read_text().splitlines():
@@ -54,6 +55,8 @@ for line in (HERE / "lemma_en.txt").read_text().splitlines():
 
 def clause(c, text):
     (mode, value), = c.items()
+    if mode == "any":
+        return any(clause(x, text) for x in value)
     if mode == "phrase":
         return phrase_cases.matches("phrase", value, text)
     if mode == "ordered":
@@ -94,22 +97,29 @@ def micros(s):
     return (d.days * 86400 + d.seconds) * 10**6 + d.microseconds
 
 
+def person_matches(m, key, value):
+    """A filter on participants, or None for another key."""
+    roles = {"sender": ["FROM"], "recipient": ["TO"], "cc": ["CC"], "bcc": ["BCC"],
+             "any_participant": ["FROM", "TO", "CC", "BCC"]}
+    if key in roles:
+        return any(p["role_name"] in roles[key] and p["smtp_exact"] in map(address, value)
+                   for p in m["people"] if p["smtp_exact"])
+    if key == "domain":
+        want = [value["role"].upper()] if "role" in value else roles["any_participant"]
+        return any(p["role_name"] in want and p["domain_ascii"] == value["exact"].lower() for p in m["people"])
+
+
 def search(mail, q):
-    roles = {"sender": ["FROM"], "recipient": ["TO"], "cc": ["CC"],
-             "any_participant": ["FROM", "TO", "CC"]}
     hits = []
     for m in mail:
         matched, anywhere = [], None
         for key, value in q.items():
             if key == "limit":
                 continue
-            if key in roles:
-                ok = any(p["role_name"] in roles[key] and p["smtp_exact"] in map(address, value)
-                         for p in m["people"] if p["smtp_exact"])
-            elif key == "domain":
-                want = [value["role"].upper()] if "role" in value else roles["any_participant"]
-                ok = any(p["role_name"] in want and p["domain_ascii"] == value["exact"].lower()
-                         for p in m["people"])
+            if key == "not":
+                ok = not any(person_matches(m, k, v) for k, v in value.items())
+            elif (person := person_matches(m, key, value)) is not None:
+                ok = person
             elif key == "date_range":
                 t = m["sent_us"]
                 ok = (t is not None and ("from" not in value or micros(value["from"]) <= t)
@@ -339,8 +349,8 @@ NAMES = ["FY25.xlsx", "fy25.XLSX", "net revenue.pdf", "Net  Revenue.pdf", "StraÃ
 
 
 class Maker:
-    def __init__(self, seed):
-        self.r = random.Random(seed)
+    def __init__(self, seed, roles=("FROM", "TO", "TO", "CC")):
+        self.r, self.roles = random.Random(seed), roles
 
     def text(self, n):
         # Two in three words come from the front, so adjacent pairs repeat.
@@ -363,7 +373,7 @@ class Maker:
             key, r.choice([None, *[n * 10**6 for n in range(25)], r.randrange(-10**9, 25 * 10**6)]),
             r.choice([None, "", self.text(r.randrange(6))]),
             self.split(self.text(r.randrange(40))) if r.random() < .9 else [],
-            [person(r.choice(["FROM", "TO", "TO", "CC"]), r.choice(PEOPLE), r.choice([None, "Ann", ""]))
+            [person(r.choice(self.roles), r.choice(PEOPLE), r.choice([None, "Ann", ""]))
              for _ in range(r.randrange(5))],
             files, seq, r.choice(["t1", "t2", "t3"]))
 
@@ -387,12 +397,18 @@ class Maker:
         r, q = self.r, {}
         for key in r.sample(["sender", "recipient", "cc", "any_participant", "domain", "date_range",
                              "scopes", "subject", "body", "attachment", "body", "attachment",
-                             "anywhere", "anywhere"],
+                             "anywhere", "anywhere", "not", "bcc"],
                             r.choice([1, 1, 1, 2, 3])):
-            if key == "domain":
+            if key == "not":
+                q[key] = {}
+                for k in r.sample(["sender", "recipient", "cc", "bcc", "any_participant"], r.choice([1, 1, 2])):
+                    q[key][k] = r.sample([p for p in PEOPLE if p], r.choice([1, 2]))
+                if r.random() < .3:
+                    q[key]["domain"] = {"exact": r.choice(["a.example", "sub.b.example"])}
+            elif key == "domain":
                 q[key] = {"exact": r.choice(["a.example", "B.example", "sub.b.example", "no.example"])}
                 if r.random() < .5:
-                    q[key]["role"] = r.choice(["from", "to", "cc"])
+                    q[key]["role"] = r.choice(["from", "to", "cc", "bcc"])
             elif key == "date_range":
                 a, b = sorted([r.randrange(25), r.randrange(26)])
                 q[key] = {"from": f"1970-01-01T10:00:{a:02}+10:00", "before": f"1970-01-01T00:00:{b:02}Z"}
@@ -402,6 +418,8 @@ class Maker:
                 q[key] = r.sample(["t1", "t2", "t9"], r.choice([1, 2]))
             elif key in ("subject", "body", "anywhere"):
                 q[key] = self.clause()
+                if r.random() < .3:
+                    q[key] = {"any": [q[key]] + [self.clause() for _ in range(r.choice([1, 1, 2]))]}
             elif key == "attachment":
                 q[key] = {}
                 if r.random() < .6:
@@ -440,10 +458,10 @@ class Search(Base):
 
     def test_random_against_exhaustive(self):
         for seed in range(3):
-            make = Maker(seed)
+            make = Maker(seed, ("FROM", "TO", "TO", "CC", "BCC"))
             mail = [make.mail(f"k{i}") for i in range(300)]
             shards = [mail[:200], mail[200:299], mail[299:], []]
-            sha = self.build(self.export(self.spec(shards, run=f"seed{seed}")))
+            sha = self.build(self.export(self.spec(shards, run=f"seed{seed}")), *BCC)
             found = self.compare(sha, mail, [make.query(mail) for _ in range(700)])
             self.assertGreater(found, 150)
             self.check_state(sha, mail, 0, 0)
@@ -480,6 +498,34 @@ class Search(Base):
         self.assertEqual(self.keys(sha, {"anywhere": {"all": ["missing"]}}), [])
         for bad in ({}, {"phrase": "a", "all": ["a"]}, {"exact": "a"}, "net"):
             self.assertEqual(self.query(sha, [{"anywhere": bad}])[0]["error"]["code"], "invalid_query")
+
+    def test_combined_filters(self):
+        """A time range, a domain in any role, words anywhere, one subject or another, and not a sender."""
+        def mail(key, sent=5, subject="annual report", body="net revenue", role="TO", domain="b.example",
+                 sender="jo@a.example", files=()):
+            people = [person("FROM", sender, "Jo"), person("TO", "x@c.example"), person(role, f"y@{domain}")]
+            return message(key, sent, subject, [body], people, files)
+        mails = [mail("to"), mail("bcc", role="BCC"), mail("cc", role="CC", subject="the budget"),
+                 mail("from", sender="y@b.example", domain="d.example"), mail("nameless", sender=None),
+                 mail("file", body="see file", files=[attached("a", text=["net revenue"])]),
+                 mail("late", 11), mail("early", -1), mail("other", domain="d.example"),
+                 mail("apart", subject="annual budget report", body="revenue net"),
+                 mail("neither", subject="annual"), mail("sent", sender="ann@a.example")]
+        self.build(self.export(self.spec([mails])), fails=True)
+        sha = self.build(self.export(self.spec([mails])), *BCC)
+        whole = {"date_range": {"from": "1970-01-01T00:00:00Z", "before": "1970-01-01T00:00:00.00001Z"},
+                 "domain": {"exact": "b.example"}, "anywhere": {"phrase": "net revenue"},
+                 "subject": {"any": [{"phrase": "annual report"}, {"phrase": "budget"}]},
+                 "not": {"sender": ["ann@A.example"]}}
+        self.assertEqual(self.keys(sha, whole), ["bcc", "cc", "file", "from", "nameless", "to"])
+        self.compare(sha, mails, [whole] + [{k: whole[k]} for k in whole]
+                     + [{k: v for k, v in whole.items() if k != skip} for skip in whole]
+                     + [{"bcc": ["y@b.example"]}, {"domain": {"exact": "b.example", "role": "bcc"}},
+                        {"not": {"bcc": ["y@b.example"], "sender": ["ann@a.example"]}},
+                        {"not": {"domain": {"exact": "b.example"}}}])
+        # Compaction keeps Bcc participants apart from the others.
+        gone = self.build(self.export(self.spec([[deleted("to", 2)]], sha, watermark=2)))
+        self.compare(self.compact(gone), mails[1:], [whole, {"bcc": ["y@b.example"]}, {"recipient": ["y@b.example"]}])
 
     def test_top_fifty_across_segments(self):
         # Interleaved times. A dense word, a rare word and a late match.
@@ -526,6 +572,7 @@ class Search(Base):
         queries = [{"body": phrase(pick.choice([2, 2, 3, 4]))} for _ in range(300)]
         queries += [{"attachment": {"content": phrase(2)}} for _ in range(50)]
         queries += [{"anywhere": phrase(n)} for n in (2, 3) for _ in range(50)]
+        queries += [{field: {"any": [phrase(2), phrase(3)]}} for field in ("body", "anywhere") for _ in range(50)]
         queries += [{"body": {"phrase": " ".join(pick.choice(mail)["body"][0].split()[i:i + n])}}
                     for i in range(5, 105) for n in (3, 5)]
         self.assertGreater(self.compare(paired, mail, queries), 50)
@@ -569,13 +616,14 @@ class Search(Base):
 
     def test_bad_queries(self):
         sha = self.build(self.export(self.spec([[message("a", body=["C++ x"])]])))
-        bad = [{}, {"limit": 5}, {"bcc": ["a@b.example"]}, {"sender": []}, {"body": {}}, {"body": {"phrase": " "}},
+        bad = [{}, {"limit": 5}, {"bcc": []}, {"not": {}}, {"not": {"subject": {"all": ["x"]}}}, {"not": {"sender": []}},
+               {"body": {"any": []}}, {"body": {"any": {"all": ["x"]}}}, {"body": {"any": [{"any": [{"all": ["x"]}]}]}}, {"sender": []}, {"body": {}}, {"body": {"phrase": " "}},
                {"body": {"all": []}}, {"body": {"all": ["++"]}}, {"body": {"ordered": {"text": "+"}}},
                {"body": {"phrase": "x", "all": ["x"]}}, {"body": {"fuzzy": "x"}}, {"attachment": {}},
                {"body": {"ordered": {"text": "x", "max_extra_words": -1}}}, {"scopes": ["t1"], "limit": 51},
                {"scopes": ["t1"], "limit": 0}, {"date_range": {}}, {"date_range": {"from": "2025-01-01T00:00:00"}},
                {"body": {"broad": {"text": "x", "language": "fr", "lemma": True}}},
-               {"domain": {"exact": "a.example", "role": "bcc"}}]
+               {"domain": {"exact": "a.example", "role": "reply-to"}}]
         rows = self.query(sha, bad + [{"body": {"phrase": "++"}}, {"body": {"phrase": "c++"}}])
         for q, row in zip(bad, rows):
             self.assertEqual(row.get("error", {}).get("code"), "invalid_query", (q, row))
@@ -1057,6 +1105,9 @@ class Service(Base):
         self.assertNotIn("matched_anywhere", found["hits"][0])
         self.assertEqual(found["coverage_warnings"], ["attachment_text_coverage_unknown"])
         call("search_mail", {**everywhere, "require_complete": True}, 409)
+        combined = {"query": {"subject": {"any": [{"phrase": "net revenue"}, {"all": ["budget"]}]},
+                              "not": {"sender": ["a@example.org"]}}}
+        self.assertEqual([hit["key"] for hit in call("search_mail", combined, 200)["hits"]], ["b"])
         content = {"query": {"attachment": {"content": {"all": ["missing"]}}}}
         self.assertEqual(call("search_mail", content, 200)["coverage_warnings"],
                          ["attachment_text_coverage_unknown"])

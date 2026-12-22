@@ -32,6 +32,18 @@ To search emails and their attachments together, use `anywhere`:
 
 Each email is returned once, and `matched_sources` lists the subject, body and attachments that matched.
 
+Filters combine. This finds mail of 2025 with anyone at `example.net`, "net revenue" in the email or an
+attachment, and either phrase in the subject, that Jo did not send:
+
+```json
+{"query":{
+  "date_range":{"from":"2025-01-01T00:00:00Z","before":"2026-01-01T00:00:00Z"},
+  "domain":{"exact":"example.net"},
+  "anywhere":{"phrase":"net revenue"},
+  "subject":{"any":[{"phrase":"annual report"},{"phrase":"budget"}]},
+  "not":{"sender":["jo@example.org"]}}}
+```
+
 The [query contract](../CONTRACT.md#queries) defines the filters and analyzer.
 Hits are ordered by sent time descending, nulls last, then by key, scope, and
 revision. Each carries its revision (`rev`), scoped opaque `id`, and matching

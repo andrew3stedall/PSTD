@@ -3,6 +3,7 @@
 //! `gen_corpus delta OUT BASE_DOCS CHANGES PARENT_SHA [UNDATED]` leaves the last UNDATED new
 //! messages without a sent time
 //! `gen_corpus crowd OUT DOCS` gives short messages with 60 recipients
+//! GEN_BCC=1 turns the sixth participant of a message into a Bcc one.
 //!
 //! Per message on average: about 1,300 words over body and attachment text, 0.6
 //! attachments, 5 participants. Words follow a Zipf law over 400,000 forms, and 2%
@@ -198,13 +199,18 @@ fn message(
         (files as i64).into(),
         (parts.len() as i64).into(),
     ]))?;
+    let bcc = std::env::var_os("GEN_BCC").is_some();
     for p in 0..people {
         // Squaring skews the draw to a small set of busy correspondents.
         let who = (rng.unit().powi(3) * 60_000.0) as usize;
         let domain = format!("org{}.example", who % 900);
         tables[1].push(row(vec![
             (p as i64).into(),
-            ["FROM", "TO", "TO", "CC"][p.min(3)].into(),
+            match (bcc && p == 5, p) {
+                (true, _) => "BCC",
+                _ => ["FROM", "TO", "TO", "CC"][p.min(3)],
+            }
+            .into(),
             format!("Person {who}").into(),
             "SMTP".into(),
             format!("person.{who}@{domain}").into(),

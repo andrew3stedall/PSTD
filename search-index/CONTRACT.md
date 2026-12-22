@@ -41,7 +41,7 @@ error, also in an empty table.
   last, then msg_key ascending by UTF-8 bytes.
 * `op` is `UPSERT` or `DELETE`. A DELETE row has zero child counts.
 * `sent_us` is microseconds since the Unix epoch, UTC.
-* `role_name` is FROM, TO or CC. Any other value, Bcc included, is an error.
+* `role_name` is FROM, TO, CC or, only with `build --include-bcc yes`, BCC. Any other value is an error.
 * `smtp_exact` and `domain_ascii` are both null or both set. The domain is
   lowercase ASCII and equals the text after the last `@`.
 * `source_kind` is `BODY` (attachment_key null) or `ATTACHMENT`.
@@ -57,7 +57,7 @@ build.
 ## Commands
 
 ```text
-mail-index build   --input DIR --root DIR [--threads N] [--memory-mb N] [--part-text-mib N] [--attachment-words N]
+mail-index build   --input DIR --root DIR [--threads N] [--memory-mb N] [--part-text-mib N] [--attachment-words N] [--include-bcc yes]
 mail-index pairs   --root DIR --manifest SHA [--threads N]
 mail-index compact --root DIR --manifest SHA --run ID [--small-docs N] [--threads N] [--memory-mb N]
 mail-index query   --root DIR --manifest SHA --queries FILE
@@ -174,8 +174,9 @@ in order. All given filters must hold.
 
 | Key | Value |
 |---|---|
-| sender, recipient, cc, any_participant | list of addresses, any of which matches role FROM, TO, CC or any of the three |
-| domain | `{"exact":"example.net","role":"from"}`, role optional: from, to or cc |
+| sender, recipient, cc, bcc, any_participant | list of addresses, any of which matches role FROM, TO, CC, BCC or any of the four |
+| domain | `{"exact":"example.net","role":"from"}`, role optional: from, to, cc or bcc |
+| not | object of the participant and domain filters above, none of which may hold |
 | date_range | `{"from":T,"before":T}`, either optional, RFC 3339 with offset, from inclusive, before exclusive |
 | scopes | list of scope_id, any |
 | subject, body | text clause |
@@ -188,6 +189,8 @@ no sent time never matches a date_range. Digits beyond microseconds count.
 
 A text clause has exactly one of:
 
+* `{"any":[{"phrase":"net revenue"},{"all":["budget"]}]}` - at least one of these clauses, which cannot
+  hold another `any`. In `attachment` and `anywhere`, each one must hold in one source as usual.
 * `{"phrase":"net revenue"}` - normal(query) occurs in normal(source). When the
   first or last character of the query is a word character, the source has a word
   boundary there.
@@ -216,6 +219,13 @@ live messages, ordered by sent time descending, nulls last, then key ascending:
 `from` lists each FROM participant in ordinal order as smtp_exact, else display_name,
 else an empty string. `matched_attachments` lists, in key order, every attachment that satisfies the
 attachment clause, and is empty without one. `stats` counts range reads of packs.
+
+`{"not":{"sender":["jo@example.org"]}}` keeps messages without such a FROM address, so also those whose
+sender has no SMTP address. Several filters in `not` each exclude messages.
+
+**Bcc is private by default.** An index built with `--include-bcc yes` lets everyone who may search a
+scope find out who was blind copied in it, through `bcc`, `any_participant` and `domain`. Hits do not
+list Bcc participants. Each delta with BCC rows needs the option too.
 
 An `anywhere` clause must hold as a whole in one source: `all` does not combine a word of the subject with
 one of an attachment. Hits of such a query also have `matched_anywhere`, every source in which the clause

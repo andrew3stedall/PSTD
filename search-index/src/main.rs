@@ -24,7 +24,7 @@ pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const USAGE: &str = "usage:
   mail-index build   --input DIR --root DIR [--threads N] [--memory-mb N] [--part-text-mib N]
-                     [--attachment-words N]
+                     [--attachment-words N] [--include-bcc yes]
   mail-index pairs   --root DIR --manifest SHA [--threads N]
   mail-index compact --root DIR --manifest SHA --run ID [--small-docs N] [--threads N] [--memory-mb N]
   mail-index query   --root DIR --manifest SHA --queries FILE
@@ -41,6 +41,8 @@ pub struct Options {
     pub part_text: usize,
     /// Most words to index of one attachment's text, for `build`.
     pub attachment_words: Option<usize>,
+    /// Whether `build` takes Bcc participants.
+    pub include_bcc: bool,
 }
 
 pub struct Outcome {
@@ -91,6 +93,11 @@ impl Args {
                 .number("part-text-mib", build::PART_TEXT >> 20, 48)?
                 .min(512)
                 << 20,
+            include_bcc: match self.0.get("include-bcc").map(String::as_str) {
+                None | Some("no") => false,
+                Some("yes") => true,
+                Some(_) => return Err("--include-bcc needs yes or no".into()),
+            },
             attachment_words: match self.0.contains_key("attachment-words") {
                 true => Some(self.number("attachment-words", 0, 1)?),
                 false => None,
@@ -116,6 +123,7 @@ fn run() -> Res<()> {
                     "memory-mb",
                     "part-text-mib",
                     "attachment-words",
+                    "include-bcc",
                 ],
             )?;
             let (input, root) = (

@@ -1,7 +1,7 @@
 //! Builds a generation from an export.
 use crate::{
     flow::{lock, parallel, Fault, Flow, Memory, Reserved},
-    input::{is_upsert, read_shard, AttachmentLimit, Export, FileSpec, ShardSpec, Sink, Table},
+    input::{is_upsert, read_shard, Export, FileSpec, Intake, ShardSpec, Sink, Table},
     pack::Finished,
     part::*,
     read::{PageCache, Reads},
@@ -796,9 +796,10 @@ fn add_doc(
     for p in people {
         if let Some(smtp) = &p.smtp {
             let smtp = smtp.data();
-            b.add_facet(FACET_ROLE + p.role, smtp, unit);
+            let mut add = |facet: Vec<u8>| b.add_facet(facet[0], &facet[1..], unit);
+            add(address_facet(p.role, smtp));
             let at = smtp.iter().rposition(|&c| c == b'@').map_or(0, |at| at + 1);
-            b.add_facet(FACET_DOMAIN + p.role, &smtp[at..], unit);
+            add(domain_facet(p.role, &smtp[at..]));
         }
     }
     b.add_facet(FACET_SCOPE, doc.scope.data(), unit);
@@ -1058,7 +1059,8 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
     }
     let (applied, dead) = (&changes.applied, std::mem::take(&mut changes.dead));
 
-    let limit = AttachmentLimit {
+    let limit = Intake {
+        bcc: opt.include_bcc,
         words: opt.attachment_words,
         ..Default::default()
     };

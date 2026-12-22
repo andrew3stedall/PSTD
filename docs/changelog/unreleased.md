@@ -143,6 +143,13 @@ a decoded `child_folder_count`, and `item_routing_counts.jsonl` adds
 `associated_item_count`, `deleted_item_count` and a `count_status` that compares
 decoded items with each folder's own counts.
 
+## Search for one thing or another, leave out senders, and find Bcc participants
+
+A text clause can be `{"any":[...]}`, so a subject can hold one phrase or another. `not` leaves out messages by
+sender, recipient or domain. With `mail-index build --include-bcc yes`, `bcc`, `any_participant` and `domain` also
+find Bcc participants; without it BCC rows are still refused. Existing indexes need no rebuild for `any` and
+`not`. See [the contract](../../search-index/CONTRACT.md#queries).
+
 ## One search over emails and their attachments
 
 The `anywhere` filter matches a text clause in the subject, the body, or the name or text of any attachment.

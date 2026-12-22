@@ -9,7 +9,7 @@ called `plain`, the one with them `pairs`.
 
 `serve` copies both to DISK, checks every pack, and does RUNS, separated by commas. A run is
 `NAME:GENERATION:RATE:SECONDS:WARM_UP:PRELOAD_MIB`, and starts a new service from an evicted page
-cache. Every line is JSON. The process sleeps after `finished`.
+cache. MIX chooses the searches of `service_offered.py`. Every line is JSON. The process sleeps after `finished`.
 """
 import json
 import os
@@ -85,7 +85,7 @@ def serve(stage, disk):
         serve = f"--read-budget-mib 1024 --preload-mib {preload}"
         out = subprocess.run([sys.executable, TESTS / "service_offered.py", disk / "index",
                               names[generation], work, "--rate", rate, "--seconds", seconds,
-                              "--warm-up", warm_up, "--serve", serve], capture_output=True, text=True)
+                              "--warm-up", warm_up, "--mix", ENV.get("MIX", "classic"), "--serve", serve], capture_output=True, text=True)
         try:
             result = json.loads(out.stdout)
         except ValueError:
