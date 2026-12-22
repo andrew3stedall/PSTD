@@ -166,7 +166,7 @@ absent when the message has no such identity. The classification is one of:
 | `native_exchange_address_only` | an `EX` native address, or an Address Book EntryID ([MS-OXCDATA] 2.2.5.2) X.500 DN, and no SMTP address in the PST: the Exchange directory holds it |
 | `native_address_only` | a native address of another or no stated type |
 | `external_directory_enrichment_required` | only an EntryID from another address-book provider |
-| `unresolved` | a named or referenced identity with no readable address, including a contact or personal distribution list EntryID ([MS-OXCDATA] 2.2.5.3 and 2.2.5.4: zero flags, version 3, a contact (type 4, index 0 to 5) or list (type 5, index 0xFF), and a contained message EntryID filling the rest, allowing Outlook's 3 unused bytes: a PST's own 24-byte EntryID of a normal message ([MS-PST] 2.4.3.2) or a 70-byte mailbox Message EntryID ([MS-OXCDATA] 2.2.4.2) with zero flags and pads and a private or public message type) |
+| `unresolved` | a named or referenced identity with no readable address, including a contact or personal distribution list EntryID ([MS-OXCDATA] 2.2.5.3 and 2.2.5.4: zero flags, version 3, a contact (type 4, index 0 to 5) or list (type 5, index 0xFF), and a contained message EntryID filling the rest, allowing Outlook's 3 unused bytes: a PST's own 24-byte EntryID of a normal message with a nonzero NID index ([MS-PST] 2.4.3.2) or a 70-byte mailbox Message EntryID ([MS-OXCDATA] 2.2.4.2) with zero flags and pads and a private message type under a mailbox's provider UID or a public or ghosted one under the public store's) |
 
 The evidence names the properties used, joined by `+`; an EntryID is named with
 its kind (`:one_off`, `:address_book`, `:contact`, `:unsupported_provider`,

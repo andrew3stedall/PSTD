@@ -145,21 +145,38 @@ pub fn parse_entry_id(raw: &[u8], charset: Option<&str>) -> ParsedEntryId {
     }
 }
 
+/// The provider UID of every public folder store's EntryIDs
+/// ([MS-OXCDATA] 2.2.4.2).
+const PUBLIC_STORE_PROVIDER: [u8; 16] = [
+    0x1a, 0x44, 0x73, 0x90, 0xaa, 0x66, 0x11, 0xcd, 0x9b, 0xc8, 0x00, 0xaa, 0x00, 0x2f, 0xc4, 0x5a,
+];
+
 /// A message's EntryID as a contact or distribution list EntryID contains it:
-/// a PST's own, zero flags, the store's UID and a normal message's NID
-/// ([MS-PST] 2.4.3.2), or a mailbox's, zero flags and pads, a provider UID
-/// and a private or public message type ([MS-OXCDATA] 2.2.4.2).
+/// a PST's own, zero flags, the store's UID and a normal message's NID with
+/// a nonzero index ([MS-PST] 2.4.3.2 and 2.2.2.1), or a mailbox's, zero
+/// flags and pads and a message type ([MS-OXCDATA] 2.2.4.2): a private
+/// message's under a mailbox's own provider UID, or a public or ghosted
+/// ("wacky") one's under the public store's.
 fn message_entry_id(raw: &[u8]) -> bool {
-    const NID_TYPE_NORMAL_MESSAGE: u8 = 0x04;
+    const NID_TYPE_NORMAL_MESSAGE: u32 = 0x04;
     let nonzero = |bytes: &[u8]| bytes.iter().any(|byte| *byte != 0);
     match raw.len() {
         24 => {
-            raw[..4] == [0; 4] && nonzero(&raw[4..20]) && raw[20] & 0x1f == NID_TYPE_NORMAL_MESSAGE
-        }
-        70 => {
+            let nid = u32::from_le_bytes(raw[20..24].try_into().expect("4 bytes"));
             raw[..4] == [0; 4]
                 && nonzero(&raw[4..20])
-                && matches!(raw[20..22], [0x07, 0] | [0x09, 0])
+                && nid & 0x1f == NID_TYPE_NORMAL_MESSAGE
+                && nid >> 5 != 0
+        }
+        70 => {
+            let public = raw[4..20] == PUBLIC_STORE_PROVIDER;
+            raw[..4] == [0; 4]
+                && nonzero(&raw[4..20])
+                && match raw[20..22] {
+                    [0x07, 0] => !public,
+                    [0x09, 0] | [0x0b, 0] => public,
+                    _ => false,
+                }
                 && raw[44..46] == [0; 2]
                 && raw[68..70] == [0; 2]
         }
@@ -658,7 +675,7 @@ fn strict_utf16(raw: &[u8]) -> Option<String> {
 
 /// Trim terminators and surrounding space; an empty value is absent.
 pub fn clean(value: String) -> Option<String> {
-    let cleaned = value.trim_matches('\0').trim();
+    let cleaned = value.trim_matches(|c: char| c == '\0' || c.is_whitespace());
     (!cleaned.is_empty()).then(|| cleaned.to_string())
 }
 
@@ -1027,12 +1044,20 @@ mod tests {
             changed[at] = value;
             changed
         };
+        let public = |kind: u8| {
+            let mut public = mailbox.clone();
+            public[4..20].copy_from_slice(&PUBLIC_STORE_PROVIDER);
+            public[20] = kind;
+            public
+        };
         for good in [
             contact(4, 5, 24, &pst),
             contact(5, 0xff, 24, &pst),
             contact(4, 0, 24, &[pst.clone(), vec![1; 3]].concat()),
             contact(4, 0, 70, &mailbox),
-            contact(5, 0xff, 70, &with(&mailbox, 20, 0x09)),
+            contact(4, 0, 70, &[mailbox.clone(), vec![1; 3]].concat()),
+            contact(5, 0xff, 70, &public(0x09)),
+            contact(5, 0xff, 70, &public(0x0b)),
         ] {
             assert_eq!(parse_entry_id(&good, None), ParsedEntryId::Contact);
         }
@@ -1050,6 +1075,19 @@ mod tests {
             contact(4, 0, 24, &with(&pst, 0, 1)),
             contact(4, 0, 24, &[vec![0; 20], pst[20..].to_vec()].concat()),
             contact(4, 0, 70, &with(&mailbox, 20, 0x01)),
+            contact(4, 0, 70, &with(&mailbox, 0, 1)),
+            contact(4, 0, 70, &[vec![0; 20], mailbox[20..].to_vec()].concat()),
+            // A public message under a mailbox's UID, or a private one
+            // under the public store's.
+            contact(4, 0, 70, &with(&mailbox, 20, 0x09)),
+            contact(4, 0, 70, &with(&public(0x09), 20, 0x07)),
+            // A NID with a zero index names no message.
+            contact(
+                4,
+                0,
+                24,
+                &[pst[..20].to_vec(), 0x04u32.to_le_bytes().to_vec()].concat(),
+            ),
             contact(4, 0, 70, &with(&mailbox, 44, 1)),
             contact(4, 0, 70, &with(&mailbox, 69, 1)),
         ] {

@@ -206,7 +206,7 @@ pub(crate) fn message_fields(
         item_type: "message_metadata".to_string(),
         message_class,
         subject: subject.clone(),
-        sender_name: properties.first_string_value(&[PR_SENDER_NAME, PR_SENDER_NAME_A]),
+        sender_name: first_nonblank(properties, &[PR_SENDER_NAME, PR_SENDER_NAME_A]),
         sender_email: sender_email.clone(),
         sender_raw_address: sender_email,
         sender_address_type: first_nonblank(
