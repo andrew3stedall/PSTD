@@ -18,14 +18,18 @@ tokens of its header and no other `\fromhtml` or `\fromtext` is, and nothing fol
 `\htmltag` inside a font table or other non-HTML destination stays hidden. Escaped bytes
 are read as Windows-1252 only, so a document without an explicit `\ansicpg1252`, or with
 another code page (`\ansicpg`, `\mac`, `\pc` or `\pca`), recovers nothing. Outside an
-HTML tag, text is in the current font's code page: the font table's fonts are noted, the
-current font (`\deffN`, `\fN`, `\plain`) is tracked per group, and text shown in a font
-that is not ANSI (`\fcharset0` or none, and no `\cpg` but 1252), or that is not defined,
-recovers nothing. Styles are not tracked, so once one is applied every font a style
+HTML tag, text is in the current font's code page: fonts defined directly in the font
+table are noted, the current font (`\fN`, `\plain` in visible content) is tracked per
+group, the defaults (`\deffN`, `\adeffN`) are read from the header only, and an omitted
+`\deff` is font 0 if the table defines it. Text shown in a font that is not ANSI (a
+`\cpg1252`, or no `\cpg` and `\fcharset0` or none) or not defined recovers nothing.
+Styles and associated fonts are not tracked, so once a style or an associated run
+(`\rtlch`, `\dbch`, `\hich`, `\loch`) is applied, every font a style or `\afN`/`\adeffN`
 names must be ANSI. Outlook's Symbol font, used only in `\htmlrtf` content, does not
 count. Inside a tag, escapes use the header's code page, `\_` is a soft hyphen, and
 control words other than those [MS-OXRTFEX] 2.1.3.1.4.2 lists (such as `\htmlrtf`,
-`\line` or `\cpg`) are ignored. A `\uN` or `\upr` Unicode character, which is not decoded
+`\line` or `\cpg`) are ignored, though `\upr` and non-HTML destinations still hide their
+text. A `\uN` or `\upr` Unicode character, which is not decoded
 yet, or an unknown control symbol also recovers nothing; index and table-of-contents
 entries (`\xe`, `\tc`) are not text; special characters such as `\~`, `\emdash` and
 `\lquote` are decoded. A bare `\htmltag` outside a `{\*\htmltag` group, or a `\*` not at
