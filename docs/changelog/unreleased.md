@@ -77,6 +77,15 @@ When only an EntryID names an identity's native address, the record keeps it, un
 a stored address type contradicts it. MAPI's `Unknown` SMTP placeholder is not an
 address.
 
+## Contacts carry their own names, phones, addresses and e-mail slots (#608)
+
+`contacts.jsonl` now fills each contact's names, organisation, phones, home and
+business addresses, e-mail slots 1 to 3, file-as name, IM address, web page,
+birthday and categories from its own properties, and a distribution list's name and
+member count, with `field_sources` naming each property. Named properties are read
+through the PST's own Name-to-ID map; a field not stored stays null. The vCard
+profile writes them. Distribution-list members are not yet decoded.
+
 ## Appointments carry their times, recurrence and reminders (#605)
 
 `calendars.jsonl` now fills appointment start and end times (UTC), all-day,

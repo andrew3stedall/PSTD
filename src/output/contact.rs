@@ -173,14 +173,8 @@ pub fn serialize_contact_list(records: &[ContactRecord]) -> String {
 
 /// `IPM.Contact`, distribution lists and their subclasses, in any case.
 pub fn is_contact_class(message_class: &str) -> bool {
-    Some(message_class)
-        .map(str::trim)
-        .map(|value| value.to_ascii_lowercase())
-        .is_some_and(|value| {
-            value.starts_with("ipm.contact")
-                || value.contains("distlist")
-                || value.contains("distribution")
-        })
+    let value = message_class.trim().to_ascii_lowercase();
+    value.starts_with("ipm.contact") || value.contains("distlist") || value.contains("distribution")
 }
 
 /// A parameter value: no characters that end or split it.
