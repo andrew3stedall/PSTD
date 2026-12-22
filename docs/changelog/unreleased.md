@@ -136,6 +136,12 @@ a decoded `child_folder_count`, and `item_routing_counts.jsonl` adds
 `associated_item_count`, `deleted_item_count` and a `count_status` that compares
 decoded items with each folder's own counts.
 
+## One search over emails and their attachments
+
+The `anywhere` filter matches a text clause in the subject, the body, or the name or text of any attachment.
+Each email is returned once with every place that matched, through `mail-index query`, REST and MCP. Existing
+indexes need no rebuild. See [the contract](../../search-index/CONTRACT.md#queries).
+
 ## Search index design chosen
 
 The 45M search index is served from disk with large parts and pair packs, on a 3 vCPU node. See

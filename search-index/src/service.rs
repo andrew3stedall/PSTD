@@ -314,7 +314,8 @@ impl Service {
         if api {
             // Packs expose attachment states on returned cards, but contain no
             // authorized corpus-wide completeness attestation for text searches.
-            let partial = api_query["attachment"].get("content").is_some();
+            let partial = api_query["attachment"].get("content").is_some()
+                || api_query.get("anywhere").is_some();
             let warnings = if partial {
                 vec!["attachment_text_coverage_unknown"]
             } else {

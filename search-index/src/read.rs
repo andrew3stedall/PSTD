@@ -880,6 +880,7 @@ impl Books {
 pub type AllPairs = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<(u32, u32, Vec<u8>)>);
 
 /// A term found in a dictionary.
+#[derive(Clone)]
 pub struct Found {
     pub entry: Entry,
     leaf: usize,
@@ -1824,6 +1825,7 @@ impl Part {
 }
 
 /// One posting list, searched by value.
+#[derive(Clone)]
 pub struct Cursor {
     pub count: u32,
     kind: Kind,
@@ -1835,6 +1837,7 @@ pub struct Cursor {
     plain: Option<Vec<u8>>,
 }
 
+#[derive(Clone)]
 enum Kind {
     Values,
     Bitmap(Vec<u8>),
