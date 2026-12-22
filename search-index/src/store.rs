@@ -153,6 +153,9 @@ pub struct Manifest {
     pub policy_epoch: i64,
     pub source_watermark: i64,
     pub analyzer: AnalyzerId,
+    /// Most words indexed of one attachment's text, if there is a limit.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub attachment_words: Option<usize>,
     pub work_digest: String,
     pub counts: Totals,
     pub packs: Vec<PackEntry>,

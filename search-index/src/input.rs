@@ -3,7 +3,7 @@ use crate::{
     build::{Batch, DocIn, FileIn, PersonIn, ROW},
     part::STATES,
     sha::{hex, Hasher},
-    text::UNICODE,
+    text::{WordLimit, UNICODE},
     Res,
 };
 use parquet::{
@@ -17,7 +17,10 @@ use std::{
     fs::File,
     io::Read,
     path::{Component, Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
 };
 
 #[derive(Deserialize)]
@@ -571,6 +574,13 @@ impl ChunkText {
     }
 }
 
+/// The most words to keep of one attachment's text, and how many attachments had more.
+#[derive(Default)]
+pub struct AttachmentLimit {
+    pub words: Option<usize>,
+    pub cut: AtomicU64,
+}
+
 /// Reads a whole shard in message order and checks every rule of the contract.
 /// When `prefetch_threads > 0` and `chunk.parquet` has multiple row groups, helper
 /// threads decompress `chunk_text` row groups concurrently with metadata validation.
@@ -579,6 +589,7 @@ pub fn read_shard(
     dir: &Path,
     sink: &mut dyn Sink,
     prefetch_threads: usize,
+    limit: &AttachmentLimit,
 ) -> Res<()> {
     let head = Table::open(&spec.head, dir)?;
     let people = Table::open(&spec.participant, dir)?;
@@ -739,7 +750,9 @@ pub fn read_shard(
                                chunk_text: &mut ChunkText,
                                file: Option<&ByteArray>,
                                parts: usize|
-             -> Res<()> {
+             -> Res<usize> {
+                let mut words = file.and(limit.words).map(WordLimit::new);
+                let (mut kept, mut cut) = (0, false);
                 for part in 0..parts {
                     chunk_ids.check(doc, &key, &rev)?;
                     let kind: &[u8] = if file.is_some() {
@@ -754,15 +767,26 @@ pub fn read_shard(
                     if !fine {
                         return Err("chunks do not match their source".into());
                     }
-                    let text = chunk_text.get()?;
-                    if wanted {
-                        sink.grow(text.len())?;
-                        sink.batch().chunks.push(text);
-                    } else {
+                    let mut text = chunk_text.get()?;
+                    // Text after the cut is still checked, but takes no memory.
+                    if !wanted || cut {
                         chunk_text.utf8(text)?;
+                        continue;
                     }
+                    if let Some(words) = &mut words {
+                        text = chunk_text.utf8(text)?;
+                        let whole = std::str::from_utf8(text.data())?;
+                        if let Some(at) = words.cut(whole) {
+                            cut = true;
+                            limit.cut.fetch_add(1, Ordering::Relaxed);
+                            text = text.slice(0, at);
+                        }
+                    }
+                    sink.grow(text.len())?;
+                    sink.batch().chunks.push(text);
+                    kept += 1;
                 }
-                Ok(())
+                Ok(kept)
             };
             read_chunks(
                 sink,
@@ -789,7 +813,7 @@ pub fn read_shard(
                 if (state == 0) != (parts > 0) {
                     return Err("text_parts does not agree with extraction_state".into());
                 }
-                read_chunks(
+                let kept = read_chunks(
                     sink,
                     &mut chunk_ids,
                     &mut source_kind,
@@ -806,7 +830,7 @@ pub fn read_shard(
                         key: file.clone(),
                         name,
                         state,
-                        parts,
+                        parts: kept,
                     });
                 }
                 before = Some(file);

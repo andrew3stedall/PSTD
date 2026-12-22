@@ -42,7 +42,38 @@ fn class(table: &Classes, c: char) -> u8 {
     table.flags[table.pages[c >> 8] as usize][c & 255]
 }
 
-#[cfg(test)]
+/// Finds where a text goes over a number of words. Counts words of the text as given,
+/// before normalisation. Chunks may split a word.
+pub struct WordLimit {
+    left: usize,
+    in_word: bool,
+}
+
+impl WordLimit {
+    pub fn new(words: usize) -> Self {
+        Self {
+            left: words,
+            in_word: false,
+        }
+    }
+
+    /// Byte at which the first word too many starts in the next chunk, if it is there.
+    pub fn cut(&mut self, chunk: &str) -> Option<usize> {
+        for (at, c) in chunk.char_indices() {
+            let word = is_word(c);
+            if word && !self.in_word {
+                if self.left == 0 {
+                    return Some(at);
+                }
+                self.left -= 1;
+            }
+            self.in_word = word;
+        }
+        None
+    }
+}
+
+#[inline(always)]
 fn is_word(c: char) -> bool {
     class(&CLASSES, c) & WORD > 0
 }

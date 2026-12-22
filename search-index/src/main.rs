@@ -24,6 +24,7 @@ pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const USAGE: &str = "usage:
   mail-index build   --input DIR --root DIR [--threads N] [--memory-mb N] [--part-text-mib N]
+                     [--attachment-words N]
   mail-index pairs   --root DIR --manifest SHA [--threads N]
   mail-index compact --root DIR --manifest SHA --run ID [--small-docs N] [--threads N] [--memory-mb N]
   mail-index query   --root DIR --manifest SHA --queries FILE
@@ -38,11 +39,15 @@ pub struct Options {
     pub memory: usize,
     /// Text of one part in bytes, for `build`.
     pub part_text: usize,
+    /// Most words to index of one attachment's text, for `build`.
+    pub attachment_words: Option<usize>,
 }
 
 pub struct Outcome {
     pub built: bool,
     pub manifest: String,
+    /// Attachments this build cut short, if it has a limit.
+    pub attachments_cut: Option<u64>,
 }
 
 struct Args(HashMap<String, String>);
@@ -86,6 +91,10 @@ impl Args {
                 .number("part-text-mib", build::PART_TEXT >> 20, 48)?
                 .min(512)
                 << 20,
+            attachment_words: match self.0.contains_key("attachment-words") {
+                true => Some(self.number("attachment-words", 0, 1)?),
+                false => None,
+            },
         })
     }
 }
@@ -100,7 +109,14 @@ fn run() -> Res<()> {
         "build" => {
             let args = Args::parse(
                 rest,
-                &["input", "root", "threads", "memory-mb", "part-text-mib"],
+                &[
+                    "input",
+                    "root",
+                    "threads",
+                    "memory-mb",
+                    "part-text-mib",
+                    "attachment-words",
+                ],
             )?;
             let (input, root) = (
                 PathBuf::from(args.get("input")?),
@@ -133,7 +149,11 @@ fn run() -> Res<()> {
             let root = PathBuf::from(args.get("root")?);
             let (built, manifest) =
                 pairs::add(&root, args.get("manifest")?, args.options()?.threads)?;
-            Outcome { built, manifest }
+            Outcome {
+                built,
+                manifest,
+                attachments_cut: None,
+            }
         }
         "query" => {
             let args = Args::parse(rest, &["root", "manifest", "queries"])?;
@@ -176,10 +196,11 @@ fn run() -> Res<()> {
         _ => return Err(USAGE.into()),
     };
     let status = if outcome.built { "built" } else { "no_changes" };
-    println!(
-        "{}",
-        serde_json::json!({"status": status, "manifest": outcome.manifest})
-    );
+    let mut line = serde_json::json!({"status": status, "manifest": outcome.manifest});
+    if let Some(cut) = outcome.attachments_cut {
+        line["attachments_cut"] = cut.into();
+    }
+    println!("{line}");
     Ok(())
 }
 

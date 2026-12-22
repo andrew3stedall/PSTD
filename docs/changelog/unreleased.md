@@ -2,6 +2,13 @@
 
 _Last reviewed: 15 December 2026._
 
+## Attachment text can be capped in the search index
+
+`mail-index build --attachment-words N` indexes only the first N words of each attachment, so very large
+files cannot exhaust the build's memory. There is no cap by default. Subjects, bodies and attachment names
+are never cut. The manifest records the cap, a delta must use its parent's, and the build prints how many
+attachments it cut. See [the contract](../../search-index/CONTRACT.md#commands).
+
 ## Body representations say what is stored and what is derived (#607)
 
 `data/body_representations.jsonl` gives each message a text, HTML and RTF row:
