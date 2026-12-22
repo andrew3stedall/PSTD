@@ -136,6 +136,11 @@ a decoded `child_folder_count`, and `item_routing_counts.jsonl` adds
 `associated_item_count`, `deleted_item_count` and a `count_status` that compares
 decoded items with each folder's own counts.
 
+## Search index design chosen
+
+The 45M search index is served from disk with large parts and pair packs, on a 3 vCPU node. See
+[ADR-0004](../decisions/ADR-0004-search-index-from-disk.md).
+
 ## Storage-only search of 45M messages at 50 searches a second (#722)
 
 `mail-index build --part-text-mib N` makes larger index parts, `mail-index pairs` adds pair packs that rule out up to 64

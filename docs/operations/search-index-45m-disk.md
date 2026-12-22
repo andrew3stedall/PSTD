@@ -199,7 +199,7 @@ so its CPU counts against the node and network time is not included.
 `serve` ran with `--read-budget-mib 1024` and the listed `--preload-mib`. A Snowflake task would have
 suspended the pools at a fixed time. It was tested first and not needed. Services, volumes, pools,
 the stage and the task were dropped afterwards. For #707 the index was built again, with the same digests,
-and stays in stage `INDEX_LARGE`. For #722, `compare_index.py` and `11_compare_index.sql` did the same; that index is in
+and stayed in stage `INDEX_LARGE` until option C was [chosen](../decisions/ADR-0004-search-index-from-disk.md). For #722, `compare_index.py` and `11_compare_index.sql` did the same; that index is in
 stage `INDEX_LARGE_PARTS`.
 
 ## Not covered
