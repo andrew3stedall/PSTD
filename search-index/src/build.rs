@@ -71,14 +71,14 @@ impl Timings {
     }
 }
 
-/// Text in one part. Small shards are split further, so that all threads help.
-const PART_TEXT: usize = 48 << 20;
+/// Default for the text in one part. Small shards are split further, so that all threads help.
+pub const PART_TEXT: usize = 48 << 20;
 const MIN_PART_TEXT: usize = 8 << 20;
 /// Parts a shard is split into when that makes none smaller than the minimum.
 const SPLIT: usize = 6;
 /// Minimum shard count before adjacent small shards are deterministically grouped.
 const MERGE_MIN_SHARDS: usize = 8;
-/// A part ends early when its words need more memory than usual.
+/// A part ends early when its words need more memory than usual, for [`PART_TEXT`].
 const MAX_WEIGHT: usize = 128 << 20;
 /// Memory set aside per byte of text while a part is built.
 const COST: usize = 4;
@@ -88,7 +88,7 @@ pub const ROW: usize = 80;
 /// Messages above this size reserve more, for the case that they repeat no word.
 const LARGE: usize = 4 << 20;
 const LARGE_COST: usize = 8;
-/// Budget per worker. Each keeps the buffers of its largest part.
+/// Budget per worker, for [`PART_TEXT`]. Each keeps the buffers of its largest part.
 const WORKER: usize = 160 << 20;
 
 pub struct PersonIn {
@@ -457,6 +457,7 @@ impl Output<'_> {
             sha256,
             part: Some(PartEntry::new(0, &job.summary, footer)),
             routing: None,
+            pairs: None,
         };
         let saved = lock(&job.hashes)
             .take()
@@ -653,20 +654,20 @@ impl Sink for ShardReader<'_> {
 }
 
 /// Target part size for one shard, from its Parquet metadata.
-fn shard_target(spec: &ShardSpec, dir: &Path, groups: usize) -> Res<usize> {
+fn shard_target(spec: &ShardSpec, dir: &Path, groups: usize, part_text: usize) -> Res<usize> {
     let split = SPLIT.div_ceil(groups.max(1));
     if split <= 1 {
-        return Ok(PART_TEXT);
+        return Ok(part_text);
     }
     let rows = spec.head.rows + spec.participant.rows + spec.attachment.rows;
     let total = Table::open(&spec.chunk, dir)?.size("chunk_text")? + rows as usize * ROW;
-    Ok((total / split + total / 48).clamp(MIN_PART_TEXT, PART_TEXT))
+    Ok((total / split + total / 48).clamp(MIN_PART_TEXT, part_text))
 }
 
 /// Deterministically groups consecutive small shards when an export has many shards,
 /// reducing dictionary duplication, pack fsyncs, and query fan-out without depending on
 /// `--threads` or `--memory-mb`.
-fn plan_groups(shards: &[ShardSpec], dir: &Path) -> Res<Vec<Vec<usize>>> {
+fn plan_groups(shards: &[ShardSpec], dir: &Path, part_text: usize) -> Res<Vec<Vec<usize>>> {
     if shards.len() < MERGE_MIN_SHARDS {
         return Ok((0..shards.len()).map(|i| vec![i]).collect());
     }
@@ -678,7 +679,7 @@ fn plan_groups(shards: &[ShardSpec], dir: &Path) -> Res<Vec<Vec<usize>>> {
         weights.push(w);
         total_weight = total_weight.saturating_add(w);
     }
-    let group_limit = (total_weight / 6 + (2 << 20)).clamp(20 << 20, 48 << 20);
+    let group_limit = (total_weight / 6 + (2 << 20)).clamp(20 << 20, part_text);
     let mut groups = Vec::new();
     let mut cur = Vec::new();
     let (mut cur_docs, mut cur_weight) = (0u64, 0usize);
@@ -807,7 +808,7 @@ fn add_doc(
 }
 
 /// Turns batches (single shards or small-shard groups) into packs until there are no more.
-fn work(flow: &Flow<WorkItem>, out: &Output) -> Res<()> {
+fn work(flow: &Flow<WorkItem>, out: &Output, max_weight: usize) -> Res<()> {
     let mut b = PartBuilder::default();
     let mut card = vec![];
     while let Some(item) = flow.pop() {
@@ -836,13 +837,13 @@ fn work(flow: &Flow<WorkItem>, out: &Output) -> Res<()> {
                         &mut card,
                     )?;
                     (person, file) = (p, f);
-                    if b.weight() > MAX_WEIGHT && docs.len() > 1 {
+                    if b.weight() > max_weight && docs.len() > 1 {
                         parts.push(b.finish()?);
                         b.clear();
                     }
                 }
                 drop((docs, people, files, chunks));
-                let huge = b.weight() > MAX_WEIGHT / 4 * 5;
+                let huge = b.weight() > max_weight / 4 * 5;
                 if !b.is_empty() {
                     parts.push(b.finish()?);
                 }
@@ -907,12 +908,12 @@ fn work(flow: &Flow<WorkItem>, out: &Output) -> Res<()> {
                     if c.doc == c.docs.len() {
                         cursors.swap_remove(best);
                     }
-                    if b.weight() > MAX_WEIGHT && total_docs > 1 {
+                    if b.weight() > max_weight && total_docs > 1 {
                         parts.push(b.finish()?);
                         b.clear();
                     }
                 }
-                let huge = b.weight() > MAX_WEIGHT / 4 * 5;
+                let huge = b.weight() > max_weight / 4 * 5;
                 if !b.is_empty() {
                     parts.push(b.finish()?);
                 }
@@ -1021,7 +1022,12 @@ fn next_row(run: &mut Run) -> Res<Option<Row>> {
 impl Options {
     /// Threads that encode parts.
     pub fn workers(&self) -> usize {
-        self.threads.min(self.memory / WORKER).max(1)
+        self.threads.min(self.memory / self.scaled(WORKER)).max(1)
+    }
+
+    /// A limit that is right for parts of [`PART_TEXT`], for the parts of this build.
+    fn scaled(&self, limit: usize) -> usize {
+        (limit as u128 * self.part_text as u128 / PART_TEXT as u128) as usize
     }
 }
 
@@ -1051,7 +1057,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
 
     let fault = Fault::default();
     let timings = Timings::new();
-    let groups = plan_groups(&export.shards, input)?;
+    let groups = plan_groups(&export.shards, input, opt.part_text)?;
     let readers = (opt.threads / 2)
         .clamp(1, opt.memory.div_ceil(384 << 20))
         .min(groups.len())
@@ -1110,7 +1116,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                     if group.len() == 1 {
                         let shard = group[0];
                         let spec = &export.shards[shard];
-                        let target = shard_target(spec, input, groups.len())?;
+                        let target = shard_target(spec, input, groups.len(), opt.part_text)?;
                         let mut sink = ShardReader {
                             group: gidx,
                             applied: applied.get(shard).map(|a| &a[..]),
@@ -1195,7 +1201,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                 timings.mark("digest");
             }
             if !fault.is_set() && claim_worker() {
-                fault.guard(|| work(&flow, &out));
+                fault.guard(|| work(&flow, &out, opt.scaled(MAX_WEIGHT)));
                 timings.mark("work");
             }
             writes.producer_done();
@@ -1213,7 +1219,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                 });
                 timings.mark("verify");
                 if !fault.is_set() && claim_worker() {
-                    fault.guard(|| work(&flow, &out));
+                    fault.guard(|| work(&flow, &out, opt.scaled(MAX_WEIGHT)));
                     timings.mark("work");
                 }
                 writes.producer_done();
@@ -1229,7 +1235,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
         }
         for _ in 0..base_workers {
             s.spawn(|| {
-                fault.guard(|| work(&flow, &out));
+                fault.guard(|| work(&flow, &out, opt.scaled(MAX_WEIGHT)));
                 timings.mark("work");
                 writes.producer_done();
             });
@@ -1355,6 +1361,7 @@ pub fn write_routing_packs(
                     crc32: finished.footer_crc,
                 },
             }),
+            pairs: None,
         });
     }
     Ok(out)
@@ -1384,6 +1391,7 @@ pub fn publish_with_routing(
                 sha256: digest,
                 part: None,
                 routing: None,
+                pairs: None,
             };
             let new_routings = rt_handle.join().map_err(|_| "internal error")??;
             Ok((new_routings, state_entry))

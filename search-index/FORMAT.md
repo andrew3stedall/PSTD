@@ -261,6 +261,33 @@ chance is not more likely to pass the others. The builder uses the number of the
 first part in the manifest as the seed. `mailrt01` packs, whose parts shared one bucket and
 mask, are not read. Build such an index again.
 
+## Pair packs
+
+Optional pair packs (`mailpg01`) sit after the routing packs. `mail-index pairs` adds one for each routing pack,
+with the same slots. A pair pack repeats `PairRows` and `PairLists` of its parts, arranged by pair, so that
+two reads tell which of the parts can hold a phrase of pair words. It only rules parts out.
+
+```text
+"mailpg01"                      8 bytes
+blocks                          one after the other, no padding
+directory                       (W * W + 1) × u32
+page table                      u32 CRC-32 per 4096-byte page
+footer                          see below
+```
+
+The footer has the magic again, the u64 offsets of the start and the end of the directory, a varint number of
+slots and the u32 number of windows of each part (0 without a part), a varint number of words `W`, for each word in byte
+order a string and two u64 masks, and then the u32 CRC-32 of each 4096 bytes of the page table. The masks
+have a bit for each slot in which the word is a pair word, and a top word.
+
+Entry `a * W + b` of the directory is the offset in the file of the block of words `a` and `b`, which ends at the next
+entry. A block has an entry for each slot, in order, whose `PairRows` has the pair: varint slot, varint number of windows `n`,
+and then with `n <= 4` the windows as in `PairRows`, otherwise a varint length and the list as in `PairLists`.
+
+A pair that is missing from the block does not occur in a slot if both words are pair words there and not both are top words.
+Otherwise the pack does not tell. Readers may skip long blocks. `build` with a parent and `compact` leave pair packs out, so
+run `pairs` again after them.
+
 ## State pack
 
 The last pack of a manifest starts with `mailst01`. It holds the suppressed messages and
@@ -270,8 +297,8 @@ varints of the numbers skipped since the last one. So a delta leaves older packs
 ## Extra manifest keys
 
 `analyzer` also has `normal` and `words`. In `packs`, part packs come first (each with
-`part`), followed by zero or more routing packs (each with `routing`), and finally the
-state pack (neither key).
+`part`), followed by zero or more routing packs (each with `routing`), zero or more pair packs
+(each with `pairs`), and finally the state pack (none of these keys).
 
 Part pack keys (`part`):
 
@@ -290,6 +317,8 @@ Routing pack keys (`routing`):
 |---|---|
 | parts | Array of `P <= 64` part indices in `manifest.packs` (or `null` for slots whose part was removed by compaction) |
 | footer | `bytes` and `crc32` of the routing pack footer |
+
+Pair pack keys (`pairs`) are the same as those of a routing pack.
 
 The manifest's digest covers every footer checksum, which covers the page table and
 through it every page. So each read is checked without hashing a whole pack.

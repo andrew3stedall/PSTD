@@ -6,6 +6,7 @@ mod compact;
 mod flow;
 mod input;
 mod pack;
+mod pairs;
 mod part;
 mod query;
 mod read;
@@ -22,7 +23,8 @@ use std::{collections::HashMap, path::PathBuf, process::ExitCode};
 pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const USAGE: &str = "usage:
-  mail-index build   --input DIR --root DIR [--threads N] [--memory-mb N]
+  mail-index build   --input DIR --root DIR [--threads N] [--memory-mb N] [--part-text-mib N]
+  mail-index pairs   --root DIR --manifest SHA [--threads N]
   mail-index compact --root DIR --manifest SHA --run ID [--small-docs N] [--threads N] [--memory-mb N]
   mail-index query   --root DIR --manifest SHA --queries FILE
   mail-index list    --root DIR --manifest SHA
@@ -34,6 +36,8 @@ pub struct Options {
     pub threads: usize,
     /// Budget in bytes.
     pub memory: usize,
+    /// Text of one part in bytes, for `build`.
+    pub part_text: usize,
 }
 
 pub struct Outcome {
@@ -78,6 +82,10 @@ impl Args {
         Ok(Options {
             threads: self.number("threads", cores, 1)?.min(1024),
             memory: self.number("memory-mb", 2048, 1)?.min(1 << 24) << 20,
+            part_text: self
+                .number("part-text-mib", build::PART_TEXT >> 20, 48)?
+                .min(512)
+                << 20,
         })
     }
 }
@@ -90,7 +98,10 @@ fn run() -> Res<()> {
     let (command, rest) = args.split_first().ok_or(USAGE)?;
     let outcome = match command.as_str() {
         "build" => {
-            let args = Args::parse(rest, &["input", "root", "threads", "memory-mb"])?;
+            let args = Args::parse(
+                rest,
+                &["input", "root", "threads", "memory-mb", "part-text-mib"],
+            )?;
             let (input, root) = (
                 PathBuf::from(args.get("input")?),
                 PathBuf::from(args.get("root")?),
@@ -116,6 +127,13 @@ fn run() -> Res<()> {
                 args.get("run")?,
                 small,
             )?
+        }
+        "pairs" => {
+            let args = Args::parse(rest, &["root", "manifest", "threads"])?;
+            let root = PathBuf::from(args.get("root")?);
+            let (built, manifest) =
+                pairs::add(&root, args.get("manifest")?, args.options()?.threads)?;
+            Outcome { built, manifest }
         }
         "query" => {
             let args = Args::parse(rest, &["root", "manifest", "queries"])?;

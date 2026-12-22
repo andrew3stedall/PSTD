@@ -9,7 +9,7 @@ into memory and runs the tests again: that measures a wake from sleep. After eit
 failure or DEADLINE_S seconds, the process logs `finished` and sleeps until it is suspended.
 Every line printed is one JSON object with a UTC time.
 
-Environment: SHARDS, DOCS, THREADS, MEMORY_MB, DEADLINE_S, RATES (`rps:seconds,...`),
+Environment: SHARDS, DOCS, THREADS, MEMORY_MB, BUILD_ARGS (more options for `build`), DEADLINE_S, RATES (`rps:seconds,...`),
 STARTED (label), LOAD_THREADS, WHILE_LOADING_S (0 skips that test), READ_BUDGET_MIB.
 """
 import collections
@@ -259,7 +259,8 @@ def build(data, count):
     log("input", bytes=sum(p.stat().st_size for p in source.rglob("*") if p.is_file()))
     outcome = json.loads(child("build", [EXE, "build", "--input", source, "--root", root,
                                          "--threads", str(THREADS),
-                                         "--memory-mb", ENV.get("MEMORY_MB", "2048")]))
+                                         "--memory-mb", ENV.get("MEMORY_MB", "2048"),
+                                         *ENV.get("BUILD_ARGS", "").split()]))
     manifest = outcome["manifest"]
     shutil.rmtree(source)
     m = packs_of(root, manifest)

@@ -461,6 +461,62 @@ class Search(Base):
             {"date_range": {"from": "1970-01-01T01:00:00Z", "before": "1970-01-01T01:01:00Z"}},
             {"scopes": ["t1"]}, {"subject": {"all": ["missing"]}}])
 
+    def test_pair_packs(self):
+        """Pair packs rule out parts for phrases of frequent words, and never change a hit."""
+        pick = random.Random(722)
+        words = [f"w{i:02}" for i in range(60)]
+        shards = []
+        for s in range(6):
+            # In each shard a word is followed by few others, so many pairs exist only in some parts.
+            after = {w: pick.sample(words, 6) for w in words}
+
+            def text(n):
+                out = [pick.choice(words)]
+                while len(out) < n:
+                    out.append(pick.choice(after[out[-1]]))
+                return " ".join(out)
+            shards.append([message(f"k{s}-{i}", sent=pick.randrange(10**15), subject=text(4), body=[text(200)],
+                                   files=[attached("a", "a.txt", [text(60)])]) for i in range(80)])
+        mail = sum(shards, [])
+        sha = self.build(self.export(self.spec(shards)), "--part-text-mib", 384)
+        out = json.loads(self.run_exe("pairs", "--root", self.root, "--manifest", sha))
+        self.assertEqual(out["status"], "built")
+        paired = out["manifest"]
+        self.check_manifest(paired)
+        packs = self.manifest(paired)["packs"]
+        extra = [p for p in packs if "pairs" in p]
+        self.assertEqual(len(extra), 1)
+        self.assertEqual([p for p in packs if p not in extra], self.manifest(sha)["packs"])
+        again = json.loads(self.run_exe("pairs", "--root", self.root, "--manifest", paired))
+        self.assertEqual(again, {"status": "no_changes", "manifest": paired})
+        phrase = lambda n: {"phrase": " ".join(pick.choices(words, k=n))}
+        queries = [{"body": phrase(pick.choice([2, 2, 3, 4]))} for _ in range(300)]
+        queries += [{"attachment": {"content": phrase(2)}} for _ in range(50)]
+        queries += [{"body": {"phrase": " ".join(pick.choice(mail)["body"][0].split()[i:i + n])}}
+                    for i in range(5, 105) for n in (3, 5)]
+        self.assertGreater(self.compare(paired, mail, queries), 50)
+        reads = [sum(r["stats"]["reads"] for r in self.query(m, queries)) for m in (sha, paired)]
+        self.assertLess(reads[1], .8 * reads[0])
+        # A delta and a compaction leave the pair packs out, and stay correct.
+        new = message("new", 1, seq=2, body=["w01 w02 w03"])
+        delta = self.build(self.export(self.spec([[new]], paired, watermark=2)))
+        self.assertFalse([p for p in self.manifest(delta)["packs"] if "pairs" in p])
+        self.compare(delta, mail + [new], queries[:100])
+        packed = self.compact(delta)
+        self.compare(packed, mail + [new], queries[:100])
+        # Damage is found, not turned into missing hits.
+        path = self.root / extra[0]["path"]
+        good, want = path.read_bytes(), [r["hits"] for r in self.query(paired, queries[:100])]
+        for at in range(40, len(good), len(good) // 12):
+            path.write_bytes(good[:at] + bytes([good[at] ^ 1]) + good[at + 1:])
+            f = self.path("queries")
+            f.write_text("".join(json.dumps(q) + "\n" for q in queries[:100]))
+            p = subprocess.run([EXE, "query", "--root", self.root, "--manifest", paired, "--queries", f],
+                               capture_output=True)
+            if p.returncode == 0:
+                self.assertEqual([json.loads(r)["hits"] for r in p.stdout.splitlines()], want)
+        path.write_bytes(good)
+
     def test_more_attachments_than_16_bits(self):
         files = [attached(f"a{i:05}", "no.txt") for i in range(65536)]
         files.append(attached("zz", "last.pdf", ["needle exact"]))

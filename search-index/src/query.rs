@@ -4,6 +4,7 @@ use crate::{
     bits::Fields,
     flow::{lock, parallel},
     pack::Section,
+    pairs::PairPack,
     part::*,
     read::*,
     routing::{FilterKind, RoutingPack},
@@ -479,6 +480,24 @@ fn parse(line: &[u8]) -> Parsed<Query> {
 struct View<'a> {
     part: &'a Part,
     reads: &'a Reads,
+}
+
+/// Whether there is a window from which every list has a value within its reach.
+fn line_up(cursors: &mut [(Cursor, u32)]) -> Res<bool> {
+    let mut at = 0;
+    'next: loop {
+        for (cursor, reach) in cursors.iter_mut() {
+            let Some(w) = cursor.seek(at).ok_or_else(damaged)? else {
+                return Ok(false);
+            };
+            let first = w.saturating_sub(*reach);
+            if first > at {
+                at = first;
+                continue 'next;
+            }
+        }
+        return Ok(true);
+    }
 }
 
 /// First value from `v` on in any of the lists.
@@ -1137,10 +1156,15 @@ impl Index {
     }
 }
 
+/// A pair pack once opened, with the reads and bytes that took.
+type OpenPairs = OnceLock<(PairPack, u64, u64)>;
+
 struct RoutingSlot {
     pack_index: usize,
     parts: Vec<Option<usize>>,
     open: OnceLock<(RoutingPack, u64, u64)>,
+    /// The pair pack of the same parts, if there is one.
+    pairs: Option<(usize, OpenPairs)>,
 }
 
 pub(crate) struct Index {
@@ -1212,12 +1236,13 @@ impl Work for Hunt<'_> {
 
 /// What a preload reads first: small sections that nearly every search needs in every part
 /// it visits, then larger ones by how many reads they save for their size.
-const PRELOAD: [&[Section]; 3] = [
+const PRELOAD: [&[Section]; 4] = [
+    // Phrases of frequent words that match nothing look into this section of every part.
+    &[Section::PairRows],
     &[
         Section::Docs,
         Section::Sources,
         Section::BigramDir,
-        Section::PairRows,
         Section::TextDir,
         Section::GapDir,
         Section::GapNames,
@@ -1373,6 +1398,60 @@ impl Index {
                         }
                     }
                 }
+            }
+        }
+        if let Some((number, open)) = &slot.pairs {
+            let files = q.files.iter().flat_map(|f| &f.text);
+            for (_, clause) in q.text.iter().chain(files) {
+                let Clause::Near { words, extra, .. } = clause else {
+                    continue;
+                };
+                if mask != 0 && *extra == 0 && words.len() >= 2 {
+                    mask &= self.aligned(*number, open, words, mask, reads)?;
+                }
+            }
+        }
+        Ok(mask)
+    }
+
+    /// Slots of `mask` in which the pairs of a phrase can line up, as far as a pair pack
+    /// tells. Works like the search of a part, on the lists of all parts at once.
+    fn aligned(
+        &self,
+        number: usize,
+        open: &OpenPairs,
+        words: &[String],
+        mut mask: u64,
+        reads: &Reads,
+    ) -> Res<u64> {
+        let (pack, count, bytes) = match open.get() {
+            Some(v) => v,
+            None => {
+                let own = Reads::default();
+                let opened = self.manifest.open_pairs(&self.root, number, &own)?;
+                open.get_or_init(|| (opened, own.count.get(), own.bytes.get()))
+            }
+        };
+        reads.add(*count, *bytes);
+        let mut slots: Vec<Vec<(Cursor, u32)>> = (0..64).map(|_| vec![]).collect();
+        for (i, pair) in words.windows(2).enumerate() {
+            let Some(found) = pack.lists(&pair[0], &pair[1], mask, reads)? else {
+                continue;
+            };
+            let has = found.lists.iter().fold(0u64, |m, (slot, _)| m | 1 << slot);
+            mask &= !found.known | has;
+            if mask == 0 {
+                return Ok(0);
+            }
+            // The pair can start this many windows after the phrase.
+            let reach = if i == 0 { 0 } else { i.div_ceil(WINDOW) as u64 };
+            for (slot, cursor) in found.lists {
+                slots[slot].push((cursor, reach.min(u32::MAX.into()) as u32));
+            }
+        }
+        for (slot, cursors) in slots.iter_mut().enumerate() {
+            if mask >> slot & 1 == 1 && cursors.len() > 1 && !line_up(cursors)? {
+                mask &= !(1 << slot);
             }
         }
         Ok(mask)
@@ -1699,6 +1778,11 @@ pub(crate) fn load(root: &Path, digest: &str, crew: Arc<Crew>) -> Res<Index> {
             pack_index,
             parts: r.parts.clone(),
             open: OnceLock::new(),
+            pairs: manifest
+                .packs
+                .iter()
+                .position(|p| p.pairs.as_ref().is_some_and(|x| x.parts == r.parts))
+                .map(|i| (i, OnceLock::new())),
         })
         .collect();
     let mut part_routes = vec![vec![]; manifest.part_count()];

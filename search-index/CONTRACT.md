@@ -57,13 +57,20 @@ build.
 ## Commands
 
 ```text
-mail-index build   --input DIR --root DIR [--threads N] [--memory-mb N]
+mail-index build   --input DIR --root DIR [--threads N] [--memory-mb N] [--part-text-mib N]
+mail-index pairs   --root DIR --manifest SHA [--threads N]
 mail-index compact --root DIR --manifest SHA --run ID [--small-docs N] [--threads N] [--memory-mb N]
 mail-index query   --root DIR --manifest SHA --queries FILE
 mail-index list    --root DIR --manifest SHA
 ```
 
-Defaults: threads = available cores, memory-mb = 2048, small-docs = 32768.
+Defaults: threads = available cores, memory-mb = 2048, small-docs = 32768, part-text-mib = 48 (48 to 512).
+
+Larger parts make a search read less from disk, because it looks into fewer of them. Each build thread
+then needs more memory: about 160 MiB for each 48 MiB of part text. The memory limit below holds for the
+default. `pairs` publishes a generation with pair packs, which let phrases of frequent words skip parts
+([FORMAT.md](FORMAT.md#pair-packs)). Neither changes any result.
+
 Peak resident memory stays under 1.25 x memory-mb + 64 MiB, for memory-mb from
 256 up, as long as one message's text is below an eighth of memory-mb. A larger message may fail with a clear
 error. It must not be truncated.
@@ -73,7 +80,7 @@ An exploratory synthetic 1M-message worker-scaling run is recorded in
 It shows the observed build-time trend and the limits of that measurement; it is
 not a production sizing guarantee.
 
-`build` and `compact` print one JSON line on success:
+`build`, `compact` and `pairs` print one JSON line on success:
 `{"status":"built","manifest":"<sha256>"}` or
 `{"status":"no_changes","manifest":"<parent sha256>"}`.
 
