@@ -136,6 +136,12 @@ a decoded `child_folder_count`, and `item_routing_counts.jsonl` adds
 `associated_item_count`, `deleted_item_count` and a `count_status` that compares
 decoded items with each folder's own counts.
 
+## Storage-only search of 45M messages is limited by disk reads (#716)
+
+On CPU_X64_S (3 vCPU, 13 GiB) with a 30,000 IOPS volume and no preload, every search finished within one
+second up to 5/s. At 25/s, 280 of 1,501 took longer, because a search makes about 1,300 reads. See
+[storage only with more CPU](../operations/search-index-45m-disk.md#storage-only-with-more-cpu-716).
+
 ## The cheapest Snowflake node is too small for 45M messages (#707)
 
 CPU_X64_XS (1 vCPU, 6 GiB), with the 45M-message index read from disk without a preload, had
