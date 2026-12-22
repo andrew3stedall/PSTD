@@ -141,10 +141,11 @@ class Gateway:
     def keep_lists(self, directory, days, most):
         self.lists = Lists(directory, self.find_all, self.cards, days, most)
 
-    def find_all(self, token, query, strict, most):
+    def find_all(self, token, query, strict, most, seconds=None):
+        within = {} if seconds is None else {"within_ms": int(seconds * 1000)}
         try:
             response = self.index({"find_all": {
-                "token": token, "query": query, "most": most, "require_complete": strict,
+                "token": token, "query": query, "most": most, "require_complete": strict, **within,
             }}, FIND_TIMEOUT, answer=MAX_MATCHES_RESPONSE)
         except ApiError as exc:
             raise ListError(exc.body["error"]["code"]) from None

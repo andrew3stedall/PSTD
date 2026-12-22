@@ -1,7 +1,7 @@
 //! Local JSON-lines protocol over a Unix domain socket.
 use crate::{
     ahead::Crew,
-    query::{self, Access, BudgetExhausted, Index, Position, Saved},
+    query::{self, Access, BudgetExhausted, Index, OutOfTime, Position, Saved},
     store::is_digest,
     Res,
 };
@@ -69,6 +69,8 @@ enum Request {
         query: Box<serde_json::value::RawValue>,
         most: usize,
         require_complete: bool,
+        /// Gives up with `out_of_time` when it takes longer.
+        within_ms: Option<u32>,
     },
     /// Reads the cards of listed matches from the current generation.
     Cards {
@@ -182,7 +184,15 @@ impl Service {
 
     /// Counts and lists every match. Takes as long as it needs, so the policy may be renewed
     /// meanwhile, but not change what the caller may see.
-    fn find_all(&self, token: &str, query: &[u8], most: usize, strict: bool) -> Res<Value> {
+    fn find_all(
+        &self,
+        token: &str,
+        query: &[u8],
+        most: usize,
+        strict: bool,
+        within_ms: Option<u32>,
+    ) -> Res<Value> {
+        let until = within_ms.map(|ms| Instant::now() + Duration::from_millis(ms.into()));
         let asked: Value = serde_json::from_slice(query)?;
         if most == 0 || most > MAX_MATCHES || asked.get("limit").is_some() {
             return Ok(error("invalid_query"));
@@ -207,10 +217,11 @@ impl Service {
             exact: None,
             byte_budget: self.find_budget,
         };
-        let answer = match generation.index.find_all(query, &access, most) {
+        let answer = match generation.index.find_all(query, &access, most, until) {
             Ok(Ok(answer)) => answer,
             Ok(Err(code)) => return Ok(error(code)),
             Err(e) if e.is::<BudgetExhausted>() => return Ok(error("budget_exhausted")),
+            Err(e) if e.is::<OutOfTime>() => return Ok(error("out_of_time")),
             Err(e) => return Err(e),
         };
         let now = self.policy()?.1;
@@ -297,9 +308,10 @@ impl Service {
                 query,
                 most,
                 require_complete,
+                within_ms,
             } => {
                 let query = query.get().as_bytes();
-                return self.find_all(&token, query, most, require_complete);
+                return self.find_all(&token, query, most, require_complete, within_ms);
             }
             Request::Cards { token, matches } => return self.cards(&token, &matches),
             Request::Search { token, query } => {

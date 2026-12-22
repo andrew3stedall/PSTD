@@ -25,7 +25,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 from unittest import mock
 
@@ -1221,6 +1221,7 @@ class Service(Base):
         def start(days=30, most=1000):
             server.gateway = Gateway(self.socket_path, 60, 100000)
             server.gateway.keep_lists(folder, days, most)
+            self.addCleanup(server.gateway.lists.broad.shutdown)
             self.addCleanup(server.gateway.lists.pool.shutdown)
 
         server.gateway = Gateway(self.socket_path, 60, 1000)
@@ -1324,6 +1325,37 @@ class Service(Base):
         self.assertEqual((rest("GET", path)[1]["state"], rest("GET", path)[1]["error"]), ("failed", "interrupted"))
         with mock.patch.object(lists, "MAX_LISTS", 2):
             self.assertEqual(rest("POST", "/v1/lists", ask)[1]["error"]["code"], "too_many_lists")
+        # Searches that take long wait for each other, and quick ones do not wait for them.
+        answer, free, broad = server.gateway.find_all, Event(), []
+
+        def find(token, query, strict, most, seconds):
+            if query["subject"]["phrase"] != "net":
+                return answer(token, query, strict, most, seconds)
+            if seconds is not None:
+                return answer(token, query, strict, most, 0)  # the index itself gives up
+            broad.append(query)
+            self.assertTrue(free.wait(10))
+            return answer(token, query, strict, most, seconds)
+
+        def settled(identifier):
+            for _ in range(200):
+                shown = rest("GET", "/v1/lists/" + identifier)[1]
+                if shown["state"] != "running":
+                    return shown
+                time.sleep(.05)
+            self.fail("the list never became ready")
+
+        with mock.patch.object(server.gateway.lists, "find", find):
+            slow = [rest("POST", "/v1/lists", {"query": {"subject": {"phrase": "net"}}}) for _ in range(4)]
+            self.assertEqual([(status, made["state"]) for status, made in slow], [(202, "running")] * 4)
+            status, quick = rest("POST", "/v1/lists", ask)
+            self.assertEqual((status, quick["total"]), (200, 129))
+            self.assertEqual(rest("DELETE", "/v1/lists/" + slow[3][1]["id"])[0], 200)
+            self.assertEqual(len(broad), 1)
+            free.set()
+            self.assertEqual([settled(made["id"])["total"] for _, made in slow[:3]], [129] * 3)
+            server.gateway.lists.broad.submit(int).result(10)
+            self.assertEqual(len(broad), 3)  # the deleted one was not searched for
         # Lists are deleted when their days are over.
         with mock.patch.object(lists.time, "time", lambda: entry["expires_unix"] + 1):
             self.assertEqual(rest("GET", "/v1/lists")[1], {"lists": []})

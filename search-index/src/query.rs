@@ -1339,6 +1339,16 @@ impl std::fmt::Display for BudgetExhausted {
 }
 impl std::error::Error for BudgetExhausted {}
 
+/// The request took longer than its caller allowed.
+#[derive(Debug)]
+pub(crate) struct OutOfTime;
+impl std::fmt::Display for OutOfTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("out of time")
+    }
+}
+impl std::error::Error for OutOfTime {}
+
 impl Index {
     pub(crate) fn policy_epoch(&self) -> i64 {
         self.manifest.policy_epoch

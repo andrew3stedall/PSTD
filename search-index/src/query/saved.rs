@@ -4,6 +4,7 @@
 //! is read again each time, so that a deleted or replaced message, or one the caller may no
 //! longer see, does not come back from an old list.
 use super::*;
+use std::time::Instant;
 
 /// Sent time, key, scope and revision: the order of hits.
 type Order<'a> = (Age, &'a str, &'a str, &'a str);
@@ -65,12 +66,14 @@ fn trim(found: &mut Vec<Candidate>, most: usize) {
 }
 
 impl Index {
-    /// Counts all matches and lists the newest `most`, which is at least 1.
+    /// Counts all matches and lists the newest `most`, which is at least 1. Fails with
+    /// `OutOfTime` at the first part that ends after `until`.
     pub(crate) fn find_all(
         &self,
         line: &[u8],
         access: &Access<'_>,
         most: usize,
+        until: Option<Instant>,
     ) -> Res<Result<Everything, &'static str>> {
         let mut query = match parse(line) {
             Ok(query) => query,
@@ -104,6 +107,9 @@ impl Index {
                 }
                 if reads.bytes.get() > access.byte_budget {
                     return Err(BudgetExhausted.into());
+                }
+                if until.is_some_and(|t| Instant::now() >= t) {
+                    return Err(OutOfTime.into());
                 }
                 Ok(None)
             },
