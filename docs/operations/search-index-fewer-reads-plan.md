@@ -1,6 +1,8 @@
 # Plan: fewer disk reads per search
 
-Status: proposal for #720, 22 December 2026. No code or index format has changed.
+Status: proposal for #720, 22 December 2026. A, B and C were then built and
+[tested](search-index-45m-disk.md#storage-only-with-fewer-reads-722) in #722: C meets the target with 10,000 IOPS.
+It adds files to an index, so existing indexes need no rebuild. The rest of this page is the plan as proposed.
 
 ## Why
 
