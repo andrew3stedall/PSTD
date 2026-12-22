@@ -194,11 +194,9 @@ pub fn read_table(
         slots.extend(block.chunks_exact(row_size));
     }
     // An unknown block width has already failed loading any subnode matrix.
-    let block_issue = source
-        .reader
-        .bid_width()
-        .ok()
-        .and_then(|bid_width| short_matrix_block(&matrix, row_size, bid_width));
+    let bid_width = source.reader.bid_width().ok();
+    let block_issue =
+        bid_width.and_then(|bid_width| short_matrix_block(&matrix, row_size, bid_width));
     // A block that is not full shifts later rows into earlier slots, which
     // only each row's stored dwRowID could reveal.
     if let (Some(reason), false) = (&block_issue, row_id_stored) {
@@ -206,20 +204,14 @@ pub fn read_table(
             "table rows cannot be placed without their row ids: {reason}"
         )));
     }
-    // Bytes after the last whole row move no row, but are not a table's.
-    let tail_issue = matrix.last().and_then(|last| {
-        let partial = last.len() % row_size;
-        (partial != 0).then(|| {
-            format!(
-                "row matrix block {} ends with a partial row of length {partial}",
-                matrix.len() - 1
-            )
-        })
-    });
+    // Block sizes and bytes after the last whole row move no row, but may
+    // not be a table's.
+    let in_heap = tcinfo.rows_hnid & 0x1f == 0;
+    let padding_issue = matrix_padding_issue(&matrix, row_size, bid_width, in_heap);
     let structure_issue = layout_issue
         .or(unreadable)
         .or(block_issue)
-        .or(tail_issue)
+        .or(padding_issue)
         .or_else(|| {
             (slots.len() != index.len()).then(|| {
                 format!(
@@ -307,8 +299,8 @@ fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> 
         ));
     }
     let (_, full) = matrix.split_last()?;
-    // A full block holds exactly as many whole rows as fit; the unused bytes
-    // after them may be stored or not.
+    // A full block holds exactly as many whole rows as fit, which is all a
+    // row's place depends on.
     full.iter()
         .position(|block| block.len() / row_size != rows)
         .map(|index| {
@@ -317,6 +309,41 @@ fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> 
                 matrix[index].len()
             )
         })
+}
+
+/// Why the row matrix's blocks, though they place every row, are not as
+/// [MS-PST] 2.3.4.4 writes them: a block other than the last that is not
+/// 8,192 bytes once its trailer and 64-byte alignment are added (so its
+/// rows and dead space hold more than 8,112 bytes, or 8,116 in ANSI files),
+/// or a last block that ends with part of a row. A full last data block may
+/// end with dead space, which readers ignore; a matrix stored in the heap is
+/// one allocation, so any bytes after its last whole row are a partial row.
+fn matrix_padding_issue(
+    matrix: &[Vec<u8>],
+    row_size: usize,
+    bid_width: Option<usize>,
+    in_heap: bool,
+) -> Option<String> {
+    let limit = bid_width.map(|width| if width == 4 { 8180 } else { 8176 });
+    let (last, full) = matrix.split_last()?;
+    if let Some(limit) = limit {
+        if let Some(index) = full.iter().position(|block| block.len() + 64 <= limit) {
+            return Some(format!(
+                "row matrix block {index} holds {} bytes, too few for an 8,192-byte block",
+                matrix[index].len()
+            ));
+        }
+    }
+    let partial = last.len() % row_size;
+    let dead_space = !in_heap
+        && limit
+            .is_some_and(|limit| last.len() <= limit && last.len() / row_size == limit / row_size);
+    (partial != 0 && !dead_space).then(|| {
+        format!(
+            "row matrix block {} ends with a partial row of length {partial}",
+            matrix.len() - 1
+        )
+    })
 }
 
 /// Every column has its own bytes in the TCINFO region for its width, and the
@@ -1181,6 +1208,21 @@ mod tests {
     }
 
     #[test]
+    fn a_full_last_row_block_may_end_with_dead_space() {
+        let index: Vec<(u32, u32)> = (0..480).map(|row| (row + 1, row)).collect();
+        let mut rows: Vec<u8> = (0..480).flat_map(|row| ltp_row(row + 1, 1)).collect();
+        rows.extend([0; 16]);
+        let fixture = Fixture::new(&[
+            (0x10, one_block_table(ltp_tcinfo(0x7f), &index, vec![0])),
+            (0x22, sl_leaf(&[(0x7f, 0x30)])),
+            (0x30, rows),
+        ]);
+        let table = read_table(fixture.source(), BlockId(0x10), Some(BlockId(0x22))).unwrap();
+        assert_eq!(table.rows.len(), 480);
+        assert_eq!(table.structure_issue, None);
+    }
+
+    #[test]
     fn a_stored_row_matrix_holds_rows() {
         let read = |rows_hnid: u32, rows: Vec<u8>| {
             let fixture =
@@ -1497,11 +1539,40 @@ mod tests {
             short_matrix_block(&[vec![0; 8176 / row * row], vec![0; 20]], row, 8),
             None
         );
-        // A block full of whole rows is full, however many bytes they leave
-        // unused; one row fewer is not.
+        // A block full of whole rows places every row, however many bytes
+        // they leave unused; one row fewer does not.
         assert!(short_matrix_block(&[vec![0; 63 * 128], vec![0; 128]], 128, 8).is_none());
         assert!(short_matrix_block(&[vec![0; 62 * 128], vec![0; 128]], 128, 8).is_some());
         assert!(short_matrix_block(&[vec![0; 63 * 128], vec![0; 128]], 128, 4).is_none());
+        // But a block other than the last is 8,192 bytes with its trailer and
+        // alignment, so it holds more than 8,112 (Unicode) or 8,116 (ANSI)
+        // bytes.
+        let padding =
+            |blocks: &[Vec<u8>], width| matrix_padding_issue(blocks, 128, Some(width), false);
+        assert_eq!(
+            padding(&[vec![0; 63 * 128], vec![0; 128]], 8).as_deref(),
+            Some("row matrix block 0 holds 8064 bytes, too few for an 8,192-byte block")
+        );
+        assert!(padding(&[vec![0; 8112], vec![0; 128]], 8).is_some());
+        assert!(padding(&[vec![0; 8113], vec![0; 128]], 8).is_none());
+        assert!(padding(&[vec![0; 8116], vec![0; 128]], 4).is_some());
+        assert!(padding(&[vec![0; 8117], vec![0; 128]], 4).is_none());
+        // A full last data block may end with dead space; a last block of
+        // fewer rows, or a matrix in the heap, may not.
+        let row = 17;
+        let full_last = vec![0; 480 * row + 16];
+        assert_eq!(
+            matrix_padding_issue(std::slice::from_ref(&full_last), row, Some(8), false),
+            None
+        );
+        assert_eq!(
+            matrix_padding_issue(&[vec![0; 2 * row + 3]], row, Some(8), false).as_deref(),
+            Some("row matrix block 0 ends with a partial row of length 3")
+        );
+        assert_eq!(
+            matrix_padding_issue(&[full_last], row, Some(8), true).as_deref(),
+            Some("row matrix block 0 ends with a partial row of length 16")
+        );
         // No block, the last or only one included, holds more than a block's
         // bytes, and rows larger than a block fit in none.
         assert_eq!(

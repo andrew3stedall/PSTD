@@ -301,7 +301,10 @@ partial set of cells. That includes:
   and a cell existence bitmap of exactly one bit per column;
 - a row-matrix block holding more than 8,176 (Unicode) or 8,180 (ANSI) bytes, rows
   larger than such a block, a block other than the last that does not hold exactly
-  as many whole rows as fit, or a last block that ends with part of a row;
+  as many whole rows as fit or is not 8,192 bytes with its trailer and alignment
+  (it holds 8,112 (Unicode) or 8,116 (ANSI) bytes or fewer), or a last block that
+  ends with part of a row (the dead space after the rows of a full last data block
+  is ignored, as [MS-PST] 2.3.4.4 requires);
 - a row matrix with rows the row index does not name, that cannot be read even
   though the row index is empty, or that is stored (a nonzero `hnidRows`) but holds
   no rows.
