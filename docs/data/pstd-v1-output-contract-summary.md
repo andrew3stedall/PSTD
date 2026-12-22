@@ -300,17 +300,18 @@ partial set of cells. That includes:
   region that ends on a 4-byte boundary and a 2-byte region of whole 2-byte cells,
   and a cell existence bitmap of exactly one bit per column;
 - a row-matrix block holding more than 8,176 (Unicode) or 8,180 (ANSI) bytes, rows
-  larger than such a block, or a block other than the last that does not hold as
-  many whole rows as fit or leaves 64 or more of its bytes unused, or a last block
-  that ends with part of a row;
+  larger than such a block, a block other than the last that does not hold exactly
+  as many whole rows as fit, or a last block that ends with part of a row;
 - a row matrix with rows the row index does not name, that cannot be read even
   though the row index is empty, or that is stored (a nonzero `hnidRows`) but holds
   no rows.
 
 The recipient and attachment records still read the indexed rows of a table that
 only fails the layout, block or row-count checks, unless another column is stored over
-the row id and a block check fails: no row's `dwRowID` can then show where the rows
-belong, so the table is not read at all. A message with no table subnode
+the row id and a block is too large, rows are larger than any block, or a block other
+than the last is not full: no row's `dwRowID` can then show where the rows belong, so
+the table is not read at all. A partial row at the end of the last block moves no row,
+so the rows before it are still read. A message with no table subnode
 has no row.
 
 A parsed table then has one `evidence_kind=table_cell` row per cell that the row's

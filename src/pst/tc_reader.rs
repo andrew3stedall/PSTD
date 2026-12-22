@@ -103,7 +103,9 @@ pub struct TcTable {
     /// Why the table's cells cannot be kept as evidence, though its indexed
     /// rows can be read: its columns or cell existence bitmap are not laid out
     /// as [MS-PST] 2.3.4 requires, a row-matrix block is too large or not
-    /// full, or the row index does not account for the whole row matrix.
+    /// full, the last block ends with a partial row, the row matrix cannot be
+    /// read (with an empty row index) or is stored but holds no rows, or the
+    /// row index does not account for the whole row matrix.
     /// `rows` holds only the indexed rows.
     pub structure_issue: Option<String>,
     heap: Vec<Vec<u8>>,
@@ -305,11 +307,10 @@ fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> 
         ));
     }
     let (_, full) = matrix.split_last()?;
-    // Inferred from the block size: the block, its trailer and its 64-byte
-    // alignment fill 8,192 bytes, so a full block leaves fewer than 64 of its
-    // bytes unused.
+    // A full block holds exactly as many whole rows as fit; the unused bytes
+    // after them may be stored or not.
     full.iter()
-        .position(|block| block.len() + 64 <= limit || block.len() / row_size != rows)
+        .position(|block| block.len() / row_size != rows)
         .map(|index| {
             format!(
                 "row matrix block {index} holds {} bytes, not a full block of {rows} rows",
@@ -1174,9 +1175,9 @@ mod tests {
             0x10,
             one_block_table(heap_first, &[(1, 0)], [rows[0].clone(), vec![0]].concat()),
         )]);
+        // Its structure issue is the layout's.
         let table = read_table(fixture.source(), BlockId(0x10), None).unwrap();
         assert_eq!(table.rows.len(), 1);
-        assert!(table.structure_issue.is_some());
     }
 
     #[test]
@@ -1195,6 +1196,21 @@ mod tests {
         );
         assert_eq!(
             read(0x80, vec![0]).as_deref(),
+            Some("row matrix block 0 ends with a partial row of length 1")
+        );
+        // An indexed row before the partial one is still read.
+        let fixture = Fixture::new(&[(
+            0x10,
+            one_block_table(
+                ltp_tcinfo(0x80),
+                &[(1, 0)],
+                [ltp_row(1, 1), vec![0]].concat(),
+            ),
+        )]);
+        let table = read_table(fixture.source(), BlockId(0x10), None).unwrap();
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(
+            table.structure_issue.as_deref(),
             Some("row matrix block 0 ends with a partial row of length 1")
         );
     }
@@ -1481,12 +1497,11 @@ mod tests {
             short_matrix_block(&[vec![0; 8176 / row * row], vec![0; 20]], row, 8),
             None
         );
-        // Whole rows that leave 64 or more bytes unused do not fill 8,192.
-        assert!(short_matrix_block(&[vec![0; 63 * 128], vec![0; 128]], 128, 8).is_some());
-        assert!(short_matrix_block(&[vec![0; 8112], vec![0; 128]], 128, 8).is_some());
-        assert!(short_matrix_block(&[vec![0; 8113], vec![0; 128]], 128, 8).is_none());
-        assert!(short_matrix_block(&[vec![0; 8116], vec![0; 128]], 128, 4).is_some());
-        assert!(short_matrix_block(&[vec![0; 8117], vec![0; 128]], 128, 4).is_none());
+        // A block full of whole rows is full, however many bytes they leave
+        // unused; one row fewer is not.
+        assert!(short_matrix_block(&[vec![0; 63 * 128], vec![0; 128]], 128, 8).is_none());
+        assert!(short_matrix_block(&[vec![0; 62 * 128], vec![0; 128]], 128, 8).is_some());
+        assert!(short_matrix_block(&[vec![0; 63 * 128], vec![0; 128]], 128, 4).is_none());
         // No block, the last or only one included, holds more than a block's
         // bytes, and rows larger than a block fit in none.
         assert_eq!(
