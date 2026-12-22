@@ -642,11 +642,33 @@ fn u32_at(bytes: &[u8], offset: usize) -> PstdResult<u32> {
 
 /// Load the leaf data blocks of a data tree, one buffer per block, in order.
 pub(crate) fn load_data_blocks(source: TcSource<'_>, root: BlockId) -> PstdResult<Vec<Vec<u8>>> {
+    load_data_blocks_with_totals(source, root).map(|(blocks, _)| blocks)
+}
+
+/// The leaf data blocks of a data tree, with each XBLOCK's declared total
+/// (`lcbTotal`, [MS-PST] 2.2.2.8.3.2) and the bytes its leaves hold.
+fn load_data_blocks_with_totals(
+    source: TcSource<'_>,
+    root: BlockId,
+) -> PstdResult<(Vec<Vec<u8>>, Vec<XblockTotal>)> {
     let bid_width = source.reader.bid_width()?;
-    let mut blocks = Vec::new();
+    let mut tree = DataTree::default();
     let mut seen = HashSet::new();
-    append_data_blocks(source, root, bid_width, 0, &mut seen, &mut blocks)?;
-    Ok(blocks)
+    append_data_blocks(source, root, bid_width, 0, &mut seen, &mut tree)?;
+    Ok((tree.blocks, tree.totals))
+}
+
+/// An XBLOCK's declared total and the bytes its leaf blocks hold.
+struct XblockTotal {
+    bid: BlockId,
+    declared: u64,
+    held: u64,
+}
+
+#[derive(Default)]
+struct DataTree {
+    blocks: Vec<Vec<u8>>,
+    totals: Vec<XblockTotal>,
 }
 
 fn append_data_blocks(
@@ -655,7 +677,7 @@ fn append_data_blocks(
     bid_width: usize,
     depth: usize,
     seen: &mut HashSet<BlockId>,
-    blocks: &mut Vec<Vec<u8>>,
+    tree: &mut DataTree,
 ) -> PstdResult<()> {
     if depth > source.limits.max_subnode_depth || !seen.insert(bid) {
         return Err(parse_error(format!(
@@ -665,13 +687,13 @@ fn append_data_blocks(
     }
     let payload = payload_for_read(source.reader, source.bbt, bid, source.limits)?;
     if bid.0 & BID_INTERNAL_MASK == 0 {
-        blocks.push(match payload {
+        tree.blocks.push(match payload {
             Cow::Owned(block) => block.bytes,
             Cow::Borrowed(block) => block.bytes.clone(),
         });
         return Ok(());
     }
-    append_children(source, &payload, bid_width, depth, seen, blocks)
+    append_children(source, &payload, bid_width, depth, seen, tree)
 }
 
 /// The PC probe already verified the root and identified an internal BID.
@@ -680,7 +702,7 @@ pub(super) fn load_tree_children(
     source: TcSource<'_>,
     root: &PayloadBlock,
 ) -> PstdResult<Vec<Vec<u8>>> {
-    let mut blocks = Vec::new();
+    let mut tree = DataTree::default();
     let mut seen = HashSet::from([root.block_id]);
     append_children(
         source,
@@ -688,9 +710,9 @@ pub(super) fn load_tree_children(
         source.reader.bid_width()?,
         0,
         &mut seen,
-        &mut blocks,
+        &mut tree,
     )?;
-    Ok(blocks)
+    Ok(tree.blocks)
 }
 
 fn append_children(
@@ -699,7 +721,7 @@ fn append_children(
     bid_width: usize,
     depth: usize,
     seen: &mut HashSet<BlockId>,
-    blocks: &mut Vec<Vec<u8>>,
+    tree: &mut DataTree,
 ) -> PstdResult<()> {
     let bid = payload.block_id;
     let bytes = &payload.bytes;
@@ -713,14 +735,24 @@ fn append_children(
     let children = bytes
         .get(XBLOCK_HEADER_BYTES..XBLOCK_HEADER_BYTES + count * bid_width)
         .ok_or_else(|| parse_error("table data tree child array is truncated"))?;
+    let leaves_before = tree.blocks.len();
     for child in children.chunks_exact(bid_width) {
         let child = if bid_width == 4 {
             u64::from(u32::from_le_bytes([child[0], child[1], child[2], child[3]]))
         } else {
             u64::from_le_bytes(child.try_into().expect("8-byte chunk"))
         };
-        append_data_blocks(source, BlockId(child), bid_width, depth + 1, seen, blocks)?;
+        append_data_blocks(source, BlockId(child), bid_width, depth + 1, seen, tree)?;
     }
+    let held = tree.blocks[leaves_before..]
+        .iter()
+        .map(|block| block.len() as u64)
+        .sum();
+    tree.totals.push(XblockTotal {
+        bid,
+        declared: u64::from(u32_at(bytes, 4)?),
+        held,
+    });
     Ok(())
 }
 
@@ -837,19 +869,18 @@ fn load_row_matrix(
             find_subnode_entry(root, rows_hnid, source.reader, source.bbt, source.limits)
         })
         .ok_or_else(|| parse_error(format!("table row subnode 0x{rows_hnid:x} not found")))?;
-    let blocks = load_data_blocks(source, data_bid)?;
-    let mut total_issue = None;
-    if data_bid.0 & BID_INTERNAL_MASK != 0 {
-        // Loading the blocks has already read and checked this XBLOCK.
-        let root = payload_for_read(source.reader, source.bbt, data_bid, source.limits)?;
-        let declared = u64::from(u32_at(&root.bytes, 4)?);
-        let held: u64 = blocks.iter().map(|block| block.len() as u64).sum();
-        if declared != held {
-            total_issue = Some(format!(
-                "row matrix data tree declares {declared} bytes but its blocks hold {held}"
-            ));
-        }
-    }
+    let (blocks, totals) = load_data_blocks_with_totals(source, data_bid)?;
+    // Every XBLOCK, the root and any under an XXBLOCK, declares the bytes
+    // its leaves hold.
+    let total_issue = totals
+        .iter()
+        .find(|total| total.declared != total.held)
+        .map(|total| {
+            format!(
+                "row matrix XBLOCK 0x{:x} declares {} bytes but its blocks hold {}",
+                total.bid.0, total.declared, total.held
+            )
+        });
     Ok((blocks, total_issue))
 }
 
@@ -1317,7 +1348,35 @@ mod tests {
             read(480 * 17),
             (
                 481,
-                Some("row matrix data tree declares 8160 bytes but its blocks hold 8177".into())
+                Some("row matrix XBLOCK 0x32 declares 8160 bytes but its blocks hold 8177".into())
+            )
+        );
+
+        // Under an XXBLOCK whose own total is right, each XBLOCK's must be
+        // too.
+        let read = |second_total: usize| {
+            let rows: Vec<u8> = (0..480).flat_map(|row| ltp_row(row + 1, 1)).collect();
+            let index: Vec<(u32, u32)> = (0..481).map(|row| (row + 1, row)).collect();
+            let mut root = xblock(&[0x32, 0x36], 481 * 17);
+            root[1] = 2;
+            let fixture = Fixture::new(&[
+                (0x10, one_block_table(ltp_tcinfo(0x7f), &index, vec![0])),
+                (0x22, sl_leaf(&[(0x7f, 0x3a)])),
+                (0x3a, root),
+                (0x32, xblock(&[0x30], 480 * 17)),
+                (0x36, xblock(&[0x34], second_total)),
+                (0x30, rows),
+                (0x34, ltp_row(481, 1)),
+            ]);
+            let table = read_table(fixture.source(), BlockId(0x10), Some(BlockId(0x22))).unwrap();
+            (table.rows.len(), table.structure_issue)
+        };
+        assert_eq!(read(17), (481, None));
+        assert_eq!(
+            read(0),
+            (
+                481,
+                Some("row matrix XBLOCK 0x36 declares 0 bytes but its blocks hold 17".into())
             )
         );
     }
