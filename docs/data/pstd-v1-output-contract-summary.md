@@ -166,20 +166,23 @@ absent when the message has no such identity. The classification is one of:
 | `native_exchange_address_only` | an `EX` native address, or an Address Book EntryID ([MS-OXCDATA] 2.2.5.2) X.500 DN, and no SMTP address in the PST: the Exchange directory holds it |
 | `native_address_only` | a native address of another or no stated type |
 | `external_directory_enrichment_required` | only an EntryID from another address-book provider |
-| `unresolved` | a named or referenced identity with no readable address, including a contact or personal distribution list EntryID ([MS-OXCDATA] 2.2.5.3: zero flags, version 3, type 4 or 5) |
+| `unresolved` | a named or referenced identity with no readable address, including a contact or personal distribution list EntryID ([MS-OXCDATA] 2.2.5.3 and 2.2.5.4: zero flags, version 3, a contact (type 4, index 0 to 5) or list (type 5, index 0xFF), and the contained EntryID's length, allowing Outlook's 3 unused bytes) |
 
 The evidence names the properties used, joined by `+`; an EntryID is named with
 its kind (`:one_off`, `:address_book`, `:contact`, `:unsupported_provider`,
 `:malformed` or `:unreadable`). A lower-precedence source naming a different SMTP
 address (the local part compared as stored, the domain in any case) is listed after
 `; conflicting=`; a message's stored SMTP address, native address or address type
-property that gives no value because a cell cannot be read or its stored Unicode
-bytes are not valid UTF-16, after `; unreadable=`. An 8-bit twin gives the value
-when the Unicode one cannot.
+property that gives no value because a cell cannot be read, its stored Unicode
+bytes are not valid UTF-16 or its stored 8-bit bytes do not decode exactly in the
+message's code page, after `; unreadable=`, with an EntryID that cannot be read
+when another source is the evidence. An 8-bit twin gives the value when the
+Unicode one cannot or is blank.
 An EntryID whose bytes do not match its provider's layout, including one-off
 reserved flag bits or 8-bit strings that do not decode exactly in the code page,
 is malformed and resolves nothing. The RFC 822 profiles write the resolved SMTP
-sender in `From`, falling back to the stored address. The MSG profile writes a
+sender in `From`, falling back to the stored and then the raw address, skipping any
+that is not a usable header value. The MSG profile writes a
 recipient's `PidTagAddressType` and `PidTagEmailAddress` as the stored pair (or
 `SMTP` with the SMTP address when no native address exists; a stored type with no
 stored address is not written) and the resolved address as `PidTagSmtpAddress`. A message whose recipient address or address-type

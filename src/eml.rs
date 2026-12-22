@@ -4,7 +4,7 @@ use chrono::{DateTime, FixedOffset, Utc};
 
 use crate::output::headers::{
     clean_header_value, encode_display_name, encode_mime_parameter, encode_unstructured_value,
-    normalize_content_id,
+    normalize_content_id, sender_header_address,
 };
 use crate::output::metadata::{AttachmentRecord, MessageRecord, RecipientRecord};
 use crate::pst::attachments::{AttachmentPayload, ATTACH_METHOD_EMBEDDED_MESSAGE};
@@ -35,12 +35,7 @@ fn render_inline(
     attachments: &[&AttachmentPayload],
 ) -> Option<Vec<u8>> {
     let subject = clean_header(message.subject.as_deref()?)?;
-    let sender_address = message
-        .sender_smtp_address
-        .as_deref()
-        .or(message.sender_email.as_deref())
-        .or(message.sender_raw_address.as_deref())
-        .and_then(clean_header)?;
+    let sender_address = sender_header_address(message)?;
     let sender_name = message.sender_name.as_deref().and_then(clean_header);
     let from = format_address(sender_name.as_deref(), &sender_address);
     let to = recipient_header(recipients, "to");

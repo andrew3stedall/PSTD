@@ -23,8 +23,8 @@
 //! - `unresolved`: the identity is named or referenced, but no address is
 //!   readable.
 
-use crate::pst::mapi::{decode_string8_exact, decode_string8_with_status, MapiValue};
-use crate::pst::property_context::{PropertyContext, PropertyValue, UNRESOLVED_REFERENCE_STATUS};
+use crate::pst::mapi::{decode_string8_exact, MapiValue};
+use crate::pst::property_context::{PropertyContext, UNRESOLVED_REFERENCE_STATUS};
 
 pub const SMTP_STORED_DIRECTLY: &str = "smtp_stored_directly";
 pub const SMTP_DERIVED_FROM_ENTRYID: &str = "smtp_derived_from_entryid";
@@ -115,13 +115,24 @@ pub fn parse_entry_id(raw: &[u8], charset: Option<&str>) -> ParsedEntryId {
         // UID is never all zero, and provider data follows it.
         ParsedEntryId::Malformed
     } else if provider == CONTACT_PROVIDER {
-        // [MS-OXCDATA] 2.2.5.3: zero flags, version 3, and a contact (4) or
-        // personal distribution list (5).
+        // [MS-OXCDATA] 2.2.5.3 and 2.2.5.4: zero flags, version 3, a contact
+        // (4) with an email or fax index 0 to 5, or a personal distribution
+        // list (5) with index 0xFF, then the contained object's EntryID,
+        // which Outlook may follow with 3 unused bytes.
         let word = |at: usize| {
             raw.get(at..at + 4)
                 .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("4")))
         };
-        if flags == [0; 4] && word(20) == Some(3) && matches!(word(24), Some(4 | 5)) {
+        let typed = matches!(
+            (word(24), word(28)),
+            (Some(4), Some(0..=5)) | (Some(5), Some(0xff))
+        );
+        let sized = word(32)
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|count| *count > 0)
+            .and_then(|count| count.checked_add(36))
+            .is_some_and(|end| raw.len() == end || raw.len() == end + 3);
+        if flags == [0; 4] && word(20) == Some(3) && typed && sized {
             ParsedEntryId::Contact
         } else {
             ParsedEntryId::Malformed
@@ -283,9 +294,6 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
         }
         None => {}
     }
-    if !sources.unreadable.is_empty() {
-        notes.push(format!("unreadable={}", sources.unreadable.join(",")));
-    }
     // The EntryID is evidence whenever it supplies the native address.
     let entry_source = entry_native.as_ref().and_then(|_| {
         let (entry_id, name) = sources.entry_id.as_ref()?;
@@ -301,6 +309,16 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
         }
         for note in &notes {
             evidence.push_str(&format!("; {note}"));
+        }
+        // An EntryID that cannot be read is noted unless it is the evidence.
+        let mut unreadable = sources.unreadable.clone();
+        if let Some((ParsedEntryId::Unreadable, name)) = &sources.entry_id {
+            if !evidence.contains(&format!("{name}:unreadable")) {
+                unreadable.push(name);
+            }
+        }
+        if !unreadable.is_empty() {
+            evidence.push_str(&format!("; unreadable={}", unreadable.join(",")));
         }
         Some(AddressResolution {
             smtp_address,
@@ -522,17 +540,22 @@ pub fn resolve_message_identity(
             })
             .map(|parsed| (parsed, name))
     };
-    // A property that gave no value is unreadable when a cell cannot be read
-    // or its stored Unicode bytes are not UTF-16.
+    // A property that gave no value is unreadable when a cell cannot be read,
+    // its stored Unicode bytes are not UTF-16, or its stored 8-bit bytes do
+    // not decode exactly.
     let unusable = |(id, _): (u16, &'static str)| {
         let base = u32::from(id) << 16;
         let unicode = properties.value(base | PT_UNICODE);
-        [unicode, properties.value(base | PT_STRING8)]
+        let string8 = properties.value(base | PT_STRING8);
+        [unicode, string8]
             .iter()
             .flatten()
             .any(|value| value.status == UNRESOLVED_REFERENCE_STATUS)
             || unicode
                 .is_some_and(|value| value.decoded.is_none() && strict_utf16(&value.raw).is_none())
+            || string8.is_some_and(|value| {
+                value.decoded.is_none() && exact_string8(&value.raw, charset).is_none()
+            })
     };
     let smtp_address = string(identity.smtp_address);
     let email_address = string(identity.email_address);
@@ -548,7 +571,8 @@ pub fn resolve_message_identity(
         }
     }
     resolve(&IdentitySources {
-        named: context_string(properties, identity.name, charset).is_some(),
+        named: context_string(properties, identity.name, charset).is_some()
+            || unusable((identity.name, "")),
         address_type_unreadable: address_type.is_none() && unusable(identity.address_type),
         smtp_address,
         email_address,
@@ -558,34 +582,31 @@ pub fn resolve_message_identity(
     })
 }
 
-/// A string property, Unicode first: its decoded value when the context has
-/// one, else its stored bytes. Empty, unreadable or odd-length Unicode values
-/// are absent.
+/// A string property: the first of its Unicode value and its 8-bit twin that
+/// can be read and is not blank. A value the context decoded is used as
+/// decoded; stored bytes must be whole UTF-16, or decode exactly in the
+/// message's code page. Unreadable cells give no value.
 fn context_string(properties: &PropertyContext, id: u16, charset: Option<&str>) -> Option<String> {
     let base = u32::from(id) << 16;
-    let readable = |tag| {
-        properties
-            .value(tag)
-            .filter(|value| value.status != UNRESOLVED_REFERENCE_STATUS)
-    };
-    let decoded = |value: &PropertyValue| match &value.decoded {
-        Some(MapiValue::String(text)) => Some(text.clone()),
-        _ => None,
-    };
-    let text = if let Some(value) = readable(base | PT_UNICODE) {
-        match decoded(value).or_else(|| strict_utf16(&value.raw)) {
-            Some(text) => text,
-            // Bytes that are not UTF-16 give no value; an 8-bit twin may.
-            None => {
-                let value = readable(base | PT_STRING8)?;
-                decoded(value).unwrap_or_else(|| decode_string8_with_status(&value.raw, charset).0)
-            }
+    let read = |kind: u32| {
+        let value = properties
+            .value(base | kind)
+            .filter(|value| value.status != UNRESOLVED_REFERENCE_STATUS)?;
+        match &value.decoded {
+            Some(MapiValue::String(text)) => Some(text.clone()),
+            _ if kind == PT_UNICODE => strict_utf16(&value.raw),
+            _ => exact_string8(&value.raw, charset),
         }
-    } else {
-        let value = readable(base | PT_STRING8)?;
-        decoded(value).unwrap_or_else(|| decode_string8_with_status(&value.raw, charset).0)
     };
-    clean(text)
+    read(PT_UNICODE)
+        .and_then(clean)
+        .or_else(|| read(PT_STRING8).and_then(clean))
+}
+
+/// Stored 8-bit bytes decoded exactly in the message's code page, or none.
+fn exact_string8(raw: &[u8], charset: Option<&str>) -> Option<String> {
+    let (text, had_errors) = decode_string8_exact(raw, charset);
+    (!had_errors).then_some(text)
 }
 
 /// Stored UTF-16LE up to its first NUL, or none when the bytes are not whole,
@@ -613,6 +634,7 @@ pub fn clean(value: String) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pst::property_context::PropertyValue;
 
     fn utf16z(value: &str) -> Vec<u8> {
         value
@@ -918,11 +940,16 @@ mod tests {
 
     #[test]
     fn a_contact_entry_id_is_not_a_directory() {
-        let mut raw = vec![0; 4];
-        raw.extend(CONTACT_PROVIDER);
-        for word in [3u32, 4, 0, 0] {
-            raw.extend(word.to_le_bytes());
-        }
+        let contact = |kind: u32, index: u32, count: u32, bytes: usize| {
+            let mut raw = vec![0; 4];
+            raw.extend(CONTACT_PROVIDER);
+            for word in [3u32, kind, index, count] {
+                raw.extend(word.to_le_bytes());
+            }
+            raw.extend(vec![1; bytes]);
+            raw
+        };
+        let raw = contact(4, 0, 4, 4);
         let mut identity = sources();
         identity.entry_id = Some((parse_entry_id(&raw, None), "PidTagEntryId"));
         assert_eq!(
@@ -938,6 +965,26 @@ mod tests {
                 ParsedEntryId::Malformed,
                 "byte {at}"
             );
+        }
+        // [MS-OXCDATA] 2.2.5.3 and 2.2.5.4: a contact's index is 0 to 5, a
+        // distribution list's 0xFF, and the contained EntryID fills the
+        // rest, with up to 3 unused bytes Outlook may leave.
+        for good in [
+            contact(4, 5, 4, 4),
+            contact(5, 0xff, 4, 4),
+            contact(4, 0, 4, 7),
+        ] {
+            assert_eq!(parse_entry_id(&good, None), ParsedEntryId::Contact);
+        }
+        for bad in [
+            contact(4, 6, 4, 4),
+            contact(5, 0, 4, 4),
+            contact(4, 0, 0, 0),
+            contact(4, 0, 4, 3),
+            contact(4, 0, 4, 5),
+            contact(4, 0, 4, 0)[..32].to_vec(),
+        ] {
+            assert_eq!(parse_entry_id(&bad, None), ParsedEntryId::Malformed);
         }
     }
 
@@ -1211,6 +1258,110 @@ mod tests {
                 NATIVE_ADDRESS_ONLY,
                 "PidTagSenderEmailAddress; unreadable=PidTagSenderAddressType"
             )
+        );
+        // Another provider's EntryID needs no type, so an unreadable type
+        // leaves it as it is.
+        let mut other = vec![0; 4];
+        other.extend([7; 16]);
+        other.extend([1, 2, 3]);
+        let properties = context(vec![
+            property(
+                0x0c19_0102,
+                other.clone(),
+                Some(MapiValue::Binary(other)),
+                "decoded",
+            ),
+            property(0x0c1e_001f, Vec::new(), None, UNRESOLVED_REFERENCE_STATUS),
+        ]);
+        let resolved = resolve_message_identity(&properties, SENDER, None).unwrap();
+        assert_eq!(
+            (resolved.status, resolved.evidence.as_str()),
+            (
+                EXTERNAL_DIRECTORY_ENRICHMENT_REQUIRED,
+                "PidTagSenderEntryId:unsupported_provider; unreadable=PidTagSenderAddressType"
+            )
+        );
+        // An unreadable EntryID is noted beside the address that wins.
+        let properties = context(vec![
+            property(
+                0x5d01_001f,
+                Vec::new(),
+                Some(MapiValue::String("ann@example.test".into())),
+                "decoded",
+            ),
+            property(0x0c19_0102, Vec::new(), None, UNRESOLVED_REFERENCE_STATUS),
+        ]);
+        assert_eq!(
+            resolve_message_identity(&properties, SENDER, None)
+                .unwrap()
+                .evidence,
+            "PidTagSenderSmtpAddress; unreadable=PidTagSenderEntryId"
+        );
+    }
+
+    #[test]
+    fn stored_8_bit_strings_decode_exactly_or_not_at_all() {
+        let context = |values: Vec<PropertyValue>| {
+            PropertyContext::from_values(
+                values.into_iter().map(|value| (value.tag, value)).collect(),
+            )
+        };
+        // Bytes that are not UTF-8 in a UTF-8 message give no value, and are
+        // unreadable.
+        let properties = context(vec![
+            property(
+                0x5d01_001e,
+                vec![0x61, 0xff, 0x62],
+                None,
+                "identity_evidence",
+            ),
+            property(
+                0x0c1f_001f,
+                Vec::new(),
+                Some(MapiValue::String("/O=ORG/CN=ANN".into())),
+                "decoded",
+            ),
+        ]);
+        let resolved = resolve_message_identity(&properties, SENDER, Some("utf-8")).unwrap();
+        assert_eq!(resolved.smtp_address, None);
+        assert_eq!(
+            resolved.evidence,
+            "PidTagSenderEmailAddress; unreadable=PidTagSenderSmtpAddress"
+        );
+        // A blank Unicode value does not hide a readable 8-bit twin.
+        let properties = context(vec![
+            property(
+                0x5d01_001f,
+                Vec::new(),
+                Some(MapiValue::String("  ".into())),
+                "decoded",
+            ),
+            property(
+                0x5d01_001e,
+                b"ann@example.test".to_vec(),
+                None,
+                "identity_evidence",
+            ),
+        ]);
+        assert_eq!(
+            resolve_message_identity(&properties, SENDER, Some("utf-8"))
+                .unwrap()
+                .smtp_address
+                .as_deref(),
+            Some("ann@example.test")
+        );
+        // A name that cannot be read still makes the identity present.
+        let properties = context(vec![property(
+            0x0c1a_001f,
+            Vec::new(),
+            None,
+            UNRESOLVED_REFERENCE_STATUS,
+        )]);
+        assert_eq!(
+            resolve_message_identity(&properties, SENDER, None)
+                .unwrap()
+                .status,
+            UNRESOLVED
         );
     }
 }

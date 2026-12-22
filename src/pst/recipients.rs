@@ -50,6 +50,8 @@ fn recipient_record(
             ParsedEntryId::Malformed | ParsedEntryId::Unreadable
         )
     };
+    // A PidTagEntryId that cannot be read is noted when another stands in.
+    let entry_id_unreadable = matches!(row.entry_id, Some(ParsedEntryId::Unreadable));
     let entry_id = match (row.entry_id, row.recipient_entry_id) {
         (Some(entry_id), _) if usable(&entry_id) => Some((entry_id, "PidTagEntryId")),
         (entry_id, Some(recipient)) if usable(&recipient) || entry_id.is_none() => {
@@ -57,6 +59,7 @@ fn recipient_record(
         }
         (entry_id, _) => entry_id.map(|entry_id| (entry_id, "PidTagEntryId")),
     };
+    let entry_id_source = entry_id.as_ref().map(|(_, name)| *name);
     let resolution = resolve(&IdentitySources {
         named: row.display_name.is_some(),
         smtp_address: row.smtp_address.map(|value| (value, "PidTagSmtpAddress")),
@@ -71,7 +74,10 @@ fn recipient_record(
         entry_id,
         // An unreadable recipient cell drops the row before this point.
         address_type_unreadable: false,
-        unreadable: Vec::new(),
+        unreadable: match &entry_id_source {
+            Some(name) if entry_id_unreadable && *name != "PidTagEntryId" => vec!["PidTagEntryId"],
+            _ => Vec::new(),
+        },
     });
     let (smtp_address, resolution_status, resolution_evidence, named) = match resolution {
         Some(resolution) => (
@@ -287,6 +293,16 @@ mod tests {
             })
             .4,
             "PidTagRecipientEntryId:address_book"
+        );
+        // An unreadable one stays in the evidence when another stands in.
+        assert_eq!(
+            record(RowSources {
+                entry_id: Some(ParsedEntryId::Unreadable),
+                recipient_entry_id: Some(address_book()),
+                ..named()
+            })
+            .4,
+            "PidTagRecipientEntryId:address_book; unreadable=PidTagEntryId"
         );
         assert_eq!(
             record(RowSources {
