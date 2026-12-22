@@ -20,6 +20,7 @@ sender is no longer written as an X.500 DN when the PST stores its SMTP address.
 When only an EntryID names an identity's native address, the record keeps it, unless
 a stored address type contradicts it. MAPI's `Unknown` SMTP placeholder is not an
 address.
+
 ## Deleted Items from the store, and reconciled folder counts (#604)
 
 Deleted Items is now the folder the message store names as its wastebasket, checked

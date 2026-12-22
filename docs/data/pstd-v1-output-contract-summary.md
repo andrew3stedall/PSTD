@@ -173,7 +173,9 @@ its kind (`:one_off`, `:address_book`, `:contact`, `:unsupported_provider`,
 `:malformed` or `:unreadable`). A lower-precedence source naming a different SMTP
 address (the local part compared as stored, the domain in any case) is listed after
 `; conflicting=`; a message's stored SMTP address, native address or address type
-property whose cell cannot be read, with no readable twin, after `; unreadable=`.
+property that gives no value because a cell cannot be read or its stored Unicode
+bytes are not valid UTF-16, after `; unreadable=`. An 8-bit twin gives the value
+when the Unicode one cannot.
 An EntryID whose bytes do not match its provider's layout, including one-off
 reserved flag bits or 8-bit strings that do not decode exactly in the code page,
 is malformed and resolves nothing. The RFC 822 profiles write the resolved SMTP

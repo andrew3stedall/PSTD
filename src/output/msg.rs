@@ -1211,6 +1211,15 @@ mod tests {
         // A native address of no stated type is not labelled.
         let untyped = recipient(Some(smtp), None, None);
         assert_eq!(recipient_address_properties(&untyped), [(0x3003, smtp)]);
+        // A stored type with no stored address is not written.
+        assert_eq!(
+            recipient_address_properties(&recipient(None, Some("EX"), None)),
+            []
+        );
+        assert_eq!(
+            recipient_address_properties(&recipient(None, Some("EX"), Some(smtp))),
+            [(0x3002, "SMTP"), (0x3003, smtp), (0x39FE, smtp)]
+        );
     }
 
     #[test]

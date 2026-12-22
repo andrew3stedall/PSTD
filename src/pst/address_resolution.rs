@@ -23,9 +23,7 @@
 //! - `unresolved`: the identity is named or referenced, but no address is
 //!   readable.
 
-use crate::pst::mapi::{
-    decode_string8_exact, decode_string8_with_status, utf16le_lossy, MapiValue,
-};
+use crate::pst::mapi::{decode_string8_exact, decode_string8_with_status, MapiValue};
 use crate::pst::property_context::{PropertyContext, PropertyValue, UNRESOLVED_REFERENCE_STATUS};
 
 pub const SMTP_STORED_DIRECTLY: &str = "smtp_stored_directly";
@@ -372,8 +370,13 @@ pub fn resolve(sources: &IdentitySources) -> Option<AddressResolution> {
     }
     if let Some((entry_id, name)) = &sources.entry_id {
         let evidence = format!("{name}:{}", entry_id.evidence_kind());
-        // An EntryID the stored type contradicts, or may, establishes nothing.
-        if type_conflict || sources.address_type_unreadable {
+        // An EntryID naming a type the stored type contradicts, or may,
+        // establishes nothing.
+        let typed_entry = matches!(
+            entry_id,
+            ParsedEntryId::AddressBook { .. } | ParsedEntryId::OneOff { .. }
+        );
+        if typed_entry && (type_conflict || sources.address_type_unreadable) {
             return native(UNRESOLVED, evidence);
         }
         return match entry_id {
@@ -519,15 +522,17 @@ pub fn resolve_message_identity(
             })
             .map(|parsed| (parsed, name))
     };
-    // A property is unreadable when it is stored but its cell cannot be read
-    // and no twin gives a value.
+    // A property that gave no value is unreadable when a cell cannot be read
+    // or its stored Unicode bytes are not UTF-16.
     let unusable = |(id, _): (u16, &'static str)| {
         let base = u32::from(id) << 16;
-        [base | PT_UNICODE, base | PT_STRING8].iter().any(|tag| {
-            properties
-                .value(*tag)
-                .is_some_and(|value| value.status == UNRESOLVED_REFERENCE_STATUS)
-        })
+        let unicode = properties.value(base | PT_UNICODE);
+        [unicode, properties.value(base | PT_STRING8)]
+            .iter()
+            .flatten()
+            .any(|value| value.status == UNRESOLVED_REFERENCE_STATUS)
+            || unicode
+                .is_some_and(|value| value.decoded.is_none() && strict_utf16(&value.raw).is_none())
     };
     let smtp_address = string(identity.smtp_address);
     let email_address = string(identity.email_address);
@@ -568,21 +573,35 @@ fn context_string(properties: &PropertyContext, id: u16, charset: Option<&str>) 
         _ => None,
     };
     let text = if let Some(value) = readable(base | PT_UNICODE) {
-        match decoded(value) {
+        match decoded(value).or_else(|| strict_utf16(&value.raw)) {
             Some(text) => text,
-            // Bytes that are not whole characters give no value; an 8-bit
-            // twin may still.
-            None if !value.raw.len().is_multiple_of(2) => {
+            // Bytes that are not UTF-16 give no value; an 8-bit twin may.
+            None => {
                 let value = readable(base | PT_STRING8)?;
                 decoded(value).unwrap_or_else(|| decode_string8_with_status(&value.raw, charset).0)
             }
-            None => utf16le_lossy(&value.raw, true),
         }
     } else {
         let value = readable(base | PT_STRING8)?;
         decoded(value).unwrap_or_else(|| decode_string8_with_status(&value.raw, charset).0)
     };
     clean(text)
+}
+
+/// Stored UTF-16LE up to its first NUL, or none when the bytes are not whole,
+/// valid UTF-16.
+fn strict_utf16(raw: &[u8]) -> Option<String> {
+    if !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    String::from_utf16(&units).ok()
 }
 
 /// Trim terminators and surrounding space; an empty value is absent.
@@ -1120,6 +1139,53 @@ mod tests {
                 .evidence,
             "PidTagSenderSmtpAddress; unreadable=PidTagSenderEmailAddress"
         );
+        // Raw Unicode SMTP bytes that are not UTF-16 give no address: an
+        // 8-bit twin is used, else the property is unreadable.
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let mut surrogate = utf16("ann@ex");
+        surrogate.extend(0xd800u16.to_le_bytes());
+        for broken in [vec![0x61, 0x00, 0x62], surrogate] {
+            let stored = |twin: bool| {
+                let mut values = vec![
+                    property(0x5d01_001f, broken.clone(), None, "selected"),
+                    property(
+                        0x0c1f_001f,
+                        Vec::new(),
+                        Some(MapiValue::String("/O=ORG/CN=ANN".into())),
+                        "decoded",
+                    ),
+                    property(
+                        0x0c1e_001f,
+                        Vec::new(),
+                        Some(MapiValue::String("EX".into())),
+                        "decoded",
+                    ),
+                ];
+                if twin {
+                    values.push(property(
+                        0x5d01_001e,
+                        b"ann@example.test".to_vec(),
+                        None,
+                        "selected",
+                    ));
+                }
+                resolve_message_identity(&context(values), SENDER, None).unwrap()
+            };
+            let resolved = stored(false);
+            assert_eq!(
+                (resolved.smtp_address, resolved.status, resolved.evidence.as_str()),
+                (
+                    None,
+                    NATIVE_EXCHANGE_ADDRESS_ONLY,
+                    "PidTagSenderEmailAddress+PidTagSenderAddressType; unreadable=PidTagSenderSmtpAddress"
+                )
+            );
+            assert_eq!(
+                stored(true).smtp_address.as_deref(),
+                Some("ann@example.test")
+            );
+        }
         // A stored address beside an Address Book EntryID is not taken as an
         // Exchange one when its type cannot be read.
         let book = address_book("/O=ORG/CN=ANN");
