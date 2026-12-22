@@ -351,7 +351,7 @@ reminder delta. A series without a rule, for any of these reasons other than
 `; first_occurrence_deleted` in `recurrence_status`, and the iCalendar profile
 writes no `VEVENT` for it, since its start is no longer an occurrence. When the
 pattern itself gives no rule, the appointment's start is taken to be the series'
-start, as Outlook writes it. `event_count` counts `BEGIN:VEVENT` lines.
+start, as Outlook writes it.
 A time-zone struct needs UTC offsets under 24 hours, its repeated years to agree,
 and transitions at a whole minute. A transition at 23:59:59.999, which some Windows
 zones use, is valid but has no whole-minute rule, so its series gets no rule and
@@ -375,7 +375,7 @@ replaces the instance, and its `X-PSTD-DERIVED` names `TRIGGER` when it has one.
 An event has a `DTEND` only when it has a start and its end is after it (RFC 5545
 3.6.1), and one without a start has no `VALARM`. The profile's
 `calendar-profile-status.json` gives `record_count`, `event_count` (every
-`VEVENT` written) and `recurrence_status_counts`, the records by the leading part
+`BEGIN:VEVENT` line written) and `recurrence_status_counts`, the records by the leading part
 of their `recurrence_status`. Lines are folded at 75 octets. Meeting requests,
 responses and cancellations, attendees, and linking schedule messages to their
 series are not yet decoded, and all-day events are written as date-times, not
