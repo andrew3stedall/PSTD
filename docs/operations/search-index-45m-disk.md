@@ -131,6 +131,53 @@ one per volume, with no preload and an 8 GiB container limit, load generator inc
 * In business hours a month, the node costs $66. With volume and stage that is $208 with 10,000 IOPS and
   $338 with 30,000, against $309 for HIGHMEM_X64_S with 10,000 IOPS and the preload.
 
+## Storage only with fewer reads (#722)
+
+On 22 December 2026 [the plan's](search-index-fewer-reads-plan.md) three options ran on the same two CPU_X64_S
+nodes, volumes and 8 GiB container limit as above, with the same searches:
+
+* **A**: parts of about 40,000 messages (`build --part-text-mib 384`), so 1,125 parts instead of about 9,000.
+* **B**: A, and `serve --preload-mib 1600`, which loads the 1.4 GiB `PairRows`.
+* **C**: A, and pair packs (`mail-index pairs`), with nothing preloaded.
+
+**C meets the target on the 10,000 IOPS volume: 50 searches/s, all within one second.** A and B need the faster one.
+Cells give p50 / slowest ms, then searches over 1 s.
+
+| 10,000 IOPS | Before | A | B | C |
+|---|---:|---:|---:|---:|
+| 1/s for 55 s | 31 / 5,488; 3 of 49 | 23 / 401; 0 | 21 / 221; 0 | 23 / 406; 0 |
+| 5/s for 120 s | 29 / 11,318; 51 of 541 | 13 / 739; 0 | 13 / 733; 0 | 13 / 737; 0 |
+| 10/s for 120 s | 871 / 85,655; 566 of 1,189 | 11 / 629; 0 | 11 / 630; 0 | 11 / 634; 0 |
+| 25/s for 60 s | 24,207 / 138,201; 1,364 of 1,501 | 14 / 3,060; 33 | 11 / 502; 0 | 11 / 500; 0 |
+| 50/s for 60 s | 106,233 / 287,815; 2,907 of 3,018 | 12,467 / 45,651; 2,528 | 298 / 26,489; 820 | **10 / 866; 0** |
+
+| 30,000 IOPS | Before | A | B | C |
+|---|---:|---:|---:|---:|
+| 1/s for 55 s | 25 / 931; 0 of 49 | 23 / 406; 0 | 21 / 274; 0 | 23 / 417; 0 |
+| 5/s for 120 s | 18 / 723; 0 of 541 | 13 / 742; 0 | 13 / 747; 0 | 13 / 743; 0 |
+| 10/s for 120 s | 18 / 1,496; 8 of 1,189 | 11 / 631; 0 | 11 / 634; 0 | 11 / 636; 0 |
+| 25/s for 60 s | 169 / 11,218; 280 of 1,501 | 11 / 504; 0 | 11 / 520; 0 | 11 / 501; 0 |
+| 50/s for 60 s | 14,535 / 73,842; 2,462 of 3,018 | 11 / 922; 0 | 11 / 893; 0 | 10 / 866; 0 |
+
+| Reads per search, 30,000 IOPS | Before | A | B | C |
+|---|---:|---:|---:|---:|
+| 1/s | 2,193 | 664 | 473 | 319 |
+| 50/s | 1,160 | 303 | 239 | 101 |
+
+* **C reads about 5,000 times a second at 50/s**, half of what the smaller volume gives.
+* With C, a faster volume makes no difference. The slowest searches are ordered phrases early in a run, with
+  thousands of reads one after another. In the second half of the 50/s runs, none took over 128 ms.
+* **The slowest search leaves little room**: 866 ms, measured without network time.
+* No run returned a wrong answer. On the overloaded volume, A and B were slow at 50/s but no search failed.
+* The service used up to 3.5 GB of memory itself. The rest of the 8 GiB was page cache and the load generator.
+* Runs went C, B, A in one container, each from an evicted page cache. Each cell is a single run.
+* The new index gives the same hits as the old one (`218e5580…`), with and without pair packs. It is 195 GB, and
+  pair packs add 16.8 GB. On HIGHMEM_X64_M the build took 19 minutes and the pair packs 23 seconds.
+* The first copy to a volume took 9.3 minutes.
+
+In business hours a month C costs **$208** (node $66, volume and stage $142), against $309 for HIGHMEM_X64_S with its
+preload. The volume is billed all the time, so stopping the node when idle saves only part of the $66.
+
 ## What limited the first runs
 
 `fio` reached the full 30,000 IOPS and 1,270 to 1,330 MB/s on a 6 vCPU node, so the volume was the
@@ -152,7 +199,8 @@ so its CPU counts against the node and network time is not included.
 `serve` ran with `--read-budget-mib 1024` and the listed `--preload-mib`. A Snowflake task would have
 suspended the pools at a fixed time. It was tested first and not needed. Services, volumes, pools,
 the stage and the task were dropped afterwards. For #707 the index was built again, with the same digests,
-and stays in stage `INDEX_LARGE`.
+and stays in stage `INDEX_LARGE`. For #722, `compare_index.py` and `11_compare_index.sql` did the same; that index is in
+stage `INDEX_LARGE_PARTS`.
 
 ## Not covered
 

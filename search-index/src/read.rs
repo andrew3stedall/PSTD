@@ -876,6 +876,9 @@ impl Books {
     }
 }
 
+/// Pair words, top words, and `(first, second, windows)` for each pair.
+pub type AllPairs = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<(u32, u32, Vec<u8>)>);
+
 /// A term found in a dictionary.
 pub struct Found {
     pub entry: Entry,
@@ -1386,6 +1389,50 @@ impl Part {
         Ok(None)
     }
 
+    /// The pair words, the top words, and all entries of the pair index: the numbers of both
+    /// words, and the windows as a varint count with values or with a length and a list.
+    pub fn all_pairs(&self) -> Res<AllPairs> {
+        let reads = Reads::default();
+        let pairs = self.pair_words()?;
+        let names = (0..pairs.words.len())
+            .map(|i| pairs.words.get(i).map(<[u8]>::to_vec).ok_or_else(damaged))
+            .collect::<Res<Vec<_>>>()?;
+        let tops = self
+            .books()?
+            .top_words
+            .iter()
+            .map(|t| t.word.clone())
+            .collect();
+        let lists = self.pack.all(Section::PairLists, &reads)?;
+        let mut out = vec![];
+        for first in 0..names.len() {
+            let (_, mut at, row) = self.pair_row(first, &reads)?;
+            let mut f = Fields(&row);
+            let mut next = 0usize;
+            while !f.0.is_empty() {
+                let mut entry = || {
+                    let second = next.checked_add(f.size()?)?;
+                    next = second + 1;
+                    let count = f.varint()?;
+                    let mut data = vec![];
+                    crate::bits::put_varint(&mut data, count);
+                    if count <= u64::from(PAIR_INLINE) {
+                        for _ in 0..count {
+                            crate::bits::put_varint(&mut data, f.varint()?);
+                        }
+                    } else {
+                        let end = at.checked_add(f.varint()?)?;
+                        crate::bits::put_bytes(&mut data, lists.get(at as usize..end as usize)?);
+                        at = end;
+                    }
+                    Some((first as u32, second as u32, data))
+                };
+                out.push(entry().ok_or_else(damaged)?);
+            }
+        }
+        Ok((names, tops, out))
+    }
+
     pub fn find_facet(&self, name: &[u8], reads: &Reads) -> Res<Option<Found>> {
         let n = self.counts().facets;
         let dir = self.directory(
@@ -1796,7 +1843,7 @@ enum Kind {
 }
 
 impl Cursor {
-    fn from_values(values: Vec<u32>) -> Self {
+    pub(crate) fn from_values(values: Vec<u32>) -> Self {
         Self {
             count: values.len() as u32,
             kind: Kind::Values,
@@ -1806,7 +1853,7 @@ impl Cursor {
         }
     }
 
-    fn new(count: u32, universe: u32, data: Vec<u8>) -> Option<Self> {
+    pub(crate) fn new(count: u32, universe: u32, data: Vec<u8>) -> Option<Self> {
         Self::build(count, universe, data, None)
     }
 

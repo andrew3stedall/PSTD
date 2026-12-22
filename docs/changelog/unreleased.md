@@ -136,6 +136,15 @@ a decoded `child_folder_count`, and `item_routing_counts.jsonl` adds
 `associated_item_count`, `deleted_item_count` and a `count_status` that compares
 decoded items with each folder's own counts.
 
+## Storage-only search of 45M messages at 50 searches a second (#722)
+
+`mail-index build --part-text-mib N` makes larger index parts, `mail-index pairs` adds pair packs that rule out up to 64
+parts at once for a phrase, and `serve --preload-mib` now loads the small `PairRows` sections first. All are optional,
+and indexes built without them are unchanged. With larger parts and pair packs, a CPU_X64_S node with a 10,000 IOPS
+volume and no preload answered every search within 0.87 s. `build` with a parent and `compact` leave pair packs out, so
+run `pairs` again after them. See
+[storage only with fewer reads](../operations/search-index-45m-disk.md#storage-only-with-fewer-reads-722).
+
 ## A plan for fewer disk reads per search (#720)
 
 Parts of 40,000 messages instead of 5,000 cut the estimated reads of a search over 45M messages from about

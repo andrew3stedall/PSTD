@@ -1,6 +1,7 @@
 //! The output root: manifests, immutable packs and temporary files.
 use crate::{
     bits::{put_varint, Fields},
+    pairs::PairPack,
     part::{Summary, STATES},
     read::{damaged, PackRef, PageCache, Part, Reads},
     routing::{RoutingPack, ROUTING_GROUP},
@@ -139,6 +140,9 @@ pub struct PackEntry {
     /// Present for routing packs, which follow part packs and precede the state pack.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub routing: Option<RoutingEntry>,
+    /// Present for pair packs, which follow routing packs. Slots are those of a routing pack.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub pairs: Option<RoutingEntry>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -187,10 +191,11 @@ impl Manifest {
             .count();
         let fine = manifest.packs.iter().enumerate().all(|(i, p)| {
             let valid_kind = if i < part_count {
-                p.part.is_some() && p.routing.is_none()
+                p.part.is_some() && p.routing.is_none() && p.pairs.is_none()
             } else if i < last {
                 p.part.is_none()
-                    && p.routing.as_ref().is_some_and(|r| {
+                    && p.routing.is_some() != p.pairs.is_some()
+                    && p.routing.as_ref().or(p.pairs.as_ref()).is_some_and(|r| {
                         !r.parts.is_empty()
                             && r.parts.len() <= ROUTING_GROUP
                             && r.parts
@@ -198,7 +203,7 @@ impl Manifest {
                                 .all(|slot| slot.is_none_or(|idx| idx < part_count))
                     })
             } else {
-                p.part.is_none() && p.routing.is_none()
+                p.part.is_none() && p.routing.is_none() && p.pairs.is_none()
             };
             valid_kind && is_digest(&p.sha256) && p.path == format!("packs/{}.pack", p.sha256)
         });
@@ -252,6 +257,17 @@ impl Manifest {
             return Err(damaged());
         }
         Ok(opened)
+    }
+
+    pub fn open_pairs(&self, root: &Path, index: usize, reads: &Reads) -> Res<PairPack> {
+        let pack = &self.packs[index];
+        let pairs = pack.pairs.as_ref().ok_or_else(damaged)?;
+        let want = PackRef {
+            bytes: pack.bytes,
+            footer_len: pairs.footer.bytes,
+            footer_crc: pairs.footer.crc32,
+        };
+        PairPack::open(&root.join(&pack.path), want, pairs.parts.len(), reads)
     }
 
     pub fn open(&self, root: &Path, index: usize, reads: &Reads) -> Res<Part> {

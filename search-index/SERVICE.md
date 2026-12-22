@@ -64,8 +64,8 @@ to N extra threads (32 by default, 0 for none) and all searches together to 8 ti
 The threads stay idle while the page cache answers all reads. Results, read counts and budget
 errors do not depend on them.
 `--preload-mib N` (0 by default) reads the busiest sections of all packs into the page cache before
-the socket opens: first the directories (about 0.2 GB per million messages in the test corpus), then
-the word-pair lists (0.3 GB) and the most frequent word pairs (0.1 GB), each only if it fits as a whole. Choose it
+the socket opens: first the rows of the word-pair index (about 0.15 GB per million messages in the test
+corpus, 0.03 GB with `build --part-text-mib 384`), then the directories (0.05 GB), then the word-pair lists (0.3 GB) and the most frequent word pairs (0.1 GB), each only if it fits as a whole. Choose it
 below the memory that the page cache can use. Without it, the first searches read these sections
 in small pieces. A generation published later is not preloaded.
 The listener supports up to 384 connections. `--lease-seconds` can shorten leases.
