@@ -47,6 +47,12 @@ Send one UTF-8 JSON value per line. Each request produces a JSON line.
 - `{"next":{"token":"…"}}` advances the connection's page cursor. The generation
   stays pinned across compatible publication and compaction. A new search
   replaces the cursor. Continue until a page reports `"cursor":false`.
+- `{"find_all":{"token":"…","query":{…},"most":100000,"require_complete":false}}`
+  returns `total`, the exact number of matches, and `matches`, the newest `most` of them (up to
+  1,000,000) as places in the index without subjects or names. `limit` is not allowed in the query.
+  It has its own read budget, `--find-all-budget-mib`, 16384 by default.
+- `{"cards":{"token":"…","matches":[…]}}` returns the hit of each of these matches from the current
+  generation under the current policy, or null. This request may be up to 4 MiB.
 - `{"open":{"token":"…","scope":"mailbox-a","key":"message-9","rev":"r3"}}`
   returns the card for that exact scoped revision in the current generation,
   or an empty page. The card is the indexed projection of the message.

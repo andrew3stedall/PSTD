@@ -150,6 +150,12 @@ sender, recipient or domain. With `mail-index build --include-bcc yes`, `bcc`, `
 find Bcc participants; without it BCC rows are still refused. Existing indexes need no rebuild for `any` and
 `not`. See [the contract](../../search-index/CONTRACT.md#queries).
 
+## Find every match of a search
+
+`POST /v1/lists` counts every match exactly and saves the list, up to 100,000 matches. It can be read page by page
+for 30 days or exported as CSV. Each time, messages are read again under the current access policy. See
+[every match](../../search-index/api/README.md#every-match).
+
 ## Nodes and volumes compared for combined searches of 45M messages
 
 Nine more setups ran the combined searches. HIGHMEM_X64_S with a 30,000 IOPS volume serves 10 searches/s for about

@@ -5,8 +5,10 @@
 
 Standard library only. --quick skips the memory test.
 """
+import csv
 import hashlib
 import http.client
+import io
 import json
 import os
 import random
@@ -928,6 +930,10 @@ class Service(Base):
         tight = self.connect(60, "--read-budget-mib", "1")
         self.assertEqual(tight("search", token="reader", query=query)["error"]["code"], "budget_exhausted")
         self.assertIn("page", tight("search", token="reader", query={"scopes": ["t1"], "limit": 1}))
+        ask = {"token": "reader", "query": query, "most": 9, "require_complete": False}
+        self.assertEqual(tight("find_all", **ask)["answer"]["total"], 0)
+        tight = self.connect(60, "--find-all-budget-mib", "1")
+        self.assertEqual(tight("find_all", **ask)["error"]["code"], "budget_exhausted")
 
     def test_read_ahead(self):
         # Every delta adds parts, so searches have many parts to read ahead.
@@ -1131,6 +1137,197 @@ class Service(Base):
         call("search_mail", {"query": query, "cursor": short}, 410)
         server.gateway.rate = 0
         call("search_mail", {"query": query}, 429)
+
+    def test_find_all_against_exhaustive(self):
+        make = Maker(7)
+        mail = [make.mail(f"k{i}") for i in range(500)]
+        first, second = mail[:320], mail[320:]
+        sha = self.build(self.export(self.spec([first[:200], first[200:]])))
+        sha = self.build(self.export(self.spec([second], sha, watermark=2)))
+        policy = {"epoch": 1, "source_watermark": 2, "expires_unix": int(time.time()) + 120,
+                  "grants": {"all": sorted({m["scope_id"] for m in mail} | {"t9"}), "one": [mail[0]["scope_id"]]},
+                  "deleted": [[m["scope_id"], m["msg_key"]] for m in mail[:9]]}
+        self.publish("policy.json", json.dumps(policy))
+        self.publish("current", sha)
+        request = self.connect()
+
+        def cards(matches, token="all"):
+            return request("cards", token=token, matches=matches)["cards"]
+
+        listed, long = 0, 0
+        for i in range(400):
+            query = make.query(mail)
+            query.pop("limit", None)
+            token = "one" if i % 4 == 0 else "all"
+            if not query or token == "one" and "scopes" in query:
+                continue
+            seen = [m for m in mail[9:] if m["scope_id"] in policy["grants"][token]]
+            want = search(seen, {**query, "limit": 10**9})
+            for most in (1000, 1 + i % 7):
+                answer = request("find_all", token=token, query=query, most=most, require_complete=False)
+                self.assertIn("answer", answer, query)
+                self.assertEqual(answer["answer"]["total"], len(want), query)
+                self.assertEqual(cards(answer["answer"]["matches"], token), want[:most], query)
+            listed, long = listed + len(want), long + (len(want) > 50)
+        self.assertGreater(listed, 3000)
+        self.assertGreater(long, 10)
+
+        every = {"scopes": policy["grants"]["all"]}
+        found = request("find_all", token="all", query=every, most=1000, require_complete=True)["answer"]["matches"]
+        want = search(mail[9:], {**every, "limit": 1000})
+        self.assertEqual(cards(found), want)
+        # Another credential sees only its scope, also through the same list.
+        self.assertEqual([c and c["key"] for c in cards(found, "one")],
+                         [h["key"] if h["scope"] == mail[0]["scope_id"] else None for h in want])
+        for bad in ({"limit": 5, **every}, {}):
+            self.assertEqual(request("find_all", token="all", query=bad, most=9, require_complete=False)["error"]["code"],
+                             "invalid_query")
+        content = {"anywhere": {"all": ["revenue"]}}
+        self.assertEqual(request("find_all", token="all", query=content, most=9, require_complete=True)["error"]["code"],
+                         "partial_coverage")
+
+        # Replaced and deleted messages do not come back. The others do, also from other packs.
+        gone, new = [want[3], want[-1]], want[5]
+        delta = self.build(self.export(self.spec([
+            [deleted(g["key"], 2) for g in gone] + [message(new["key"], 5, "new", seq=2, scope=new["scope"])]],
+            sha, watermark=3)))
+        policy["source_watermark"] = 3
+        self.publish("policy.json", json.dumps(policy))
+        left = [None if h in (*gone, new) else h for h in want]
+        for generation in (delta, self.compact(delta)):
+            self.publish("current", generation)
+            self.assertEqual(cards(found), left)
+        self.assertGreater(len(left), len({p["sha256"] for p in self.manifest(generation)["packs"]}))
+
+    def test_saved_lists(self):
+        sys.path.insert(0, str(HERE / "api"))
+        self.addCleanup(sys.path.remove, str(HERE / "api"))
+        import lists
+        from server import Gateway, Handler, Server, encode
+
+        mail = [message(f"m{i:03}", 1000 - i, "Net revenue" if i else "=HYPERLINK(1) net revenue", body=["pay"],
+                        people=[person("FROM", "a@example.org")], files=[attached("x", text=["terms"])])
+                for i in range(130)]
+        sha = self.build(self.export(self.spec([mail, [message("other", 5, "Net revenue", scope="t2")]])))
+        policy = {"epoch": 1, "source_watermark": 1, "expires_unix": int(time.time()) + 120,
+                  "grants": {"reader": ["t1"], "other": ["t1"]}, "deleted": []}
+        self.publish("policy.json", json.dumps(policy))
+        self.publish("current", sha)
+        self.connect()
+        server = Server(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        folder = self.tmp / "lists"
+
+        def start(days=30, most=1000):
+            server.gateway = Gateway(self.socket_path, 60, 100000)
+            server.gateway.keep_lists(folder, days, most)
+            self.addCleanup(server.gateway.lists.pool.shutdown)
+
+        server.gateway = Gateway(self.socket_path, 60, 1000)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+
+        def rest(method, path, body=None, token="reader", raw=False):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            try:
+                conn.request(method, path, encode(body) if body is not None else None,
+                             {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+                response = conn.getresponse()
+                data = response.read()
+                return response.status, data.decode("utf-8-sig") if raw else json.loads(data)
+            finally:
+                conn.close()
+
+        ask = {"query": {"subject": {"phrase": "net revenue"}, "attachment": {"content": {"all": ["terms"]}}}}
+        self.assertEqual(rest("POST", "/v1/lists", ask)[0], 404)  # not turned on
+        folder.mkdir(mode=0o755)
+        folder.chmod(0o755)
+        self.assertRaises(ValueError, start)
+        folder.chmod(0o700)
+        (folder / "notes.txt").write_text("not ours")
+        start()
+        status, made = rest("POST", "/v1/lists", ask)
+        self.assertEqual((status, made["state"], made["total"], made["saved"], made["complete"]),
+                         (200, "ready", 130, 130, True))
+        self.assertEqual(made["coverage_warnings"], ["attachment_text_coverage_unknown"])
+        path = "/v1/lists/" + made["id"]
+        self.assertEqual({p.stat().st_mode & 0o77 for p in folder.glob(made["id"] + "*")}, {0})
+        self.assertNotIn("HYPERLINK", (folder / (made["id"] + ".matches")).read_text())
+
+        # A restart of the gateway and of its key keeps the list.
+        start()
+        self.assertEqual((folder / "notes.txt").read_text(), "not ours")
+        self.assertEqual(rest("GET", "/v1/lists")[1], {"lists": [made]})
+        self.assertEqual(rest("GET", "/v1/lists", token="other")[1], {"lists": []})
+        for method, tail in (("GET", ""), ("GET", "/matches"), ("GET", "/export"), ("DELETE", "")):
+            self.assertEqual(rest(method, path + tail, token="other")[0], 404)
+            self.assertEqual(rest(method, path + tail, token="nobody")[0], 403)
+        items, offset = [], 0
+        while offset is not None:
+            status, page = rest("GET", f"{path}/matches?offset={offset}&limit=40")
+            self.assertEqual(status, 200, page)
+            items, offset = items + page["items"], page["next_offset"]
+        self.assertEqual([(i["position"], i["message"]["key"]) for i in items],
+                         [(i + 1, f"m{i:03}") for i in range(130)])
+        self.assertEqual(items[0]["message"]["matched_sources"],
+                         [{"field": "subject"}, {"field": "attachment_content", "attachment_key": "x"}])
+        found = rest("POST", "/v1/search", {"query": {**ask["query"], "limit": 1}})[1]["hits"]
+        self.assertEqual(found, [items[0]["message"]])
+        self.assertEqual(rest("GET", path + "/matches?offset=130")[1]["items"], [])
+        for bad in ("limit=0", "limit=51", "offset=-1", "page=2", "offset=1&offset=2"):
+            self.assertEqual(rest("GET", f"{path}/matches?{bad}")[0], 400)
+
+        # A deletion in the policy applies to pages and exports at once. The row stays.
+        policy["deleted"] = [["t1", "m001"]]
+        self.publish("policy.json", json.dumps(policy))
+        self.assertIsNone(rest("GET", path + "/matches")[1]["items"][1]["message"])
+        status, table = rest("GET", path + "/export", raw=True)
+        rows = list(csv.DictReader(io.StringIO(table)))
+        self.assertEqual((status, len(rows)), (200, 130))
+        self.assertEqual([r["status"] for r in rows], ["ok", "unavailable"] + ["ok"] * 128)
+        self.assertEqual((rows[0]["subject"], rows[1]["key"], rows[2]["key"]),
+                         ("'=HYPERLINK(1) net revenue", "", "m002"))
+        self.assertEqual(rows[0]["matched_in"], "subject; attachment_content x")
+
+        self.assertEqual(rest("POST", "/v1/lists", {"query": {"subject": {}}})[0], 400)
+        self.assertEqual(rest("POST", "/v1/lists", {"query": {"scopes": ["t2"]}})[0], 403)
+        self.assertEqual(rest("POST", "/v1/lists", {**ask, "require_complete": True})[0], 409)
+        self.assertEqual(rest("POST", "/v1/lists", {"q": 1})[0], 400)
+        self.assertEqual(len(rest("GET", "/v1/lists")[1]["lists"]), 1)  # failures leave none
+        self.assertEqual(rest("DELETE", path), (200, {"deleted": made["id"]}))
+        self.assertEqual(rest("GET", path)[0], 404)
+        self.assertEqual([p.name for p in folder.iterdir()], ["notes.txt"])
+
+        # A list that holds fewer than all matches says so.
+        start(most=7)
+        short = rest("POST", "/v1/lists", ask)[1]
+        self.assertEqual((short["total"], short["saved"], short["complete"]), (129, 7, False))
+        self.assertIsNone(rest("GET", f"/v1/lists/{short['id']}/matches")[1]["next_offset"])
+        # A slow one goes on by itself, and one that a stop interrupted is not taken for complete.
+        with mock.patch.object(lists, "WAIT", 0), mock.patch.object(
+                server.gateway.lists, "find", side_effect=lambda *a: time.sleep(.3) or server.gateway.find_all(*a)):
+            status, slow = rest("POST", "/v1/lists", ask)
+            self.assertEqual((status, slow["state"]), (202, "running"))
+            path = "/v1/lists/" + slow["id"]
+            self.assertEqual(rest("GET", path + "/matches")[1]["error"]["code"], "list_not_ready")
+            for _ in range(100):
+                if rest("GET", path)[1]["state"] == "ready":
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("the list never became ready")
+        entry = json.loads((folder / f"{slow['id']}.json").read_text())
+        (folder / f"{slow['id']}.json").write_text(json.dumps({**entry, "state": "running"}))
+        start()
+        self.assertEqual((rest("GET", path)[1]["state"], rest("GET", path)[1]["error"]), ("failed", "interrupted"))
+        with mock.patch.object(lists, "MAX_LISTS", 2):
+            self.assertEqual(rest("POST", "/v1/lists", ask)[1]["error"]["code"], "too_many_lists")
+        # Lists are deleted when their days are over.
+        with mock.patch.object(lists.time, "time", lambda: entry["expires_unix"] + 1):
+            self.assertEqual(rest("GET", "/v1/lists")[1], {"lists": []})
+        self.assertEqual([p.name for p in folder.iterdir()], ["notes.txt"])
 
     def test_gateway_answers_in_parallel(self):
         sys.path.insert(0, str(HERE / "api"))

@@ -7,18 +7,28 @@ import hmac
 import json
 import re
 import secrets
+import shutil
 import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+from lists import FIND_TIMEOUT, ID, PAGE, ListError, Lists
+
 MAX_REQUEST = 60 * 1024
 MAX_FRAME = 64 * 1024
 MAX_RESPONSE = 16 * 1024 * 1024
+# Frames of saved lists, which the index service takes and makes larger than others.
+MAX_CARDS_FRAME = 4 * 1024 * 1024
+MAX_MATCHES_RESPONSE = 1024 * 1024 * 1024
 # Requests answered at once. The index service takes 384 connections.
 MAX_PARALLEL = 128
 TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{1,512}")
+
+
+STATUS = {"access_denied": 403, "invalid_query": 400, "unsupported_query": 400, "not_found": 404,
+          "partial_coverage": 409, "list_not_ready": 409, "too_many_lists": 409, "budget_exhausted": 422}
 
 
 class ApiError(Exception):
@@ -58,6 +68,26 @@ def unpack(value):
     return data
 
 
+def finish(hits, query, searching=True):
+    """Adds the identifier and the places that matched to hits of the index."""
+    for hit in hits:
+        hit["id"] = opaque(encode([hit["scope"], hit["key"]]))
+        hit["matched_sources"] = []
+        if searching:
+            hit["matched_sources"] = [
+                {"field": field} for field in ("subject", "body") if field in query
+            ]
+            hit["matched_sources"].extend(
+                {"field": "attachment_" + field, "attachment_key": key}
+                for key in hit["matched_attachments"]
+                for field in ("name", "content") if field in query.get("attachment", {})
+            )
+            hit["matched_sources"].extend(
+                source for source in hit.pop("matched_anywhere", [])
+                if source not in hit["matched_sources"]
+            )
+
+
 class Gateway:
     def __init__(self, path, lease, rate):
         self.path = str(path)
@@ -67,19 +97,20 @@ class Gateway:
         self.window = -1
         self.requests = 0
         self.lock = threading.Lock()
+        self.lists = None
 
-    def index(self, request):
+    def index(self, request, timeout=5, most=MAX_FRAME, answer=MAX_RESPONSE):
         frame = encode(request) + b"\n"
-        if len(frame) > MAX_FRAME:
+        if len(frame) > most:
             raise ApiError(413, "request_too_large")
         try:
             with socket.socket(socket.AF_UNIX) as conn:
-                conn.settimeout(5)
+                conn.settimeout(timeout)
                 conn.connect(self.path)
                 conn.sendall(frame)
                 with conn.makefile("rb") as reader:
-                    line = reader.readline(MAX_RESPONSE + 1)
-                    if len(line) > MAX_RESPONSE or not line.endswith(b"\n"):
+                    line = reader.readline(answer + 1)
+                    if len(line) > answer or not line.endswith(b"\n"):
                         raise ValueError("invalid response frame")
                     return decode(line)
         except (OSError, ValueError, RecursionError):
@@ -107,6 +138,63 @@ class Gateway:
             raise ApiError(410, "cursor_expired")
         return page, expiry
 
+    def keep_lists(self, directory, days, most):
+        self.lists = Lists(directory, self.find_all, self.cards, days, most)
+
+    def find_all(self, token, query, strict, most):
+        try:
+            response = self.index({"find_all": {
+                "token": token, "query": query, "most": most, "require_complete": strict,
+            }}, FIND_TIMEOUT, answer=MAX_MATCHES_RESPONSE)
+        except ApiError as exc:
+            raise ListError(exc.body["error"]["code"]) from None
+        if "error" in response:
+            raise ListError(response["error"]["code"])
+        return response
+
+    def cards(self, token, query, matches):
+        response = self.index({"cards": {"token": token, "matches": matches}}, 30, MAX_CARDS_FRAME)
+        if "error" in response:
+            raise ListError(response["error"]["code"])
+        finish([card for card in response["cards"] if card], query)
+        return response["cards"]
+
+    def saved(self, token, method, url, body):
+        """The routes under /v1/lists. Returns a file for an export."""
+        path = url.path.removeprefix("/v1/lists").split("/")[1:]
+        if self.lists is None or path and not ID.fullmatch(path[0]) or url.query and path[1:] != ["matches"]:
+            raise ApiError(404, "not_found")
+        try:
+            # Without a grant, not even the lists' names can be seen.
+            self.cards(token, {}, [])
+            if (method, path) == ("POST", []):
+                if (not isinstance(body, dict) or set(body) - {"query", "require_complete"}
+                        or not isinstance(body.get("query"), dict)
+                        or type(body.get("require_complete", False)) is not bool):
+                    raise ApiError(400, "invalid_request")
+                made = self.lists.create(token, body["query"], body.get("require_complete", False))
+                return 200 if made["state"] == "ready" else 202, made
+            if (method, path) == ("GET", []):
+                return 200, {"lists": self.lists.all(token)}
+            if (method, path[1:]) == ("GET", []):
+                return 200, self.lists.shown(self.lists.get(token, path[0]))
+            if (method, path[1:]) == ("DELETE", []):
+                self.lists.delete(token, path[0])
+                return 200, {"deleted": path[0]}
+            if (method, path[1:]) == ("GET", ["matches"]):
+                params = parse_qs(url.query, keep_blank_values=True, max_num_fields=2)
+                offset, limit = params.pop("offset", ["0"]), params.pop("limit", [str(PAGE)])
+                if (params or len(offset) != 1 or len(limit) != 1 or not re.fullmatch("[0-9]{1,9}", offset[0])
+                        or not re.fullmatch("[0-9]{1,2}", limit[0]) or not 1 <= int(limit[0]) <= PAGE):
+                    raise ApiError(400, "invalid_request")
+                return 200, self.lists.page(token, path[0], int(offset[0]), int(limit[0]))
+            if (method, path[1:]) == ("GET", ["export"]):
+                return 200, self.lists.export(token, path[0])
+        except ListError as exc:
+            code = str(exc)
+            raise ApiError(STATUS.get(code, 503), code) from None
+        raise ApiError(404, "not_found")
+
     def dispatch(self, token, method, target, body):
         with self.lock:
             window = int(time.monotonic())
@@ -118,6 +206,8 @@ class Gateway:
             raise ApiError(429, "throttled")
 
         url = urlsplit(target)
+        if url.path == "/v1/lists" or url.path.startswith("/v1/lists/"):
+            return self.saved(token, method, url, body)
         searching = method == "POST" and url.path == "/v1/search" and not url.query
         if searching:
             if (not isinstance(body, dict) or set(body) - {"query", "cursor", "require_complete"}
@@ -156,29 +246,12 @@ class Gateway:
 
         if "error" in response:
             code = response["error"]["code"]
-            status = {"access_denied": 403, "invalid_query": 400, "unsupported_query": 400,
-                      "partial_coverage": 409, "budget_exhausted": 422}.get(code, 503)
-            return status, response
+            return STATUS.get(code, 503), response
 
         if searching and time.monotonic() >= expiry:
             raise ApiError(410, "cursor_expired")
         hits = response["page"]["hits"]
-        for hit in hits:
-            hit["id"] = opaque(encode([hit["scope"], hit["key"]]))
-            hit["matched_sources"] = []
-            if searching:
-                hit["matched_sources"] = [
-                    {"field": field} for field in ("subject", "body") if field in query
-                ]
-                hit["matched_sources"].extend(
-                    {"field": "attachment_" + field, "attachment_key": key}
-                    for key in hit["matched_attachments"]
-                    for field in ("name", "content") if field in query.get("attachment", {})
-                )
-                hit["matched_sources"].extend(
-                    source for source in hit.pop("matched_anywhere", [])
-                    if source not in hit["matched_sources"]
-                )
+        finish(hits, query if searching else {}, searching)
         result = {"generation": response["generation"],
                   "coverage_warnings": response["coverage_warnings"]}
         if searching:
@@ -202,16 +275,28 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def respond(self, status, response):
-        data = encode(response)
+        # An export is a file, any other response a JSON value.
+        is_file = hasattr(response, "seek")
+        data = b"" if is_file else encode(response)
+        size = response.seek(0, 2) if is_file else len(data)
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        if is_file:
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="matches.csv"')
+        else:
+            self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if status == 429:
             self.send_header("Retry-After", "1")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(size))
         self.end_headers()
-        self.wfile.write(data)
+        if is_file:
+            with response:
+                response.seek(0)
+                shutil.copyfileobj(response, self.wfile)
+        else:
+            self.wfile.write(data)
 
     def handle_api(self):
         try:
@@ -245,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
             status, result = 400, {"error": {"code": "invalid_request"}}
         self.respond(status, result)
 
-    do_POST = do_GET = handle_api
+    do_POST = do_GET = do_DELETE = handle_api
 
 
 class Server(ThreadingHTTPServer):
@@ -281,11 +366,18 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--lease-seconds", type=int, choices=range(1, 61), default=60)
     parser.add_argument("--requests-per-second", type=int, default=100)
+    parser.add_argument("--lists", help="private directory for saved lists; without it there are none")
+    parser.add_argument("--list-days", type=int, default=30, help="days until a list is deleted")
+    parser.add_argument("--list-matches", type=int, default=100_000, help="most matches in a list")
     args = parser.parse_args()
     if args.requests_per_second < 1:
         parser.error("rate must be positive")
+    if args.list_days < 1 or not 1 <= args.list_matches <= 1_000_000:
+        parser.error("--list-days must be positive and --list-matches 1 to 1000000")
     with Server(("127.0.0.1", args.port), Handler) as server:
         server.gateway = Gateway(args.socket, args.lease_seconds, args.requests_per_second)
+        if args.lists:
+            server.gateway.keep_lists(args.lists, args.list_days, args.list_matches)
         server.serve_forever()
 
 

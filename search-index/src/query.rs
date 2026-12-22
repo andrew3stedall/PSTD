@@ -12,6 +12,10 @@ use crate::{
     text::{folded, split},
     Res,
 };
+
+mod saved;
+pub(crate) use saved::Saved;
+
 use serde::{
     de::{Error as _, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
@@ -134,6 +138,13 @@ impl Query {
         let files = self.files.iter().flat_map(|f| &f.text);
         let bound = self.text.iter().chain(files).map(|(_, c)| c);
         bound.chain(&self.anywhere)
+    }
+
+    /// Searches only the scopes that the caller may see.
+    fn within(&mut self, access: &Access) {
+        let scopes = access.scopes.iter();
+        self.facets
+            .push(scopes.map(|s| facet(FACET_SCOPE, s)).collect());
     }
 }
 
@@ -1233,6 +1244,8 @@ struct Candidate {
     matched: Vec<u32>,
     /// Where the `anywhere` clause holds: number in [`ANYWHERE`] and place of the attachment.
     anywhere: Option<Vec<(usize, Option<u32>)>>,
+    /// Key, scope and revision, only when every match is collected.
+    identity: Option<(String, String, String)>,
 }
 
 #[derive(Serialize)]
@@ -1265,7 +1278,7 @@ struct FileOut {
 }
 
 #[derive(Serialize)]
-struct Stats {
+pub(crate) struct Stats {
     reads: u64,
     bytes: u64,
 }
@@ -1346,13 +1359,7 @@ impl Index {
             Err(Refusal::Invalid(_)) => return Ok(Err("invalid_query")),
             Err(Refusal::Unsupported(_)) => return Ok(Err("unsupported_query")),
         };
-        query.facets.push(
-            access
-                .scopes
-                .iter()
-                .map(|s| facet(FACET_SCOPE, s))
-                .collect(),
-        );
+        query.within(access);
         let limit = query.limit;
         query.limit += usize::from(lookahead);
         let mut answer = self.search(&query, Some(access))?;
@@ -1428,6 +1435,16 @@ struct Hunt<'a> {
     visit: Vec<usize>,
     in_range: Vec<bool>,
     has_filters: bool,
+    /// Set to collect every match instead of the newest `limit`.
+    keep: Option<saved::Keep>,
+}
+
+/// The matches of one part.
+#[derive(Default)]
+struct Matches {
+    found: Vec<Candidate>,
+    /// Matches that are only counted, when every match is collected.
+    counted: u64,
 }
 
 impl Hunt<'_> {
@@ -1440,7 +1457,7 @@ impl Hunt<'_> {
 impl Work for Hunt<'_> {
     /// Age of the last hit of a full page.
     type Cutoff = Option<Age>;
-    type Found = Vec<Candidate>;
+    type Found = Matches;
 
     fn places(&self) -> usize {
         self.visit.len()
@@ -1463,13 +1480,12 @@ impl Work for Hunt<'_> {
         self.index.route(slot, self.query, &self.in_range, reads)
     }
 
-    fn search(&self, place: usize, cutoff: Option<Age>, reads: &Reads) -> Res<Vec<Candidate>> {
+    fn search(&self, place: usize, cutoff: Option<Age>, reads: &Reads) -> Res<Matches> {
         let i = self.visit[place];
         let part = self.index.open(i, reads)?;
         let view = View { part: &part, reads };
-        let mut found = vec![];
-        self.index
-            .search_part(self.query, i, view, (cutoff, self.access), &mut found)?;
+        let mut found = Matches::default();
+        self.index.search_part(self, i, view, cutoff, &mut found)?;
         Ok(found)
     }
 }
@@ -1675,8 +1691,13 @@ impl Index {
         Ok(mask)
     }
 
-    fn search(&self, q: &Query, access: Option<&Access<'_>>) -> Res<Answer> {
-        let reads = Reads::default();
+    /// Chooses the parts for a search.
+    fn hunt<'a>(
+        &'a self,
+        q: &'a Query,
+        access: Option<&'a Access<'a>>,
+        keep: Option<saved::Keep>,
+    ) -> Hunt<'a> {
         let part_count = self.manifest.part_count();
         let mut in_range = vec![false; part_count];
         let mut visit = vec![];
@@ -1701,18 +1722,24 @@ impl Index {
         let has_filters = !q.facets.is_empty()
             || q.files.as_ref().is_some_and(|f| !f.facets.is_empty())
             || q.clauses().next().is_some();
-        let hunt = Hunt {
+        Hunt {
             index: self,
             query: q,
             access,
             visit,
             in_range,
             has_filters,
-        };
+            keep,
+        }
+    }
+
+    fn search(&self, q: &Query, access: Option<&Access<'_>>) -> Res<Answer> {
+        let reads = Reads::default();
+        let hunt = self.hunt(q, access, None);
         let mut found: Vec<Candidate> = vec![];
         let routes = self.routings.len();
         ahead::run(&hunt, &self.crew, routes, None, &reads, |mut more| {
-            found.append(&mut more);
+            found.append(&mut more.found);
             found.sort_by_key(|c| c.age);
             // The count only grows, so the request cannot succeed any more.
             if access.is_some_and(|a| reads.bytes.get() > a.byte_budget) {
@@ -1749,13 +1776,13 @@ impl Index {
     /// Adds the first matches of a part, up to the limit.
     fn search_part(
         &self,
-        q: &Query,
+        hunt: &Hunt,
         index: usize,
         view: View,
-        boundary: (Option<Age>, Option<&Access<'_>>),
-        found: &mut Vec<Candidate>,
+        cutoff: Option<Age>,
+        matches: &mut Matches,
     ) -> Res<()> {
-        let (cutoff, access) = boundary;
+        let (q, access, keep) = (hunt.query, hunt.access, hunt.keep.as_ref());
         let View { part, reads } = view;
         // Text first: a phrase whose words never line up rules a part out before its
         // facets, such as the scopes the service adds to every request, are read.
@@ -1822,8 +1849,10 @@ impl Index {
             end = end.min(sent.partition_point(|&t| age(t) <= cutoff));
         }
         let (mut next, end) = (next as u32, end as u32);
-        let mut left = q.limit;
-        let mut identity_block = None;
+        let mut left = keep.map_or(q.limit, |_| usize::MAX);
+        // Number and cards of a block, and the message and byte where reading goes on.
+        let mut identity_block: Option<(u32, Vec<u8>, u32, usize)> = None;
+        let mut identity = None;
         while left > 0 {
             let Some(doc) = all(&mut filters, view, next, end)? else {
                 break;
@@ -1843,20 +1872,33 @@ impl Index {
                 let number = doc / CARD_BLOCK as u32;
                 if identity_block
                     .as_ref()
-                    .is_none_or(|(block, _)| *block != number)
+                    .is_none_or(|(block, ..)| *block != number)
                 {
-                    identity_block = Some((number, part.cards(number, reads)?));
+                    let first = number * CARD_BLOCK as u32;
+                    identity_block = Some((number, part.cards(number, reads)?, first, 0));
                 }
-                let (_, data) = identity_block.as_ref().ok_or_else(damaged)?;
-                let mut fields = Fields(data);
-                for _ in 0..doc % CARD_BLOCK as u32 {
+                // The next message of a block is found from the last one, not from the first.
+                let (_, data, at_doc, start) = identity_block.as_mut().ok_or_else(damaged)?;
+                let mut fields = Fields(&data[*start..]);
+                while *at_doc < doc {
                     card(&mut fields, None).ok_or_else(damaged)?;
+                    *at_doc += 1;
                 }
+                *start = data.len() - fields.0.len();
                 let key = fields.bytes().ok_or_else(damaged)?;
                 let rev = fields.bytes().ok_or_else(damaged)?;
                 let scope = fields.bytes().ok_or_else(damaged)?;
-                if !access.permits(scope, key, rev, age(docs.sent[doc as usize]))? {
+                let sent = age(docs.sent[doc as usize]);
+                if !access.permits(scope, key, rev, sent)? {
                     continue;
+                }
+                if let Some(keep) = keep {
+                    if matches.found.len() >= keep.most || keep.past(sent) {
+                        matches.counted += 1;
+                        continue;
+                    }
+                    let own = |b| Res::Ok(std::str::from_utf8(b)?.to_owned());
+                    identity = Some((own(key)?, own(scope)?, own(rev)?));
                 }
             }
             left -= 1;
@@ -1894,13 +1936,14 @@ impl Index {
                     _ => {}
                 }
             }
-            found.push(Candidate {
+            matches.found.push(Candidate {
                 age: age(docs.sent[doc as usize]),
                 part: index,
                 doc,
                 states: docs.states[a as usize..b as usize].to_vec(),
                 matched,
                 anywhere,
+                identity: identity.take(),
             });
         }
         Ok(())
