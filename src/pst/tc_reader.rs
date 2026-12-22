@@ -193,10 +193,9 @@ pub fn read_table(
     for block in &matrix {
         slots.extend(block.chunks_exact(row_size));
     }
-    // An unknown block width has already failed loading any subnode matrix.
-    let bid_width = source.reader.bid_width().ok();
-    let block_issue =
-        bid_width.and_then(|bid_width| short_matrix_block(&matrix, row_size, bid_width));
+    // Loading the table's data blocks has already read the block width.
+    let bid_width = source.reader.bid_width()?;
+    let block_issue = short_matrix_block(&matrix, row_size, bid_width);
     // A block that is not full shifts later rows into earlier slots, which
     // only each row's stored dwRowID could reveal.
     if let (Some(reason), false) = (&block_issue, row_id_stored) {
@@ -323,28 +322,24 @@ fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> 
 fn matrix_padding_issue(
     matrix: &[Vec<u8>],
     row_size: usize,
-    bid_width: Option<usize>,
+    bid_width: usize,
     in_heap: bool,
 ) -> Option<String> {
-    let limit = bid_width.map(|width| if width == 4 { 8180 } else { 8176 });
+    let limit = if bid_width == 4 { 8180 } else { 8176 };
     let (last, full) = matrix.split_last()?;
-    if let Some(limit) = limit {
-        if let Some(index) = full.iter().position(|block| block.len() + 64 <= limit) {
-            return Some(format!(
-                "row matrix block {index} holds {} bytes, too few for an 8,192-byte block",
-                matrix[index].len()
-            ));
-        }
+    if let Some(index) = full.iter().position(|block| block.len() + 64 <= limit) {
+        return Some(format!(
+            "row matrix block {index} holds {} bytes, too few for an 8,192-byte block",
+            matrix[index].len()
+        ));
     }
     // The last block's own size, with its trailer and 64-byte alignment,
     // gives the rows it can hold; bytes too few for another are dead space.
     let partial = last.len() % row_size;
-    let dead_space = !in_heap
-        && limit.is_some_and(|limit| {
-            let trailer = 8192 - limit;
-            let extent = (last.len() + trailer).div_ceil(64) * 64;
-            last.len() <= limit && last.len() / row_size == (extent - trailer) / row_size
-        });
+    let trailer = 8192 - limit;
+    let extent = (last.len() + trailer).div_ceil(64) * 64;
+    let dead_space =
+        !in_heap && last.len() <= limit && last.len() / row_size == (extent - trailer) / row_size;
     (partial != 0 && !dead_space).then(|| {
         format!(
             "row matrix block {} ends with a partial row of length {partial}",
@@ -1588,8 +1583,7 @@ mod tests {
         // But a block other than the last is 8,192 bytes with its trailer and
         // alignment, so it holds more than 8,112 (Unicode) or 8,116 (ANSI)
         // bytes.
-        let padding =
-            |blocks: &[Vec<u8>], width| matrix_padding_issue(blocks, 128, Some(width), false);
+        let padding = |blocks: &[Vec<u8>], width| matrix_padding_issue(blocks, 128, width, false);
         assert_eq!(
             padding(&[vec![0; 63 * 128], vec![0; 128]], 8).as_deref(),
             Some("row matrix block 0 holds 8064 bytes, too few for an 8,192-byte block")
@@ -1604,23 +1598,23 @@ mod tests {
         let row = 17;
         let full_last = vec![0; 480 * row + 16];
         assert_eq!(
-            matrix_padding_issue(std::slice::from_ref(&full_last), row, Some(8), false),
+            matrix_padding_issue(std::slice::from_ref(&full_last), row, 8, false),
             None
         );
         // Two rows and 3 or 14 dead bytes fit a 64-byte block with its 16-byte
         // trailer; three rows and 5 bytes leave room for more rows in 128.
         for dead in [3, 14] {
             assert_eq!(
-                matrix_padding_issue(&[vec![0; 2 * row + dead]], row, Some(8), false),
+                matrix_padding_issue(&[vec![0; 2 * row + dead]], row, 8, false),
                 None
             );
         }
         assert_eq!(
-            matrix_padding_issue(&[vec![0; 3 * row + 5]], row, Some(8), false).as_deref(),
+            matrix_padding_issue(&[vec![0; 3 * row + 5]], row, 8, false).as_deref(),
             Some("row matrix block 0 ends with a partial row of length 5")
         );
         assert_eq!(
-            matrix_padding_issue(&[full_last], row, Some(8), true).as_deref(),
+            matrix_padding_issue(&[full_last], row, 8, true).as_deref(),
             Some("row matrix block 0 ends with a partial row of length 16")
         );
         // No block, the last or only one included, holds more than a block's
