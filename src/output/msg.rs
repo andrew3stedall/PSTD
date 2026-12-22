@@ -493,15 +493,8 @@ fn build_msg(
         {
             add_unicode_property(&mut document, storage, &mut properties, 0x3001, value);
         }
-        if let Some(value) = recipient.address_type.as_deref() {
-            add_unicode_property(&mut document, storage, &mut properties, 0x3002, value);
-        }
-        if let Some(value) = recipient
-            .smtp_address
-            .as_deref()
-            .or(recipient.raw_address.as_deref())
-        {
-            add_unicode_property(&mut document, storage, &mut properties, 0x3003, value);
+        for (property_id, value) in recipient_address_properties(recipient) {
+            add_unicode_property(&mut document, storage, &mut properties, property_id, value);
         }
         document.add_stream(
             storage,
@@ -685,6 +678,27 @@ fn windows_filetime(value: &str) -> Option<u64> {
         + i128::from(parsed.timestamp_subsec_nanos() / 100);
     let epoch_offset = i128::from(11_644_473_600i64) * 10_000_000;
     u64::try_from(unix_100ns + epoch_offset).ok()
+}
+
+/// A recipient's `PidTagAddressType` (0x3002), `PidTagEmailAddress` (0x3003)
+/// and `PidTagSmtpAddress` (0x39FE). The first two are a pair: the stored
+/// native address with its type, or else the SMTP address as `SMTP`.
+fn recipient_address_properties(recipient: &RecipientRecord) -> Vec<(u16, &str)> {
+    let (address_type, address) = match recipient.raw_address.as_deref() {
+        Some(raw) => (recipient.address_type.as_deref(), Some(raw)),
+        None => (
+            recipient.smtp_address.as_ref().map(|_| "SMTP"),
+            recipient.smtp_address.as_deref(),
+        ),
+    };
+    [
+        (0x3002, address_type),
+        (0x3003, address),
+        (0x39FE, recipient.smtp_address.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(property_id, value)| Some((property_id, value?)))
+    .collect()
 }
 
 fn add_unicode_property(
@@ -1165,6 +1179,47 @@ mod tests {
             &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
         );
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn a_recipient_address_is_written_with_its_own_type() {
+        let recipient =
+            |raw: Option<&str>, kind: Option<&str>, smtp: Option<&str>| RecipientRecord {
+                message_key: "m".to_string(),
+                recipient_key: "r".to_string(),
+                recipient_type: "to".to_string(),
+                display_name: None,
+                raw_address: raw.map(str::to_string),
+                address_type: kind.map(str::to_string),
+                smtp_address: smtp.map(str::to_string),
+                resolution_status: String::new(),
+                resolution_evidence: None,
+                ordinal: 0,
+            };
+        let dn = "/O=ORG/CN=ANN";
+        let smtp = "ann@example.test";
+        let exchange = recipient(Some(dn), Some("EX"), Some(smtp));
+        assert_eq!(
+            recipient_address_properties(&exchange),
+            [(0x3002, "EX"), (0x3003, dn), (0x39FE, smtp)]
+        );
+        let smtp_only = recipient(None, None, Some(smtp));
+        assert_eq!(
+            recipient_address_properties(&smtp_only),
+            [(0x3002, "SMTP"), (0x3003, smtp), (0x39FE, smtp)]
+        );
+        // A native address of no stated type is not labelled.
+        let untyped = recipient(Some(smtp), None, None);
+        assert_eq!(recipient_address_properties(&untyped), [(0x3003, smtp)]);
+        // A stored type with no stored address is not written.
+        assert_eq!(
+            recipient_address_properties(&recipient(None, Some("EX"), None)),
+            []
+        );
+        assert_eq!(
+            recipient_address_properties(&recipient(None, Some("EX"), Some(smtp))),
+            [(0x3002, "SMTP"), (0x3003, smtp), (0x39FE, smtp)]
+        );
     }
 
     #[test]

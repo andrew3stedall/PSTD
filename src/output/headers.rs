@@ -4,6 +4,20 @@
 //! when projecting those records into RFC 5322/MIME output, where raw non-ASCII
 //! header text or parameter values are not interoperable on their own.
 
+/// The sender address for a generated From header: the first of the resolved
+/// SMTP address, the stored address and the raw address that is a usable
+/// header value once cleaned.
+pub fn sender_header_address(message: &crate::output::metadata::MessageRecord) -> Option<String> {
+    [
+        &message.sender_smtp_address,
+        &message.sender_email,
+        &message.sender_raw_address,
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|value| clean_header_value(value))
+}
+
 /// Remove header-injection characters and surrounding whitespace.
 pub fn clean_header_value(value: &str) -> Option<String> {
     if value.contains('\r') || value.contains('\n') {

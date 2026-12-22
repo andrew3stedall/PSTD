@@ -744,6 +744,7 @@ fn extract_metadata_with_limits(
                         owner_folder_path,
                         entry.node_id,
                         &properties.context,
+                        selected_charset,
                     );
                     headers.project(&message.message_key, &properties.context);
                     // Appointment fields live in named properties, which only
@@ -1874,6 +1875,7 @@ fn recover_embedded_message(
         folder_path,
         crate::pst::primitives::NodeId(candidate.data_nid as u64),
         &candidate.property_report.context,
+        selected_charset,
     );
     let header = header_projection::project(
         &candidate.embedded_message_key,
@@ -2068,6 +2070,18 @@ fn candidate_message(
         received_by_address_type: None,
         received_representing_email: None,
         received_representing_address_type: None,
+        sender_smtp_address: None,
+        sender_address_resolution: None,
+        sender_address_evidence: None,
+        sent_representing_smtp_address: None,
+        sent_representing_address_resolution: None,
+        sent_representing_address_evidence: None,
+        received_by_smtp_address: None,
+        received_by_address_resolution: None,
+        received_by_address_evidence: None,
+        received_representing_smtp_address: None,
+        received_representing_address_resolution: None,
+        received_representing_address_evidence: None,
         sent_at: None,
         received_at: None,
         created_at: None,

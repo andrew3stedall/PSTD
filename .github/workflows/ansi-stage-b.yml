@@ -139,7 +139,7 @@ jobs:
           assert recipients[0]['recipient_type'] == 'to', recipients
           assert recipients[0]['display_name'] == 'Recipient', recipients
           assert recipients[0]['smtp_address'] == 'recipient@example.test', recipients
-          assert recipients[0]['resolution_status'] == 'smtp_available', recipients
+          assert recipients[0]['resolution_status'] == 'smtp_stored_directly', recipients
           # The fixture's recipient table has no LTP row id column, so its cells
           # are not kept as evidence, though the recipient above is read (#603).
           evidence_rows = records('evidence.jsonl')

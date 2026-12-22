@@ -125,9 +125,73 @@ raw_address
 address_type
 smtp_address
 resolution_status
+resolution_evidence
 ```
 
 A native `PidTagEmailAddress` value must not be labelled SMTP unless authoritative SMTP evidence exists. Complete records must preserve row alignment and must not combine evidence from separate parser executions.
+
+### Address resolution
+
+Each recipient row, and each message's sender, sent-representing, received-by and
+received-representing identity, gets an SMTP address only from evidence in the PST.
+`raw_address` and `address_type` (and the message's `*_email`, `sender_raw_address`
+and `*_address_type`) stay as stored: an Exchange X.500 address is never replaced.
+When an identity stores no native address, the one its EntryID names fills them:
+an Address Book EntryID's X.500 DN with type `EX`, or a one-off EntryID's address
+and its type (none if the one-off gives none); the evidence then names the EntryID.
+It fills nothing, and a one-off gives no SMTP address (rule 3 below), when a stored
+address type contradicts the EntryID's or cannot be read. The evidence notes a
+contradiction as `; entry_id_type_conflict=<property>` (also when a native address
+is stored), and an identity known only from such an EntryID is `unresolved`. A recipient row uses
+`PidTagRecipientEntryId` when `PidTagEntryId` is absent, malformed or unreadable.
+An empty EntryID or blank address property is absent.
+The SMTP address is chosen in this order:
+
+1. the stored SMTP property (`PidTagSmtpAddress`, or `PidTagSenderSmtpAddress` and
+   its sent-representing, received-by and received-representing counterparts),
+   except MAPI's `Unknown` placeholder, noted as `; placeholder=<property>`;
+2. the stored native address when its stored address type is `SMTP`;
+3. a one-off EntryID ([MS-OXCDATA] 2.2.5.1) whose address type is `SMTP`.
+
+The upper-cased SearchKey is not an address source, and an address is never taken
+as SMTP because it contains `@`. The recipient fields are `smtp_address`,
+`resolution_status` and `resolution_evidence`; the message fields are
+`<role>_smtp_address`, `<role>_address_resolution` and `<role>_address_evidence`,
+absent when the message has no such identity. The classification is one of:
+
+| Classification | Meaning |
+|---|---|
+| `smtp_stored_directly` | rule 1 or 2 |
+| `smtp_derived_from_entryid` | rule 3 |
+| `native_exchange_address_only` | an `EX` native address, or an Address Book EntryID ([MS-OXCDATA] 2.2.5.2) X.500 DN, and no SMTP address in the PST: the Exchange directory holds it |
+| `native_address_only` | a native address of another or no stated type |
+| `external_directory_enrichment_required` | only an EntryID from another address-book provider |
+| `unresolved` | a named or referenced identity with no readable address, including a contact or personal distribution list EntryID ([MS-OXCDATA] 2.2.5.3 and 2.2.5.4: zero flags, version 3, a contact (type 4, index 0 to 5) or list (type 5, index 0xFF), and a contained message EntryID filling the rest, allowing Outlook's 3 unused bytes: a PST's own 24-byte EntryID of a normal message with a nonzero NID index ([MS-PST] 2.4.3.2) or a 70-byte mailbox Message EntryID ([MS-OXCDATA] 2.2.4.2) with zero flags and pads and a private message type under a mailbox's provider UID or a public or ghosted one under the public store's) |
+
+The evidence names the properties used, joined by `+`; an EntryID is named with
+its kind (`:one_off`, `:address_book`, `:contact`, `:unsupported_provider`,
+`:malformed` or `:unreadable`). A lower-precedence source naming a different SMTP
+address (the local part compared as stored, the domain in any case) is listed after
+`; conflicting=`; a message's stored SMTP address, native address or address type
+property that gives no value because a cell cannot be read, its stored Unicode
+bytes are not valid UTF-16 or its stored 8-bit bytes do not decode exactly in the
+message's code page, after `; unreadable=`, with any EntryID (for a recipient,
+`PidTagEntryId` or `PidTagRecipientEntryId`) that cannot be read when another
+source is the evidence. Stored Unicode is readable only as whole UTF-16 with
+nothing but NULs after its first NUL. An 8-bit twin gives the value when the
+Unicode one cannot or is blank, for resolution and for the stored native address
+and type fields alike, before an EntryID is consulted.
+An EntryID whose bytes do not match its provider's layout, including one-off
+reserved flag bits or 8-bit strings that do not decode exactly in the code page,
+is malformed and resolves nothing. The RFC 822 profiles write the resolved SMTP
+sender in `From`, falling back to the stored and then the raw address, skipping any
+that is not a usable header value. The MSG profile writes a
+recipient's `PidTagAddressType` and `PidTagEmailAddress` as the stored pair (or
+`SMTP` with the SMTP address when no native address exists; a stored type with no
+stored address is not written) and the resolved address as `PidTagSmtpAddress`. A message whose recipient address or address-type
+cell cannot be read exposes no recipient rows, like any other unreadable recipient
+cell; an unreadable EntryID cell is recorded as `PidTagEntryId:unreadable` (or
+`PidTagRecipientEntryId:unreadable`) evidence.
 
 ### Bodies
 

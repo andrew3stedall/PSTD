@@ -191,8 +191,8 @@ PSTD-unsupported statuses. None are promoted to ordinary email.
 
 | ID | Capability | Status | Closure evidence |
 |---|---|---|---|
-| MSG-01 | Sender/representing/received-by identities | Partial | Typed native address fields and SMTP mapping statuses. |
-| MSG-02 | To/Cc/Bcc/reply-to row records | Partial | Multiple producer recipient fixtures, including missing and Exchange values. |
+| MSG-01 | Sender/representing/received-by identities | Partial | #606: each identity resolves its SMTP address from stored SMTP properties, an `SMTP` address type or a one-off EntryID, keeps its native address, and records its classification and evidence; Address Book EntryIDs classify Exchange-only identities. Outlook COM comparison of directory-sourced SMTP values remains. |
+| MSG-02 | To/Cc/Bcc/reply-to row records | Partial | #606: recipient rows keep the stored `PidTagEmailAddress` and `PidTagAddressType` (Exchange X.500 included) beside the resolved SMTP address, with `resolution_evidence`; fixtures cover SMTP and Exchange rows. Missing-value and one-off-only producer fixtures remain. |
 | MSG-03 | Dates and FILETIME provenance | Partial | All relevant date fields and deterministic source selection. |
 | MSG-04 | Message flags/read state | Gap | Complete flag projection and output-adapter status behaviour. |
 | MSG-05 | Importance/priority/sensitivity/receipt controls | Gap | Typed properties and MSG/EML projection tests. |

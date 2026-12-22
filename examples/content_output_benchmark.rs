@@ -43,6 +43,7 @@ fn main() {
             address_type: None,
             smtp_address: None,
             resolution_status: "ok".into(),
+            resolution_evidence: None,
             ordinal: 0,
         });
         bodies.push(text_body_payload(&key, &text));
