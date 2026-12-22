@@ -361,6 +361,37 @@ responses and cancellations, attendees, and linking schedule messages to their
 series are not yet decoded, and all-day events are written as date-times, not
 `VALUE=DATE`.
 
+### Contacts
+
+`contacts.jsonl` holds one record per contact or distribution list
+(`IPM.Contact`, `IPM.DistList` and their subclasses, in any case), with fields copied from the
+item's own properties ([MS-OXOCNTC]); nothing is composed or guessed, and a field
+the item does not store, or stores blank, is null. Named properties are read
+through the PST's own Name-to-ID map. `field_sources` names the property every
+present field came from:
+
+| Field | Source |
+|---|---|
+| `display_name`, `given_name`, `middle_name`, `surname`, `name_prefix`, `generation`, `initials`, `nickname` | `PidTagDisplayName`, `PidTagGivenName`, `PidTagMiddleName`, `PidTagSurname`, `PidTagDisplayNamePrefix`, `PidTagGeneration`, `PidTagInitials`, `PidTagNickname` |
+| `company`, `department`, `job_title`, `office_location` | `PidTagCompanyName`, `PidTagDepartmentName`, `PidTagTitle`, `PidTagOfficeLocation` |
+| `business_phone`, `home_phone`, `mobile_phone`, `business_fax` | `PidTagBusinessTelephoneNumber`, `PidTagHomeTelephoneNumber`, `PidTagMobileTelephoneNumber`, `PidTagBusinessFaxNumber` |
+| `home_address`, `business_address` | the home (`PidTagHomeAddress*`) and business (`PidTagStreetAddress`, `PidTagLocality`, `PidTagStateOrProvince`, `PidTagPostalCode`, `PidTagCountry`) parts, each as stored |
+| `emails` | slots 1 to 3, each with the display name, address type and address `PidLidEmailN*` stores; a slot with none is left out |
+| `file_as`, `instant_messaging`, `web_page` | `PidLidFileUnder`, `PidLidInstantMessagingAddress`, `PidLidHtml` |
+| `birthday_utc` | `PidTagBirthday`, a UTC time as stored, not a calendar date |
+| `categories` | `PidNameKeywords`, in stored order |
+| `distribution_list_name`, `distribution_list_member_count` | `PidLidDistributionListName`, and how many entries `PidLidDistributionListMembers` stores (the members are not yet decoded) |
+
+`full_name` is the display name, and `email` and `address_type` are the first
+e-mail slot with an address. `status` is `contact_source_fields`,
+`contact_fields_unavailable` (no field stored, and `authoritative` false) or
+`contact_fields_not_read`. The vCard profile writes `FN` (the display name, else the file-as
+name), `N`, `NICKNAME`, `TITLE`, `ORG`, `TEL`, `EMAIL` (typed by the stored address
+type), `ADR`, `URL`, `BDAY` as a date-time, `CATEGORIES`, `X-PSTD-FILE-AS` and
+`X-PSTD-IM`, each only when stored. Distribution-list members, contact photos,
+other phone and address slots, and tasks, journals and reports (also #608) are not
+yet decoded.
+
 ### Attachments
 
 Attachment records should preserve known metadata even when payload bytes are unavailable, empty, unsupported, or deferred. Every attachment has a deterministic `attachment_key` and owning `message_key`. Raw extracted bytes remain files in TAR by default, or can be written beneath the extraction root with `--attachment-storage disk|both`. The root `attachments.jsonl` sidecar produced by disk mode links the ID to its materialized path; `pstd::output::attachment_store::retrieve_attachment_by_id` validates the ID, path, size, and SHA-256 before returning bytes. A method-`5` record may carry `embedded_message_key` to link a separately emitted child; that optional field does not imply that an EML payload exists at `archive_path`.
