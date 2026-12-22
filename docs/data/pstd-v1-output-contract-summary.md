@@ -125,9 +125,73 @@ raw_address
 address_type
 smtp_address
 resolution_status
+resolution_evidence
 ```
 
 A native `PidTagEmailAddress` value must not be labelled SMTP unless authoritative SMTP evidence exists. Complete records must preserve row alignment and must not combine evidence from separate parser executions.
+
+### Address resolution
+
+Each recipient row, and each message's sender, sent-representing, received-by and
+received-representing identity, gets an SMTP address only from evidence in the PST.
+`raw_address` and `address_type` (and the message's `*_email`, `sender_raw_address`
+and `*_address_type`) stay as stored: an Exchange X.500 address is never replaced.
+When an identity stores no native address, the one its EntryID names fills them:
+an Address Book EntryID's X.500 DN with type `EX`, or a one-off EntryID's address
+and its type (none if the one-off gives none); the evidence then names the EntryID.
+It fills nothing, and a one-off gives no SMTP address (rule 3 below), when a stored
+address type contradicts the EntryID's or cannot be read. The evidence notes a
+contradiction as `; entry_id_type_conflict=<property>` (also when a native address
+is stored), and an identity known only from such an EntryID is `unresolved`. A recipient row uses
+`PidTagRecipientEntryId` when `PidTagEntryId` is absent, malformed or unreadable.
+An empty EntryID or blank address property is absent.
+The SMTP address is chosen in this order:
+
+1. the stored SMTP property (`PidTagSmtpAddress`, or `PidTagSenderSmtpAddress` and
+   its sent-representing, received-by and received-representing counterparts),
+   except MAPI's `Unknown` placeholder, noted as `; placeholder=<property>`;
+2. the stored native address when its stored address type is `SMTP`;
+3. a one-off EntryID ([MS-OXCDATA] 2.2.5.1) whose address type is `SMTP`.
+
+The upper-cased SearchKey is not an address source, and an address is never taken
+as SMTP because it contains `@`. The recipient fields are `smtp_address`,
+`resolution_status` and `resolution_evidence`; the message fields are
+`<role>_smtp_address`, `<role>_address_resolution` and `<role>_address_evidence`,
+absent when the message has no such identity. The classification is one of:
+
+| Classification | Meaning |
+|---|---|
+| `smtp_stored_directly` | rule 1 or 2 |
+| `smtp_derived_from_entryid` | rule 3 |
+| `native_exchange_address_only` | an `EX` native address, or an Address Book EntryID ([MS-OXCDATA] 2.2.5.2) X.500 DN, and no SMTP address in the PST: the Exchange directory holds it |
+| `native_address_only` | a native address of another or no stated type |
+| `external_directory_enrichment_required` | only an EntryID from another address-book provider |
+| `unresolved` | a named or referenced identity with no readable address, including a contact or personal distribution list EntryID ([MS-OXCDATA] 2.2.5.3 and 2.2.5.4: zero flags, version 3, a contact (type 4, index 0 to 5) or list (type 5, index 0xFF), and a contained message EntryID filling the rest, allowing Outlook's 3 unused bytes: a PST's own 24-byte EntryID of a normal message with a nonzero NID index ([MS-PST] 2.4.3.2) or a 70-byte mailbox Message EntryID ([MS-OXCDATA] 2.2.4.2) with zero flags and pads and a private message type under a mailbox's provider UID or a public or ghosted one under the public store's) |
+
+The evidence names the properties used, joined by `+`; an EntryID is named with
+its kind (`:one_off`, `:address_book`, `:contact`, `:unsupported_provider`,
+`:malformed` or `:unreadable`). A lower-precedence source naming a different SMTP
+address (the local part compared as stored, the domain in any case) is listed after
+`; conflicting=`; a message's stored SMTP address, native address or address type
+property that gives no value because a cell cannot be read, its stored Unicode
+bytes are not valid UTF-16 or its stored 8-bit bytes do not decode exactly in the
+message's code page, after `; unreadable=`, with any EntryID (for a recipient,
+`PidTagEntryId` or `PidTagRecipientEntryId`) that cannot be read when another
+source is the evidence. Stored Unicode is readable only as whole UTF-16 with
+nothing but NULs after its first NUL. An 8-bit twin gives the value when the
+Unicode one cannot or is blank, for resolution and for the stored native address
+and type fields alike, before an EntryID is consulted.
+An EntryID whose bytes do not match its provider's layout, including one-off
+reserved flag bits or 8-bit strings that do not decode exactly in the code page,
+is malformed and resolves nothing. The RFC 822 profiles write the resolved SMTP
+sender in `From`, falling back to the stored and then the raw address, skipping any
+that is not a usable header value. The MSG profile writes a
+recipient's `PidTagAddressType` and `PidTagEmailAddress` as the stored pair (or
+`SMTP` with the SMTP address when no native address exists; a stored type with no
+stored address is not written) and the resolved address as `PidTagSmtpAddress`. A message whose recipient address or address-type
+cell cannot be read exposes no recipient rows, like any other unreadable recipient
+cell; an unreadable EntryID cell is recorded as `PidTagEntryId:unreadable` (or
+`PidTagRecipientEntryId:unreadable`) evidence.
 
 ### Bodies
 
@@ -278,6 +342,167 @@ cannot be read), or loaded, with entry and skip counts.
 | `exceeds_evidence_limit` | a string or multi-valued value over 64 KiB; only the raw prefix is kept |
 | `opaque_type_raw_only` | ServerId, Restriction, RuleAction, Unspecified or Null |
 | `unsupported_type_raw_only` | not a MAPI datatype |
+
+### Calendar items
+
+`calendars.jsonl` has one record per `IPM.Appointment` message. On the canonical
+path its fields come from the appointment's named properties, read through the
+PST's own Name-to-ID map (#602); a PST whose map cannot be read gets no such
+fields. `field_sources` maps each field to `source:<property>`, a value read from
+one property, or `derived:<properties>`, a value computed from them:
+
+| Field | Origin |
+|---|---|
+| `dtstart`, `dtend` | `PidLidAppointmentStartWhole`, `PidLidAppointmentEndWhole`, UTC |
+| `all_day` | `PidLidAppointmentSubType` |
+| `location` | `PidLidLocation` |
+| `timezone` | `PidLidTimeZoneDescription` |
+| `busy_status` | `PidLidBusyStatus`: free, tentative, busy, out_of_office or working_elsewhere |
+| `alarm_minutes_before` | derived: `PidLidReminderDelta`, when `PidLidReminderSet` is true; its "default" value `0x5AE980E1` is 15 minutes (`+default_sentinel` in `field_sources`), and other values above `0x5AE980DF` are not a delta ([MS-OXORMDR] 2.2.1.3) |
+| `global_object_id`, `clean_global_object_id` | `PidLidGlobalObjectId`, `PidLidCleanGlobalObjectId`, uppercase hex |
+| `uid` | `PidLidCleanGlobalObjectId` when it is well formed (the [MS-OXOCAL] byte array id, no instance date, and a size field matching its data) and exactly one appointment in the run has it, else a stable PSTD ID |
+| `recurrence_raw` | `PidLidAppointmentRecur`, uppercase hex |
+| `recurrence_rule` | derived RFC 5545 RRULE from the recurrence blob, the time zone and the start |
+| `recurrence_time_zone` | `PidLidTimeZoneStruct` (biases in minutes, UTC = local + bias, and the yearly transition rules), present exactly when `recurrence_rule` is |
+| `exception_dates` | derived UTC starts of cancelled occurrences |
+| `occurrences` | derived UTC original start, start and end of moved or changed occurrences, with their subject, location, `busy_status`, `all_day` and `alarm_minutes_before`. `busy_status`, `all_day` and `alarm_minutes_before` are the series' own unless the occurrence overrides them, and an occurrence that turns its reminder off has no alarm; `summary` and `location` are null unless the occurrence overrides them (the iCalendar override `VEVENT` then repeats the series' own) |
+
+A recurrence pattern is in the appointment's local time, so `recurrence_rule` is
+evaluated in `recurrence_time_zone` from the pattern's own local start time, never
+in UTC; that is `dtstart` converted to the zone's local time, except for a start
+inside a daylight-saving gap, which only the iCalendar output shows as written. A rule is derived only with a readable `PidLidTimeZoneStruct`
+and only when the pattern's first occurrence is `dtstart` and ends at `dtend`, and
+the pattern's start date is itself an occurrence of the pattern; otherwise no rule,
+cancelled dates or occurrences are written, and the counts stay in
+`exception_status`. A monthly or yearly day 29, 30 or 31 falls on the last day of
+a shorter month, as in Outlook. Status fields say what was decoded:
+
+- `recurrence_status`: `not_recurring`, `recurrence_decoded`,
+  `recurrence_rule_not_derived; reason=…` (for example `rule_needs_time_zone`,
+  with `; time_zone=unavailable|malformed|end_of_day_transition`, `series_start_mismatch`,
+  `series_end_mismatch`, `start_date_off_pattern` or Hijri patterns), `recurrence_malformed; reason=…` or `recurrence_unavailable; reason=…`
+  (`name_to_id_map_unavailable` when the PST's map cannot be read, so no named
+  property is readable; `pattern_without_recurring_flag` when `PidLidRecurring` is
+  false but a pattern is stored, which is then kept raw only);
+- `exception_status`: `not_applicable`, `no_exceptions`,
+  `exceptions_decoded; cancelled=…; modified=…`,
+  `exceptions_not_converted; reason=recurrence_rule_not_derived; …`,
+  `exceptions_malformed; reason=…` or `exceptions_unavailable`;
+- `alarm_status`: `alarm_decoded` (`; delta=default` for the default value), `alarm_not_set`,
+  `alarm_set_delta_unavailable`, `alarm_set_delta_malformed` (a stored delta out of range)
+  or `alarm_unavailable` (with `; reason=name_to_id_map_unavailable` without the map).
+
+A pattern is rejected as malformed when a value is outside its [MS-OXOCAL] range:
+a zero occurrence count, a series or instance date that is not a midnight, an end
+date before the start date, a start offset past the day or an end before the start,
+an exception ending before it starts, a moved occurrence that does not name a
+deleted instance at the series' start time and start on a modified date (or names
+the same instance as another), an override flag [MS-OXOCAL] does not define, a
+sliding pattern, or a repeated deleted date. A series gets no rule when its
+`Period` is outside [MS-OXOCAL] 2.2.1.44.1 (1–999 whole days, 1–99 weeks or
+months, 12 months for yearly) or its `FirstDateTime` is not the value that section
+computes from the start date and period (an every-weekday series, daily with a
+one-week pattern, may also carry the daily value 0), or when its end is not after
+its start in UTC though its local end is, as a daylight-saving gap can make it
+(`series_end_not_after_start`). A series whose exceptions cannot be placed
+gets no rule either (`exceptions_malformed`): a deleted or moved date the rule
+does not generate (`deleted_date_off_pattern`), including one after its last
+occurrence or end date; a moved occurrence that ends before it starts once
+converted to UTC, as a daylight-saving gap can make it
+(`exception_end_before_start`); or an occurrence with an unknown busy status or
+reminder delta. A series without a rule, for any of these reasons other than
+`series_start_mismatch`, whose first occurrence was deleted or moved has
+`; first_occurrence_deleted` in `recurrence_status`, and the iCalendar profile
+writes no `VEVENT` for it, since its start is no longer an occurrence. When the
+pattern itself gives no rule, the appointment's start is taken to be the series'
+start, as Outlook writes it.
+A time-zone struct needs UTC offsets under 24 hours, its repeated years to agree,
+and transitions at a whole minute. A transition at 23:59:59.999, which some Windows
+zones use, is valid but has no whole-minute rule, so its series gets no rule and
+`; time_zone=end_of_day_transition`.
+A local time that a clock change skips keeps the offset from before the change, and
+a repeated one is its first occurrence, as in RFC 5545.
+An empty global object ID is absent.
+
+A malformed recurrence blob never drops the item: its times and raw bytes remain.
+The iCalendar profile writes these fields as `DTSTART`, `DTEND`, `LOCATION`,
+`RRULE`, `EXDATE`, `VALARM`, `X-MICROSOFT-CDO-BUSYSTATUS` (`FREE`, `TENTATIVE`,
+`BUSY`, `OOF` or `WORKINGELSEWHERE`) and `X-MICROSOFT-CDO-ALLDAYEVENT`, one
+`VEVENT` with `RECURRENCE-ID` per moved occurrence, and `X-PSTD-DERIVED` naming
+the derived properties. A recurring series has a `VTIMEZONE` built from its
+`PidLidTimeZoneStruct`, and its `DTSTART`, `DTEND`, `EXDATE` and `RECURRENCE-ID`
+carry that `TZID` in local time; the series' `DTSTART` and `DTEND`, `EXDATE` and
+`RECURRENCE-ID` use the pattern's own local wall time, so a time inside a
+daylight-saving gap still matches the instance the rule generates. Each moved
+occurrence's `VEVENT` repeats its busy status, all-day flag and `VALARM`, since it
+replaces the instance, and its `X-PSTD-DERIVED` names `TRIGGER` when it has one.
+An event has a `DTEND` only when it has a start and its end is after it (RFC 5545
+3.6.1), and one without a start has no `VALARM`. The profile's
+`calendar-profile-status.json` gives `record_count`, `event_count` (every
+`BEGIN:VEVENT` line written) and `recurrence_status_counts`, the records by the leading part
+of their `recurrence_status`. Lines are folded at 75 octets. Meeting requests,
+responses and cancellations, attendees, and linking schedule messages to their
+series are not yet decoded, and all-day events are written as date-times, not
+`VALUE=DATE`.
+
+### Table evidence
+
+For each top-level message with a recipient table (subnode `0x692`) or attachment
+table (subnode `0x671`), `data/evidence.jsonl` has one `evidence_kind=table_context`
+row. Its `status` is either `table_parsed; rows=…; columns=…; cells=…;
+unresolved_cells=…; width_mismatch_cells=…` or `table_structure_unreadable;
+reason=…`. A table that cannot be read structurally gives only this row, never a
+partial set of cells. That includes:
+
+- a message subnode tree that cannot be read, or that names the table more than
+  once (`reason=subnode lookup failed: …`);
+- a table that repeats a column tag, or a row-matrix row that does not start with
+  the `dwRowID` its row-index entry gives;
+- a table whose columns are not laid out as [MS-PST] 2.3.4.1 and 2.3.4.4.1 require: the
+  4-byte row id and row version columns at offsets 0 and 4 with existence bits 0
+  and 1, no two columns sharing bytes, columns listed in ascending tag order, each
+  8- or 4-byte, 2-byte and 1-byte column within its TCINFO region (no other widths)
+  and starting on a 4-byte (8- and 4-byte cells) or 2-byte boundary, a 4-byte
+  region that ends on a 4-byte boundary and a 2-byte region of whole 2-byte cells,
+  and a cell existence bitmap of exactly one bit per column;
+- a row-matrix block holding more than 8,176 (Unicode) or 8,180 (ANSI) bytes, rows
+  larger than such a block, a block other than the last that does not hold exactly
+  as many whole rows as fit or is not 8,192 bytes with its trailer and alignment
+  (it holds 8,112 (Unicode) or 8,116 (ANSI) bytes or fewer), or a last block that
+  ends with part of a row (dead space at the end of a last data block, too few bytes
+  for another row in the block its trailer and 64-byte alignment make, is ignored,
+  as [MS-PST] 2.3.4.4 requires);
+- row-matrix data blocks that hold another number of bytes than an XBLOCK above
+  them (the root or one under an XXBLOCK) declares in its `lcbTotal`;
+- a row matrix with rows the row index does not name, that cannot be read even
+  though the row index is empty, or that is stored (a nonzero `hnidRows`) but holds
+  no rows.
+
+The recipient and attachment records still read the indexed rows of a table that
+only fails the layout, block or row-count checks, unless another column is stored over
+the row id and a block is too large, rows are larger than any block, or a block other
+than the last is not full: no row's `dwRowID` can then show where the rows belong, so
+the table is not read at all. A partial row at the end of the last block moves no row,
+so the rows before it are still read. A message with no table subnode
+has no row.
+
+A parsed table then has one `evidence_kind=table_cell` row per cell that the row's
+cell-existence bitmap marks as set, in row then column order. A cell that is not set
+has no row, so a missing value is never shown as zero or empty. The `source_ref` ends
+`:row_<index>:row_id_0x<id>:column_0x<tag>`, where `<index>` is the row's position in
+row-matrix (`dwRowIndex`) order. Cell rows carry the same identity, typed value and `named_property`
+fields as property rows. Fixed-width types are read from the row. Strings, binary,
+GUIDs and multi-valued types are 4-byte HNIDs resolved through the heap or the
+table's subnodes; a set cell whose HNID is 0 is an empty value. A `PtypObject` cell
+that is a heap ID resolves to its 8-byte object descriptor (an ID of 0 is
+unresolved, and an allocation of another size is a width mismatch); a subnode NID is kept as stored. Cells of unclassified types (`PtypUnspecified`, `PtypNull` or unknown codes)
+are kept as stored and never dereferenced. Their `status` is one of these:
+
+- `cell_present`;
+- `cell_reference_unresolved`, with `decode_status=hnid_unresolved` and the stored
+  4-byte reference as raw bytes, when the heap allocation or subnode cannot be found
+  or loaded within limits;
+- `cell_column_width_mismatch`, with `decode_status=malformed_length`.
 
 ### Attachments
 

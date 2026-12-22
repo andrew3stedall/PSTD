@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use crate::config::OutputProfile;
 use crate::output::headers::{
     clean_header_value, encode_display_name, encode_mime_parameter, encode_unstructured_value,
-    normalize_content_id,
+    normalize_content_id, sender_header_address,
 };
 use crate::output::ids;
 use crate::output::metadata::{
@@ -785,12 +785,7 @@ pub(crate) fn render_eml(
         }
     }
     if !present.from {
-        let sender = message
-            .sender_email
-            .as_deref()
-            .or(message.sender_raw_address.as_deref())
-            .and_then(clean_header)
-            .unwrap_or_else(|| "MAILER-DAEMON".to_string());
+        let sender = sender_header_address(message).unwrap_or_else(|| "MAILER-DAEMON".to_string());
         push_header(
             &mut output,
             "From",
@@ -1107,12 +1102,7 @@ fn filetime_date(value: &str) -> Option<String> {
 }
 
 fn mbox_separator(message: &MessageRecord) -> String {
-    let sender = message
-        .sender_email
-        .as_deref()
-        .or(message.sender_raw_address.as_deref())
-        .and_then(clean_header)
-        .unwrap_or_else(|| "MAILER-DAEMON".to_string());
+    let sender = sender_header_address(message).unwrap_or_else(|| "MAILER-DAEMON".to_string());
     let date = message
         .sent_at
         .as_deref()
@@ -1280,7 +1270,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{mboxrd_escape, render_profile};
+    use super::{mbox_separator, mboxrd_escape, render_profile};
     use crate::config::OutputProfile;
     use crate::output::metadata::{BodyRecord, HeaderProjectionRecord, MessageRecord};
     use crate::pst::attachments::{
@@ -1309,6 +1299,18 @@ pub(crate) mod tests {
             received_by_address_type: None,
             received_representing_email: None,
             received_representing_address_type: None,
+            sender_smtp_address: None,
+            sender_address_resolution: None,
+            sender_address_evidence: None,
+            sent_representing_smtp_address: None,
+            sent_representing_address_resolution: None,
+            sent_representing_address_evidence: None,
+            received_by_smtp_address: None,
+            received_by_address_resolution: None,
+            received_by_address_evidence: None,
+            received_representing_smtp_address: None,
+            received_representing_address_resolution: None,
+            received_representing_address_evidence: None,
             sent_at: None,
             received_at: None,
             created_at: None,
@@ -1837,6 +1839,19 @@ pub(crate) mod tests {
                 .bytes
         )
         .contains("folder_item_type_unavailable_no_guess"));
+    }
+
+    #[test]
+    fn a_sender_that_cleans_to_nothing_gives_way_to_the_next() {
+        let mut record = message("m", "f", Some("IPM.Note"));
+        record.sender_smtp_address = Some("  \r\n".into());
+        record.sender_email = Some("ann@example.test".into());
+        record.sender_raw_address = Some("/O=ORG/CN=ANN".into());
+        assert!(mbox_separator(&record).starts_with("From ann@example.test "));
+        record.sender_email = Some(" ".into());
+        assert!(mbox_separator(&record).starts_with("From /O=ORG/CN=ANN "));
+        record.sender_raw_address = None;
+        assert!(mbox_separator(&record).starts_with("From MAILER-DAEMON "));
     }
 
     #[allow(dead_code)]

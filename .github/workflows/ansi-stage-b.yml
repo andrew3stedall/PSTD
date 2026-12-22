@@ -139,7 +139,16 @@ jobs:
           assert recipients[0]['recipient_type'] == 'to', recipients
           assert recipients[0]['display_name'] == 'Recipient', recipients
           assert recipients[0]['smtp_address'] == 'recipient@example.test', recipients
-          assert recipients[0]['resolution_status'] == 'smtp_available', recipients
+          assert recipients[0]['resolution_status'] == 'smtp_stored_directly', recipients
+          # The fixture's recipient table has no LTP row id column, so its cells
+          # are not kept as evidence, though the recipient above is read (#603).
+          evidence_rows = records('evidence.jsonl')
+          tables = [row for row in evidence_rows if row.get('evidence_kind') == 'table_context']
+          assert len(tables) == 1, tables
+          assert tables[0]['status'].startswith(
+              'table_structure_unreadable; reason=table column 0x67f20003 is missing'
+          ), tables
+          assert not any(row.get('evidence_kind') == 'table_cell' for row in evidence_rows)
           assert len(bodies) == 1, bodies
           assert bodies[0]['body_type'] == 'text', bodies
           assert bodies[0]['status'] == 'extracted', bodies

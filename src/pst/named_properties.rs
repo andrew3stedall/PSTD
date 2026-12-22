@@ -139,6 +139,12 @@ impl NameToIdMap {
         Self::empty(MapState::Absent, "name_to_id_map_absent".to_string())
     }
 
+    /// Whether the PST's own map was read. An absent or malformed map
+    /// translates nothing, which is not evidence that a property is absent.
+    pub fn is_loaded(&self) -> bool {
+        self.state == MapState::Loaded
+    }
+
     fn malformed(reason: &str) -> Self {
         Self::empty(
             MapState::Malformed,

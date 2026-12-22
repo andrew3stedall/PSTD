@@ -45,19 +45,22 @@ pub fn message_recipients_from_complete_records(
             ));
         }
 
-        let (address_type, smtp_address, resolution_status) = match record.address_kind.as_str() {
-            "smtp_address" => (
-                Some("SMTP".to_string()),
-                Some(record.address.clone()),
-                "smtp_available".to_string(),
-            ),
-            "native_email_address" => (
-                Some("native_email_address".to_string()),
-                None,
-                "raw_address_preserved".to_string(),
-            ),
-            other => return failed(format!("unsupported recipient address kind {other}")),
-        };
+        let (address_type, smtp_address, resolution_status, evidence) =
+            match record.address_kind.as_str() {
+                "smtp_address" => (
+                    Some("SMTP".to_string()),
+                    Some(record.address.clone()),
+                    "smtp_stored_directly".to_string(),
+                    "PidTagSmtpAddress",
+                ),
+                "native_email_address" => (
+                    Some("native_email_address".to_string()),
+                    None,
+                    "native_address_only".to_string(),
+                    "PidTagEmailAddress",
+                ),
+                other => return failed(format!("unsupported recipient address kind {other}")),
+            };
 
         recipients.push(RecipientRecord {
             message_key: message_key.to_string(),
@@ -68,6 +71,7 @@ pub fn message_recipients_from_complete_records(
             address_type,
             smtp_address,
             resolution_status,
+            resolution_evidence: Some(evidence.to_string()),
             ordinal: record.row_index as u64,
         });
     }
@@ -145,7 +149,7 @@ mod tests {
         assert_eq!(converted.recipients[0].smtp_address, None);
         assert_eq!(
             converted.recipients[0].resolution_status,
-            "raw_address_preserved"
+            "native_address_only"
         );
     }
 
@@ -169,7 +173,10 @@ mod tests {
             converted.recipients[0].address_type.as_deref(),
             Some("SMTP")
         );
-        assert_eq!(converted.recipients[0].resolution_status, "smtp_available");
+        assert_eq!(
+            converted.recipients[0].resolution_status,
+            "smtp_stored_directly"
+        );
     }
 
     #[test]

@@ -189,4 +189,5 @@ spec:
 $$;
 
 -- Afterwards: ALTER SERVICE ... SUSPEND and RESUME measures a wake (WAKE_PHASES). Finally
--- DROP SERVICE ... FORCE for each service, then drop the pools, the task and the stage.
+-- DROP SERVICE ... FORCE for each service, then drop the pools and the task. Keep the stage: it holds
+-- the index for later tests, and only its owner removes it.

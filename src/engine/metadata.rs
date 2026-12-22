@@ -281,6 +281,8 @@ fn decode_batches(
 struct DecodeStats {
     issues: Vec<StatusRecord>,
     evidence: Vec<EvidenceRecord>,
+    /// Appointment fields by message key, from archive-path named properties.
+    appointments: Vec<(String, crate::pst::appointment::AppointmentFields)>,
     table_probe_collector: TcRunProbeCollector,
     compatibility_triage: Vec<CompatibilityTriageRecord>,
     subnode_decode_attempts: usize,
@@ -742,8 +744,26 @@ fn extract_metadata_with_limits(
                         owner_folder_path,
                         entry.node_id,
                         &properties.context,
+                        selected_charset,
                     );
                     headers.project(&message.message_key, &properties.context);
+                    // Appointment fields live in named properties, which only
+                    // the archive path keeps and can translate.
+                    if archive
+                        && message
+                            .message_class
+                            .as_deref()
+                            .is_some_and(crate::output::calendar::is_appointment_class)
+                    {
+                        stats.appointments.push((
+                            message.message_key.clone(),
+                            crate::pst::appointment::appointment_fields(
+                                &properties.context,
+                                &named_properties,
+                                selected_charset,
+                            ),
+                        ));
+                    }
                     if archive {
                         evidence.extend(crate::pst::evidence::property_records(
                             &message.message_key,
@@ -811,6 +831,15 @@ fn extract_metadata_with_limits(
                         bbt: &bbt,
                         limits,
                     });
+                    if let (true, Some(source), Some(reference)) = (archive, tc_source, reference) {
+                        evidence.extend(message_table_evidence(
+                            &message.message_key,
+                            source,
+                            reference,
+                            selected_charset,
+                            &named_properties,
+                        ));
+                    }
                     let mut already_probed = false;
                     let mut message_property_has_attachments = message.has_attachments;
                     if !message_property_has_attachments {
@@ -1269,7 +1298,11 @@ fn extract_metadata_with_limits(
     );
     let special_items = build_special_items(&messages, &bodies, &body_payloads);
     let contacts = build_contact_records(&messages);
-    let calendars = build_calendar_records(&messages);
+    let appointments: HashMap<String, crate::pst::appointment::AppointmentFields> =
+        std::mem::take(&mut stats.appointments)
+            .into_iter()
+            .collect();
+    let calendars = build_calendar_records(&messages, &appointments);
     let non_mail = build_non_mail_records(&messages, &bodies);
 
     // The item inventory also covers entries that are never decoded, so it needs its
@@ -1842,6 +1875,7 @@ fn recover_embedded_message(
         folder_path,
         crate::pst::primitives::NodeId(candidate.data_nid as u64),
         &candidate.property_report.context,
+        selected_charset,
     );
     let header = header_projection::project(
         &candidate.embedded_message_key,
@@ -2036,6 +2070,18 @@ fn candidate_message(
         received_by_address_type: None,
         received_representing_email: None,
         received_representing_address_type: None,
+        sender_smtp_address: None,
+        sender_address_resolution: None,
+        sender_address_evidence: None,
+        sent_representing_smtp_address: None,
+        sent_representing_address_resolution: None,
+        sent_representing_address_evidence: None,
+        received_by_smtp_address: None,
+        received_by_address_resolution: None,
+        received_by_address_evidence: None,
+        received_representing_smtp_address: None,
+        received_representing_address_resolution: None,
+        received_representing_address_evidence: None,
         sent_at: None,
         received_at: None,
         created_at: None,
@@ -2245,6 +2291,46 @@ fn base_manifest(
             issue_count: 0,
         },
     ]
+}
+
+/// Archive evidence for a message's recipient and attachment tables. An
+/// absent table has no rows; a present one gets a status row and its cells.
+fn message_table_evidence(
+    message_key: &str,
+    source: TcSource<'_>,
+    reference: &SubnodeReference,
+    charset: Option<&str>,
+    names: &NameToIdMap,
+) -> Vec<EvidenceRecord> {
+    let mut records = Vec::new();
+    for (table_nid, table_name) in [(0x692, "recipient_table"), (0x671, "attachment_table")] {
+        // An unreadable subnode tree does not prove the table is absent.
+        let table = match crate::pst::property_source::lookup_subnode_entry(
+            reference.subnode_block_id,
+            table_nid,
+            source.reader,
+            source.bbt,
+            source.limits,
+        ) {
+            Ok(None) => continue,
+            Ok(Some((data_bid, table_subnodes))) => {
+                crate::pst::tc_reader::read_table(source, data_bid, table_subnodes)
+                    .map_err(|error| error.to_string())
+            }
+            Err(reason) => Err(format!("subnode lookup failed: {reason}")),
+        };
+        records.extend(crate::pst::evidence::table_records(
+            message_key,
+            reference.node_id,
+            table_nid,
+            table_name,
+            table.as_ref().map_err(Clone::clone),
+            source,
+            charset,
+            names,
+        ));
+    }
+    records
 }
 
 /// Recipients for one message: its recipient table read by column tag. A

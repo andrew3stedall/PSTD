@@ -1,3 +1,5 @@
+pub mod address_resolution;
+pub mod appointment;
 pub mod attachment_property_context;
 pub mod attachment_table;
 pub mod attachments;
@@ -42,6 +44,7 @@ pub mod property_context;
 pub(crate) mod property_source;
 pub mod reader;
 pub mod recipients;
+pub mod recurrence;
 pub mod rtf;
 pub mod status_marker;
 pub mod store;

@@ -138,6 +138,23 @@ impl MessageProperties {
             ));
             let Some(def) = def else {
                 unknown += 1;
+                // Address resolution reads these from their stored bytes.
+                if crate::pst::address_resolution::is_identity_evidence_tag(tag) {
+                    values.insert(
+                        tag,
+                        PropertyValue {
+                            tag,
+                            name: format!("unknown_0x{tag:08x}"),
+                            status: if unresolved {
+                                UNRESOLVED_REFERENCE_STATUS.into()
+                            } else {
+                                "identity_evidence".into()
+                            },
+                            raw: entry.value.into_owned(),
+                            decoded: None,
+                        },
+                    );
+                }
                 continue;
             };
             selected += 1;
