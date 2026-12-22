@@ -239,15 +239,20 @@ pub struct ContactRecord {
     pub message_key: String,
     pub folder_path: String,
     pub source_node_id: Option<String>,
+    /// `display_name`, as stored.
     pub full_name: Option<String>,
+    /// The first stored e-mail slot's address and type.
     pub email: Option<String>,
     pub address_type: Option<String>,
     pub notes: Option<String>,
-    pub categories: Vec<String>,
     pub status: String,
     pub authoritative: bool,
     pub synthetic: bool,
     pub raw_evidence_refs: Vec<String>,
+    /// Every field read from the item's own properties, `categories` and
+    /// `field_sources` included.
+    #[serde(flatten)]
+    pub fields: crate::pst::contact::ContactFields,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
