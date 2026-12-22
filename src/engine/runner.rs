@@ -350,7 +350,7 @@ pub fn run_extract(config: ExtractConfig) -> PstdResult<ExtractionSummary> {
                 "profile": "icalendar",
                 "record_count": output_calendars.len(),
                 // Series, standalone and moved-occurrence events written.
-                "event_count": ics.matches("BEGIN:VEVENT\r\n").count(),
+                "event_count": ics.split("\r\n").filter(|line| *line == "BEGIN:VEVENT").count(),
                 "status": if output_calendars.is_empty() {
                     "calendar_records_unavailable"
                 } else {

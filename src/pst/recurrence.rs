@@ -696,8 +696,8 @@ pub fn rrule(
     if start_on_pattern(pattern) != Some(true) {
         return Err("start_date_off_pattern");
     }
-    // [MS-OXOCAL] 2.2.1.44.1.1 computes FirstDateTime by frequency, so an
-    // every-weekday series (daily, with a week pattern of period 1) may
+    // [MS-OXOCAL] 2.2.1.44.1.1 computes FirstDateTime by frequency, so a
+    // daily series with a one-week pattern, such as every weekday, may
     // carry the daily value, StartDate % 1; a one-week period makes the
     // week's congruence hold either way.
     let every_weekday = pattern.frequency == Frequency::Daily
@@ -1329,6 +1329,19 @@ pub(crate) mod tests {
         );
         assert!(deleted(mwf.clone(), &[7]));
         assert!(!deleted(mwf, &[9]));
+        // Weeks starting on Monday put Sunday last: every other week's
+        // Wednesday and Sunday, three times, are 3, 7 and 17 August.
+        let mut monday_weeks = series(
+            Frequency::Weekly,
+            Pattern::Week { days: 0x09 },
+            2,
+            RecurrenceEnd::AfterOccurrences(3),
+        );
+        monday_weeks.pattern.first_day_of_week = 1;
+        assert!(deleted(monday_weeks.clone(), &[4, 14]));
+        for offsets in [[7], [18]] {
+            assert!(!deleted(monday_weeks.clone(), &offsets), "{offsets:?}");
+        }
         // A date past the end date is not.
         let mut until = series(
             Frequency::Weekly,

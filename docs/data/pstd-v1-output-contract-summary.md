@@ -349,7 +349,9 @@ converted to UTC, as a daylight-saving gap can make it
 reminder delta. A series without a rule, for any of these reasons other than
 `series_start_mismatch`, whose first occurrence was deleted or moved has
 `; first_occurrence_deleted` in `recurrence_status`, and the iCalendar profile
-writes no `VEVENT` for it, since its start is no longer an occurrence.
+writes no `VEVENT` for it, since its start is no longer an occurrence. When the
+pattern itself gives no rule, the appointment's start is taken to be the series'
+start, as Outlook writes it. `event_count` counts `BEGIN:VEVENT` lines.
 A time-zone struct needs UTC offsets under 24 hours, its repeated years to agree,
 and transitions at a whole minute. A transition at 23:59:59.999, which some Windows
 zones use, is valid but has no whole-minute rule, so its series gets no rule and

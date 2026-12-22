@@ -1116,6 +1116,36 @@ mod tests {
             malformed.recurrence_status,
             format!("{RULE_EXCEPTIONS_MALFORMED}; {FIRST_OCCURRENCE_DELETED}")
         );
+        // An appointment that does not start at the series' start keeps its
+        // event.
+        let elsewhere = series_with(
+            recur_with("805c070d", "2035070d"),
+            Some(hex(FIXTURE_ZONE)),
+            |values| set(values, START_WHOLE, filetime(1_470_150_000 + 86_400)),
+        );
+        assert_eq!(
+            elsewhere.recurrence_status,
+            "recurrence_rule_not_derived; reason=series_start_mismatch"
+        );
+    }
+
+    #[test]
+    fn a_series_ending_at_its_start_in_utc_gets_no_rule() {
+        // The fixture's 08:00 to 08:30 series in a zone whose clocks skip
+        // 30 minutes at 07:45 on the first Tuesday of August: 08:00 is in
+        // the gap, so standard time, and 08:30 daylight time, both 16:00 UTC.
+        let zone = "e001000000000000e2ffffff000000000b000000010002000000000000000000\
+                    000008000200010007002d0000000000";
+        let utc = filetime(1_470_153_600);
+        let fields = series_with(hex(FIXTURE_RECUR), Some(hex(zone)), |values| {
+            set(values, START_WHOLE, utc.clone());
+            set(values, END_WHOLE, utc.clone());
+        });
+        assert_eq!(
+            fields.recurrence_status,
+            "recurrence_rule_not_derived; reason=series_end_not_after_start"
+        );
+        assert!(fields.recurrence_rule.is_none());
     }
 
     #[test]

@@ -58,10 +58,11 @@ jobs:
           assert status['status'] in {'calendar_projection_available', 'calendar_records_unavailable'}
           assert ics.startswith('BEGIN:VCALENDAR\r\n')
           assert ics.endswith('END:VCALENDAR\r\n')
-          event_count = ics.count('BEGIN:VEVENT\r\n')
+          lines = ics.split('\r\n')
+          event_count = lines.count('BEGIN:VEVENT')
           assert event_count == status['event_count']
           assert sum(status['recurrence_status_counts'].values()) == status['record_count']
-          assert ics.count('END:VEVENT\r\n') == event_count
+          assert lines.count('END:VEVENT') == event_count
           if event_count:
               assert 'DTSTAMP:19700101T000000Z\r\n' in ics
               assert 'X-PSTD-DTSTAMP-SYNTHETIC:TRUE\r\n' in ics
