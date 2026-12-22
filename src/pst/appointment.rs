@@ -15,8 +15,9 @@ use crate::pst::named_properties::{
 };
 use crate::pst::property_context::{PropertyContext, UNRESOLVED_REFERENCE_STATUS};
 use crate::pst::recurrence::{
-    cancelled_instance_dates, local_from_minutes, parse_appointment_recurrence,
-    parse_time_zone_struct, rrule, AppointmentRecurrence, TimeZoneRule, TIME_ZONE_END_OF_DAY,
+    cancelled_instance_dates, deleted_dates_on_pattern, local_from_minutes,
+    parse_appointment_recurrence, parse_time_zone_struct, rrule, AppointmentRecurrence,
+    TimeZoneRule, TIME_ZONE_END_OF_DAY,
 };
 
 const PTYP_INTEGER32: u16 = 0x0003;
@@ -199,6 +200,10 @@ fn reminder_minutes(delta: u32) -> Option<(u32, bool)> {
 }
 
 const RULE_EXCEPTIONS_MALFORMED: &str = "recurrence_rule_not_derived; reason=exceptions_malformed";
+/// Noted on a series without a derived rule whose first occurrence was
+/// deleted or moved: its start is then no occurrence, so no event is written
+/// for it.
+pub const FIRST_OCCURRENCE_DELETED: &str = "first_occurrence_deleted";
 const EXCEPTIONS_NOT_CONVERTED: &str =
     "exceptions_not_converted; reason=recurrence_rule_not_derived";
 
@@ -418,7 +423,18 @@ pub fn appointment_fields(
                         }
                     }
                     Err(reason) => (
-                        format!("recurrence_rule_not_derived; reason={reason}{zone_note}"),
+                        format!(
+                            "recurrence_rule_not_derived; reason={reason}{zone_note}{}",
+                            if recurrence
+                                .pattern
+                                .deleted_instance_dates
+                                .contains(&recurrence.pattern.start_date)
+                            {
+                                format!("; {FIRST_OCCURRENCE_DELETED}")
+                            } else {
+                                String::new()
+                            }
+                        ),
                         format!(
                             "{EXCEPTIONS_NOT_CONVERTED}; deleted={}; modified={}",
                             recurrence.pattern.deleted_instance_dates.len(),
@@ -456,9 +472,12 @@ fn instances(
     if recurrence.pattern.deleted_instance_dates.is_empty() && modified == 0 {
         return "no_exceptions".to_string();
     }
-    let utc = |minutes: u32| -> Option<String> {
-        Some(ical_utc(zone.to_utc(local_from_minutes(minutes)?)?))
-    };
+    // Every deleted date, moved or not, is an occurrence the rule generates.
+    if !deleted_dates_on_pattern(recurrence) {
+        return "exceptions_malformed; reason=deleted_date_off_pattern".to_string();
+    }
+    let instant = |minutes: u32| zone.to_utc(local_from_minutes(minutes)?);
+    let utc = |minutes: u32| -> Option<String> { Some(ical_utc(instant(minutes)?)) };
     let local = |minutes: u32| -> Option<String> {
         Some(
             local_from_minutes(minutes)?
@@ -483,10 +502,16 @@ fn instances(
         // deleted original date.
         let original = utc(exception.original_start);
         let (Some(original_start), Some(start), Some(end)) =
-            (original, utc(exception.start), utc(exception.end))
+            (original, instant(exception.start), instant(exception.end))
         else {
             return "exceptions_malformed; reason=exception_time".to_string();
         };
+        // A local end at or after the start can still fall before it in
+        // UTC across a daylight-saving change.
+        if end < start {
+            return "exceptions_malformed; reason=exception_end_before_start".to_string();
+        }
+        let (start, end) = (ical_utc(start), ical_utc(end));
         let busy_status = match exception.busy_status {
             Some(value) => match i32::try_from(value).ok().and_then(busy_status_name) {
                 Some(name) => Some(name.to_string()),
@@ -989,6 +1014,86 @@ mod tests {
                 .map(|o| o.alarm_minutes_before)
                 .collect::<Vec<_>>(),
             [Some(30), None]
+        );
+    }
+
+    /// The fixture's recurrence with one hex run replaced.
+    fn recur_with(from: &str, to: &str) -> Vec<u8> {
+        assert_eq!(FIXTURE_RECUR.matches(from).count(), 1, "{from}");
+        hex(&FIXTURE_RECUR.replacen(from, to, 1))
+    }
+
+    #[test]
+    fn a_deleted_date_the_rule_does_not_generate_is_malformed() {
+        // The cancelled Tuesday becomes a Wednesday.
+        let fields = series(recur_with("805c070d", "2062070d"), Some(hex(FIXTURE_ZONE)));
+        assert_eq!(
+            fields.exception_status,
+            "exceptions_malformed; reason=deleted_date_off_pattern"
+        );
+        assert_eq!(fields.recurrence_status, RULE_EXCEPTIONS_MALFORMED);
+        assert!(fields.recurrence_rule.is_none() && fields.occurrences.is_empty());
+    }
+
+    #[test]
+    fn a_deleted_date_after_the_last_occurrence_is_malformed() {
+        // Two occurrences end the series on 9 August; 23 and 30 August were
+        // moved from dates it never reaches.
+        let fields = series(
+            recur_with("232000000a000000", "2220000002000000"),
+            Some(hex(FIXTURE_ZONE)),
+        );
+        assert!(
+            fields.recurrence_rule.is_none(),
+            "{}",
+            fields.recurrence_status
+        );
+        assert!(fields.occurrences.is_empty());
+    }
+
+    #[test]
+    fn a_series_without_a_rule_notes_a_deleted_first_occurrence() {
+        let fields = series(recur_with("805c070d", "2035070d"), None);
+        assert!(
+            fields
+                .recurrence_status
+                .starts_with("recurrence_rule_not_derived;"),
+            "{}",
+            fields.recurrence_status
+        );
+        assert!(fields
+            .recurrence_status
+            .ends_with(&format!("; {FIRST_OCCURRENCE_DELETED}")));
+        // With the first occurrence kept, nothing is noted.
+        let kept = series(hex(FIXTURE_RECUR), None);
+        assert!(!kept.recurrence_status.contains(FIRST_OCCURRENCE_DELETED));
+    }
+
+    #[test]
+    fn an_exception_ending_before_it_starts_in_utc_is_malformed() {
+        let zone = parse_time_zone_struct(&hex(FIXTURE_ZONE)).unwrap();
+        let minutes = |text: &str| {
+            let at = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap();
+            let epoch =
+                NaiveDateTime::parse_from_str("1601-01-01 00:00", "%Y-%m-%d %H:%M").unwrap();
+            u32::try_from((at - epoch).num_minutes()).unwrap()
+        };
+        let mut recurrence = parse_appointment_recurrence(&hex(FIXTURE_RECUR)).unwrap();
+        // 02:30 is in the gap clocks skip on 12 March 2017, so it reads as
+        // standard time, 10:30 UTC; 03:00 is daylight time, 10:00 UTC.
+        recurrence.exceptions[0].start = minutes("2017-03-12 02:30");
+        recurrence.exceptions[0].end = minutes("2017-03-12 03:00");
+        let mut fields = AppointmentFields::default();
+        let status = instances(
+            &recurrence,
+            &zone,
+            (Some(true), Some((15, false))),
+            &mut fields,
+            &mut |_, _| {},
+        );
+        assert_eq!(
+            status,
+            "exceptions_malformed; reason=exception_end_before_start"
         );
     }
 

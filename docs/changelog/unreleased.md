@@ -16,7 +16,11 @@ delta is 15 minutes. A clean GlobalObjectId is the UID only when it is well form
 malformed recurrence keeps its raw bytes and an explicit status. A series' start,
 end, cancelled dates and moved instances are written in its own local wall time,
 so one inside a daylight-saving gap matches the rule. A time zone that changes at
-23:59:59.999 gets no rule and says so.
+23:59:59.999 gets no rule and says so. A series gets no rule when its period or
+`FirstDateTime` disagrees with [MS-OXOCAL], a deleted date is not one the rule
+generates, or a moved occurrence ends before it starts in UTC; one whose first
+occurrence was deleted is noted and written as no event. An event that ends when it
+starts has no `DTEND`, and one without a start has no reminder.
 
 ## Deleted Items from the store, and reconciled folder counts (#604)
 

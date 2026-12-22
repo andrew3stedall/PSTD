@@ -629,15 +629,18 @@ pub fn rrule(
     let mut parts = Vec::new();
     match (pattern.frequency, pattern.pattern) {
         (_, Pattern::Hijri { .. }) => return Err("hijri_pattern"),
+        // [MS-OXOCAL] 2.2.1.44.1: at most 999 days, 99 weeks or 99 months,
+        // and 12 months for a yearly series.
         (Frequency::Daily, Pattern::Day) => {
-            if pattern.period == 0 || !pattern.period.is_multiple_of(1440) {
+            if !(1..=999).contains(&(pattern.period / 1440)) || !pattern.period.is_multiple_of(1440)
+            {
                 return Err("daily_period");
             }
             parts.push("FREQ=DAILY".to_string());
             parts.push(format!("INTERVAL={}", pattern.period / 1440));
         }
         (Frequency::Daily | Frequency::Weekly, Pattern::Week { days }) => {
-            if pattern.period == 0 {
+            if !(1..=99).contains(&pattern.period) {
                 return Err("week_period");
             }
             parts.push("FREQ=WEEKLY".to_string());
@@ -650,7 +653,7 @@ pub fn rrule(
         }
         (Frequency::Monthly | Frequency::Yearly, month_pattern) => {
             let yearly = pattern.frequency == Frequency::Yearly;
-            if pattern.period == 0 || (yearly && !pattern.period.is_multiple_of(12)) {
+            if !(1..=99).contains(&pattern.period) || (yearly && pattern.period != 12) {
                 return Err("month_period");
             }
             if yearly {
@@ -693,6 +696,9 @@ pub fn rrule(
     if start_on_pattern(pattern) != Some(true) {
         return Err("start_date_off_pattern");
     }
+    if first_date_time(pattern) != Some(pattern.first_date_time) {
+        return Err("first_date_time");
+    }
     match pattern.end {
         RecurrenceEnd::Never => {}
         RecurrenceEnd::AfterOccurrences(count) => parts.push(format!("COUNT={count}")),
@@ -729,7 +735,104 @@ pub fn cancelled_instance_dates(recurrence: &AppointmentRecurrence) -> Vec<u32> 
 /// RFC 5545 always counts `DTSTART`, so a start off the pattern would add an
 /// occurrence Outlook never shows.
 fn start_on_pattern(pattern: &RecurrencePattern) -> Option<bool> {
+    days_match(pattern, local_from_minutes(pattern.start_date)?.date())
+}
+
+/// The first day of the week holding `date`, for weeks starting on
+/// `first_day_of_week` (0 is Sunday).
+fn week_start(date: NaiveDate, first_day_of_week: u32) -> NaiveDate {
+    let back = (date.weekday().num_days_from_sunday() + 7 - first_day_of_week) % 7;
+    date - Duration::days(i64::from(back))
+}
+
+/// Calendar months since January 1601.
+fn months_since_1601(date: NaiveDate) -> i64 {
+    i64::from(date.year() - 1601) * 12 + i64::from(date.month0())
+}
+
+/// Minutes from 1601-01-01 to a date's midnight.
+fn minutes_since_1601(date: NaiveDate) -> Option<u32> {
+    let epoch = NaiveDate::from_ymd_opt(1601, 1, 1)?;
+    u32::try_from((date - epoch).num_minutes()).ok()
+}
+
+/// The `FirstDateTime` a Gregorian pattern's `StartDate`, `Period` and
+/// `FirstDOW` give ([MS-OXOCAL] 2.2.1.44.1.1).
+fn first_date_time(pattern: &RecurrencePattern) -> Option<u32> {
     let start = local_from_minutes(pattern.start_date)?.date();
+    match pattern.pattern {
+        Pattern::Day => pattern.start_date.checked_rem(pattern.period),
+        Pattern::Week { .. } => minutes_since_1601(week_start(start, pattern.first_day_of_week))?
+            .checked_rem(pattern.period.checked_mul(10080)?),
+        Pattern::Month { .. } | Pattern::MonthEnd { .. } | Pattern::MonthNth { .. } => {
+            let offset = months_since_1601(start).checked_rem(i64::from(pattern.period))?;
+            let month = NaiveDate::from_ymd_opt(1601, 1, 1)?
+                .checked_add_months(chrono::Months::new(u32::try_from(offset).ok()?))?;
+            minutes_since_1601(month)
+        }
+        Pattern::Hijri { .. } => None,
+    }
+}
+
+/// Whether a local midnight is one of the series' occurrence dates, its end
+/// aside: on or after `StartDate`, in a day, week or month congruent with
+/// `FirstDateTime` ([MS-OXOCAL] 2.2.1.44.1.2), and on the pattern's days.
+fn on_pattern(pattern: &RecurrencePattern, minutes: u32) -> Option<bool> {
+    if minutes < pattern.start_date {
+        return Some(false);
+    }
+    let date = local_from_minutes(minutes)?.date();
+    let first = pattern.first_date_time;
+    let congruent = match pattern.pattern {
+        Pattern::Day => minutes.checked_sub(first)?.is_multiple_of(pattern.period),
+        Pattern::Week { .. } => minutes_since_1601(week_start(date, pattern.first_day_of_week))?
+            .checked_sub(first)?
+            .is_multiple_of(pattern.period.checked_mul(10080)?),
+        Pattern::Month { .. } | Pattern::MonthEnd { .. } | Pattern::MonthNth { .. } => {
+            let first = local_from_minutes(first)?.date();
+            (months_since_1601(date) - months_since_1601(first))
+                .checked_rem(i64::from(pattern.period))?
+                == 0
+        }
+        Pattern::Hijri { .. } => return None,
+    };
+    Some(congruent && days_match(pattern, date)?)
+}
+
+/// Whether every deleted date is an occurrence of the series, within its
+/// end date or count; a derived rule has checked its fields.
+pub fn deleted_dates_on_pattern(recurrence: &AppointmentRecurrence) -> bool {
+    let pattern = &recurrence.pattern;
+    let mut wanted: std::collections::HashSet<u32> =
+        pattern.deleted_instance_dates.iter().copied().collect();
+    let Some(&last) = wanted.iter().max() else {
+        return true;
+    };
+    let (last, limit) = match pattern.end {
+        RecurrenceEnd::AfterDate => (last.min(pattern.end_date), u32::MAX),
+        RecurrenceEnd::AfterOccurrences(count) => (last, count),
+        RecurrenceEnd::Never => (last, u32::MAX),
+    };
+    let (mut day, mut count) = (pattern.start_date, 0u32);
+    while day <= last && count < limit && !wanted.is_empty() {
+        match on_pattern(pattern, day) {
+            Some(true) => {
+                count += 1;
+                wanted.remove(&day);
+            }
+            Some(false) => {}
+            None => return false,
+        }
+        let Some(next) = day.checked_add(1440) else {
+            break;
+        };
+        day = next;
+    }
+    wanted.is_empty()
+}
+
+/// Whether a date falls on the pattern's days, its period aside.
+fn days_match(pattern: &RecurrencePattern, start: NaiveDate) -> Option<bool> {
     let weekday_bit = 1u32 << start.weekday().num_days_from_sunday();
     let last_day = |date: NaiveDate| {
         let next = if date.month() == 12 {
@@ -1094,6 +1197,10 @@ pub(crate) mod tests {
                 start_on_pattern(&moved) == Some(true)
             })
             .unwrap_or(start);
+        // And FirstDateTime agrees with it, when it can.
+        if let Some(first) = first_date_time(&recurrence.pattern) {
+            recurrence.pattern.first_date_time = first;
+        }
         recurrence
     }
 

@@ -4,7 +4,7 @@ use chrono::NaiveDateTime;
 
 use crate::output::ids;
 use crate::output::metadata::{CalendarRecord, MessageRecord};
-use crate::pst::appointment::AppointmentFields;
+use crate::pst::appointment::{AppointmentFields, FIRST_OCCURRENCE_DELETED};
 use crate::pst::recurrence::{transition_in, TimeZoneRule, TransitionRule};
 
 /// Calendar records for appointment-class messages. `appointments` holds the
@@ -142,6 +142,8 @@ fn derived_properties(record: &CalendarRecord) -> Vec<&'static str> {
             .get(*field)
             .is_some_and(|origin| origin.starts_with("derived:"))
     })
+    // A reminder is written only for an event with a start.
+    .filter(|(field, _)| *field != "alarm_minutes_before" || record.dtstart.is_some())
     .map(|(_, property)| property)
     .collect()
 }
@@ -278,6 +280,15 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
         output.push_str(&vtimezone(zone));
     }
     for record in records {
+        // A series whose first occurrence is gone, with no rule to give the
+        // rest, has no event to write; its record keeps what is known.
+        if record
+            .recurrence_status
+            .split("; ")
+            .any(|part| part == FIRST_OCCURRENCE_DELETED)
+        {
+            continue;
+        }
         // The rule expands in local time; a record without one keeps UTC.
         let zone = record
             .recurrence_rule
@@ -309,7 +320,12 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
                 zone,
             ));
         }
-        if let Some(end) = record.dtend.as_deref() {
+        // RFC 5545 3.6.1: DTEND is after DTSTART; an instant event has none.
+        if let Some(end) = record
+            .dtend
+            .as_deref()
+            .filter(|end| Some(*end) != record.dtstart.as_deref())
+        {
             output.push_str(&instance("DTEND", end, record.dtend_local.as_deref(), zone));
         }
         if record.all_day == Some(true) {
@@ -350,7 +366,7 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
             escape_ical(&record.exception_status),
             escape_ical(&record.alarm_status),
         ));
-        if let Some(minutes) = record.alarm_minutes_before {
+        if let (Some(minutes), Some(_)) = (record.alarm_minutes_before, &record.dtstart) {
             output.push_str(&valarm(minutes));
         }
         output.push_str("END:VEVENT\r\n");
@@ -370,7 +386,9 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
                 output.push_str(&format!("SUMMARY:{}\r\n", escape_ical(summary)));
             }
             output.push_str(&format!("DTSTART:{}\r\n", escape_ical(&occurrence.start)));
-            output.push_str(&format!("DTEND:{}\r\n", escape_ical(&occurrence.end)));
+            if occurrence.end != occurrence.start {
+                output.push_str(&format!("DTEND:{}\r\n", escape_ical(&occurrence.end)));
+            }
             if let Some(location) = occurrence
                 .location
                 .as_deref()
@@ -387,11 +405,16 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
             if let Some(busy) = occurrence.busy_status.as_deref().and_then(cdo_busy_status) {
                 output.push_str(&format!("X-MICROSOFT-CDO-BUSYSTATUS:{busy}\r\n"));
             }
+            let mut derived = vec!["RECURRENCE-ID", "DTSTART"];
+            if occurrence.end != occurrence.start {
+                derived.push("DTEND");
+            }
+            if occurrence.alarm_minutes_before.is_some() {
+                derived.push("TRIGGER");
+            }
+            output.push_str(&format!("X-PSTD-DERIVED:{}\r\n", derived.join("\\,")));
             if let Some(minutes) = occurrence.alarm_minutes_before {
-                output.push_str("X-PSTD-DERIVED:RECURRENCE-ID\\,DTSTART\\,DTEND\\,TRIGGER\r\n");
                 output.push_str(&valarm(minutes));
-            } else {
-                output.push_str("X-PSTD-DERIVED:RECURRENCE-ID\\,DTSTART\\,DTEND\r\n");
             }
             output.push_str("END:VEVENT\r\n");
         }
@@ -630,6 +653,48 @@ mod tests {
         assert_ne!(records[0].uid, "0400AB");
         assert_eq!(records[0].clean_global_object_id.as_deref(), Some("0400AB"));
         assert!(!records[0].field_sources.contains_key("uid"));
+    }
+
+    #[test]
+    fn an_instant_event_has_no_end_and_an_alarm_needs_a_start() {
+        let mut series = evening_series();
+        series.dtend = series.dtstart.clone();
+        series.occurrences[0].end = series.occurrences[0].start.clone();
+        let ics = serialize_icalendar(&build_calendar_records(
+            &[appointment()],
+            &HashMap::from([("msg-appointment".to_string(), series)]),
+        ));
+        assert!(!ics.contains("DTEND"), "{ics}");
+
+        let mut series = evening_series();
+        series.dtstart = None;
+        series.recurrence_rule = None;
+        series.occurrences.clear();
+        series.field_sources.insert(
+            "alarm_minutes_before".to_string(),
+            "derived:PidLidReminderSet+PidLidReminderDelta".to_string(),
+        );
+        let ics = serialize_icalendar(&build_calendar_records(
+            &[appointment()],
+            &HashMap::from([("msg-appointment".to_string(), series)]),
+        ));
+        assert!(!ics.contains("VALARM") && !ics.contains("TRIGGER"), "{ics}");
+    }
+
+    #[test]
+    fn a_series_without_its_first_occurrence_or_a_rule_writes_no_event() {
+        let mut series = evening_series();
+        series.recurrence_rule = None;
+        series.recurrence_status = format!(
+            "recurrence_rule_not_derived; reason=time_zone_unavailable; {}",
+            crate::pst::appointment::FIRST_OCCURRENCE_DELETED
+        );
+        let records = build_calendar_records(
+            &[appointment()],
+            &HashMap::from([("msg-appointment".to_string(), series)]),
+        );
+        assert_eq!(records.len(), 1);
+        assert!(!serialize_icalendar(&records).contains("BEGIN:VEVENT"));
     }
 
     #[test]
