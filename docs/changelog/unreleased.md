@@ -136,6 +136,12 @@ a decoded `child_folder_count`, and `item_routing_counts.jsonl` adds
 `associated_item_count`, `deleted_item_count` and a `count_status` that compares
 decoded items with each folder's own counts.
 
+## A plan for fewer disk reads per search (#720)
+
+Parts of 40,000 messages instead of 5,000 cut the estimated reads of a search over 45M messages from about
+2,000 to 540, with the same hits in a 1M test. [The plan](../operations/search-index-fewer-reads-plan.md) starts with
+changes that keep the index format.
+
 ## Storage-only search of 45M messages is limited by disk reads (#716)
 
 On CPU_X64_S (3 vCPU, 13 GiB) with a 30,000 IOPS volume and no preload, every search finished within one
