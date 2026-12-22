@@ -9,6 +9,7 @@ pub mod bth;
 pub mod capability;
 #[path = "compatibility_m21.rs"]
 pub mod compatibility;
+pub mod contact;
 pub mod crypto;
 pub mod data_tree;
 pub mod embedded_graph;

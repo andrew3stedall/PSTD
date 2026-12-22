@@ -246,7 +246,7 @@ fn valarm(minutes: u32) -> String {
 }
 
 /// RFC 5545 3.1: lines longer than 75 octets continue after CRLF and a space.
-fn fold(content: &str) -> String {
+pub(crate) fn fold(content: &str) -> String {
     let mut output = String::with_capacity(content.len());
     for line in content.split_terminator("\r\n") {
         let mut width = 0;

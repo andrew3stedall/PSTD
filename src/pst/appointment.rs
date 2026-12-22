@@ -26,12 +26,12 @@ const PTYP_STRING8: u16 = 0x001e;
 const PTYP_TIME: u16 = 0x0040;
 const PTYP_BINARY: u16 = 0x0102;
 
-/// One named property PSTD reads for appointments.
+/// One named property PSTD reads, by property set and LID.
 #[derive(Clone, Copy)]
-struct Named {
-    set: &'static str,
-    lid: u32,
-    name: &'static str,
+pub(crate) struct Named {
+    pub(crate) set: &'static str,
+    pub(crate) lid: u32,
+    pub(crate) name: &'static str,
 }
 
 const START_WHOLE: Named = named(PSETID_APPOINTMENT, 0x820d, "PidLidAppointmentStartWhole");
@@ -48,7 +48,7 @@ const REMINDER_DELTA: Named = named(PSETID_COMMON, 0x8501, "PidLidReminderDelta"
 const GLOBAL_OBJECT_ID: Named = named(PSETID_MEETING, 0x0003, "PidLidGlobalObjectId");
 const CLEAN_GLOBAL_OBJECT_ID: Named = named(PSETID_MEETING, 0x0023, "PidLidCleanGlobalObjectId");
 
-const fn named(set: &'static str, lid: u32, name: &'static str) -> Named {
+pub(crate) const fn named(set: &'static str, lid: u32, name: &'static str) -> Named {
     Named { set, lid, name }
 }
 
@@ -112,7 +112,7 @@ pub struct AppointmentFields {
 
 /// Raw bytes of one named property, if the map knows it and the context
 /// holds a resolved value with that type.
-fn raw<'a>(
+pub(crate) fn raw<'a>(
     context: &'a PropertyContext,
     names: &NameToIdMap,
     property: Named,
@@ -124,7 +124,7 @@ fn raw<'a>(
     (value.status != UNRESOLVED_REFERENCE_STATUS).then_some(value.raw.as_slice())
 }
 
-fn typed(
+pub(crate) fn typed(
     context: &PropertyContext,
     names: &NameToIdMap,
     property: Named,
@@ -142,14 +142,18 @@ fn boolean(context: &PropertyContext, names: &NameToIdMap, property: Named) -> O
     }
 }
 
-fn integer(context: &PropertyContext, names: &NameToIdMap, property: Named) -> Option<i32> {
+pub(crate) fn integer(
+    context: &PropertyContext,
+    names: &NameToIdMap,
+    property: Named,
+) -> Option<i32> {
     match typed(context, names, property, PTYP_INTEGER32, None)? {
         TypedValue::Integer32(value) => Some(value),
         _ => None,
     }
 }
 
-fn text(
+pub(crate) fn text(
     context: &PropertyContext,
     names: &NameToIdMap,
     property: Named,
@@ -166,7 +170,11 @@ fn text(
 }
 
 /// A PtypTime value as UTC.
-fn time(context: &PropertyContext, names: &NameToIdMap, property: Named) -> Option<NaiveDateTime> {
+pub(crate) fn time(
+    context: &PropertyContext,
+    names: &NameToIdMap,
+    property: Named,
+) -> Option<NaiveDateTime> {
     match typed(context, names, property, PTYP_TIME, None)? {
         TypedValue::Time(value) => DateTime::parse_from_rfc3339(value.utc.as_deref()?)
             .ok()

@@ -283,6 +283,7 @@ struct DecodeStats {
     evidence: Vec<EvidenceRecord>,
     /// Appointment fields by message key, from archive-path named properties.
     appointments: Vec<(String, crate::pst::appointment::AppointmentFields)>,
+    contacts: Vec<(String, crate::pst::contact::ContactFields)>,
     table_probe_collector: TcRunProbeCollector,
     compatibility_triage: Vec<CompatibilityTriageRecord>,
     subnode_decode_attempts: usize,
@@ -757,6 +758,22 @@ fn extract_metadata_with_limits(
                         stats.appointments.push((
                             message.message_key.clone(),
                             crate::pst::appointment::appointment_fields(
+                                &properties.context,
+                                &named_properties,
+                                selected_charset,
+                            ),
+                        ));
+                    }
+                    // So do most contact fields.
+                    if archive
+                        && message
+                            .message_class
+                            .as_deref()
+                            .is_some_and(crate::output::contact::is_contact_class)
+                    {
+                        stats.contacts.push((
+                            message.message_key.clone(),
+                            crate::pst::contact::contact_fields(
                                 &properties.context,
                                 &named_properties,
                                 selected_charset,
@@ -1287,7 +1304,9 @@ fn extract_metadata_with_limits(
         &attachment_payloads,
     );
     let special_items = build_special_items(&messages, &bodies, &body_payloads);
-    let contacts = build_contact_records(&messages);
+    let contact_fields: HashMap<String, crate::pst::contact::ContactFields> =
+        std::mem::take(&mut stats.contacts).into_iter().collect();
+    let contacts = build_contact_records(&messages, &contact_fields);
     let appointments: HashMap<String, crate::pst::appointment::AppointmentFields> =
         std::mem::take(&mut stats.appointments)
             .into_iter()
