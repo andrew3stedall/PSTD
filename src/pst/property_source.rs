@@ -113,19 +113,24 @@ impl RootLeaf {
         })
     }
 
-    fn lookup(&self, nid: u32) -> Option<(BlockId, Option<BlockId>)> {
+    /// The same answers as the tree walk in `lookup_subnode_entry`: absent,
+    /// found once, or an error for a repeated NID or a zero data block.
+    fn lookup(&self, nid: u32) -> Result<Option<(BlockId, Option<BlockId>)>, &'static str> {
         let i = self.entries.partition_point(|entry| local_nid(entry) < nid);
-        let entry = self.entries.get(i)?;
-        if local_nid(entry) != nid
-            || entry.data_block_id.0 == 0
-            || self
-                .entries
-                .get(i + 1)
-                .is_some_and(|next| local_nid(next) == nid)
-        {
-            return None;
+        let matches: Vec<&SubnodeEntry> = self.entries[i..]
+            .iter()
+            .take_while(|entry| local_nid(entry) == nid)
+            .collect();
+        // The tree walk stops at the first zero data block, so that error
+        // wins over a repeat here too.
+        if matches.iter().any(|entry| entry.data_block_id.0 == 0) {
+            return Err("subnode_entry_zero_data_block");
         }
-        Some((entry.data_block_id, entry.subnode_block_id))
+        match matches.as_slice() {
+            [] => Ok(None),
+            [entry] => Ok(Some((entry.data_block_id, entry.subnode_block_id))),
+            _ => Err("subnode_nid_repeated"),
+        }
     }
 }
 
@@ -138,64 +143,83 @@ pub(crate) fn find_subnode_entry(
     bbt: &BbtIndex,
     limits: ParserLimits,
 ) -> Option<(BlockId, Option<BlockId>)> {
+    lookup_subnode_entry(root, nid, reader, bbt, limits)
+        .ok()
+        .flatten()
+}
+
+/// Find a subnode's data and child-subnode blocks. `Ok(None)` means the tree
+/// was read whole and has no entry for `nid`; an error means the tree could
+/// not be read, or names `nid` more than once, so absence is not proven.
+pub(crate) fn lookup_subnode_entry(
+    root: BlockId,
+    nid: u32,
+    reader: &PstByteReader,
+    bbt: &BbtIndex,
+    limits: ParserLimits,
+) -> Result<Option<(BlockId, Option<BlockId>)>, &'static str> {
+    const MALFORMED: &str = "subnode_block_malformed";
     if let Some(leaf) = reader
         .message_blocks()
         .and_then(|blocks| blocks.root_leaf.as_ref())
     {
-        if leaf.reference.block_id == root && bbt.lookup(root)? == leaf.reference {
+        if leaf.reference.block_id == root
+            && bbt.lookup(root).ok_or("subnode_root_not_in_bbt")? == leaf.reference
+        {
             if leaf.reference.size > limits.max_block_bytes {
-                return None;
+                return Err("subnode_block_exceeds_limit");
             }
             return leaf.lookup(nid);
         }
     }
-    let width = reader.bid_width().ok()?;
+    let width = reader.bid_width().map_err(|_| "bid_width_unknown")?;
     let header = if width == 4 { 4 } else { 8 };
     let mut pending = vec![(root, 0)];
     let mut seen = HashSet::new();
     let mut matches = Vec::new();
     while let Some((bid, depth)) = pending.pop() {
         if depth > limits.max_subnode_depth || !seen.insert(bid) {
-            return None;
+            return Err("subnode_tree_depth_or_cycle");
         }
-        let payload = payload_for_read(reader, bbt, bid, limits).ok()?;
+        let payload =
+            payload_for_read(reader, bbt, bid, limits).map_err(|_| "subnode_block_unreadable")?;
         let bytes = &payload.bytes;
         if bytes.len() < header || bytes[0] != 2 || bytes[1] > 1 {
-            return None;
+            return Err(MALFORMED);
         }
         if bytes[1] == 0 {
-            for entry in subnode_entries(&payload)? {
+            for entry in subnode_entries(&payload).ok_or(MALFORMED)? {
                 if local_nid(&entry) == nid {
                     if entry.data_block_id.0 == 0 {
-                        return None;
+                        return Err("subnode_entry_zero_data_block");
                     }
                     matches.push((entry.data_block_id, entry.subnode_block_id));
                 }
             }
             continue;
         }
-        let count = u16::from_le_bytes(bytes[2..4].try_into().ok()?) as usize;
+        let count = u16::from_le_bytes(bytes[2..4].try_into().map_err(|_| MALFORMED)?) as usize;
         let stride = width * 2;
         if count == 0 || header + count * stride != bytes.len() {
-            return None;
+            return Err(MALFORMED);
         }
         for entry in bytes[header..].chunks_exact(stride) {
             let field = &entry[width..];
             let child = if width == 4 {
-                u64::from(u32::from_le_bytes(field.try_into().ok()?))
+                u64::from(u32::from_le_bytes(field.try_into().map_err(|_| MALFORMED)?))
             } else {
-                u64::from_le_bytes(field.try_into().ok()?)
+                u64::from_le_bytes(field.try_into().map_err(|_| MALFORMED)?)
             };
             if child == 0 {
-                return None;
+                return Err(MALFORMED);
             }
             pending.push((BlockId(child), depth + 1));
         }
     }
-    if matches.len() == 1 {
-        Some(matches[0])
-    } else {
-        None
+    match matches.as_slice() {
+        [] => Ok(None),
+        [found] => Ok(Some(*found)),
+        _ => Err("subnode_nid_repeated"),
     }
 }
 
@@ -271,6 +295,8 @@ mod tests {
             (0x33f, 0),
             (0x35f, 0x204),
             (0x35f, 0x204),
+            (0x39f, 0x200),
+            (0x39f, 0),
         ]);
         entries[36..40].copy_from_slice(&1u32.to_le_bytes());
         let (file, mut bbt) = fixture(&[
@@ -288,10 +314,29 @@ mod tests {
         };
         let scoped = reader.for_message(&bbt, Some(&reference), limits);
         assert!(scoped.message_blocks().unwrap().root_leaf.is_some());
-        for nid in [0x31f, 0x33f, 0x35f, 0x37f] {
+        for nid in [0x31f, 0x33f, 0x35f, 0x37f, 0x39f] {
             assert_eq!(
                 find_subnode_entry(root, nid, &scoped, &bbt, limits),
                 find_subnode_entry(root, nid, &reader, &bbt, limits)
+            );
+        }
+        // The cached leaf and the tree walk give the same fallible answers:
+        // a repeated NID or a zero data block is an error, not an absence.
+        for (nid, expected) in [
+            (0x31f, Err("subnode_nid_repeated")),
+            (0x33f, Err("subnode_entry_zero_data_block")),
+            (0x35f, Err("subnode_nid_repeated")),
+            // A repeated NID with a zero data block reports the zero block.
+            (0x39f, Err("subnode_entry_zero_data_block")),
+            (0x37f, Ok(None)),
+        ] {
+            assert_eq!(
+                lookup_subnode_entry(root, nid, &scoped, &bbt, limits),
+                expected
+            );
+            assert_eq!(
+                lookup_subnode_entry(root, nid, &reader, &bbt, limits),
+                expected
             );
         }
         let strict = ParserLimits {

@@ -279,6 +279,65 @@ cannot be read), or loaded, with entry and skip counts.
 | `opaque_type_raw_only` | ServerId, Restriction, RuleAction, Unspecified or Null |
 | `unsupported_type_raw_only` | not a MAPI datatype |
 
+### Table evidence
+
+For each top-level message with a recipient table (subnode `0x692`) or attachment
+table (subnode `0x671`), `data/evidence.jsonl` has one `evidence_kind=table_context`
+row. Its `status` is either `table_parsed; rows=…; columns=…; cells=…;
+unresolved_cells=…; width_mismatch_cells=…` or `table_structure_unreadable;
+reason=…`. A table that cannot be read structurally gives only this row, never a
+partial set of cells. That includes:
+
+- a message subnode tree that cannot be read, or that names the table more than
+  once (`reason=subnode lookup failed: …`);
+- a table that repeats a column tag, or a row-matrix row that does not start with
+  the `dwRowID` its row-index entry gives;
+- a table whose columns are not laid out as [MS-PST] 2.3.4.1 and 2.3.4.4.1 require: the
+  4-byte row id and row version columns at offsets 0 and 4 with existence bits 0
+  and 1, no two columns sharing bytes, columns listed in ascending tag order, each
+  8- or 4-byte, 2-byte and 1-byte column within its TCINFO region (no other widths)
+  and starting on a 4-byte (8- and 4-byte cells) or 2-byte boundary, a 4-byte
+  region that ends on a 4-byte boundary and a 2-byte region of whole 2-byte cells,
+  and a cell existence bitmap of exactly one bit per column;
+- a row-matrix block holding more than 8,176 (Unicode) or 8,180 (ANSI) bytes, rows
+  larger than such a block, a block other than the last that does not hold exactly
+  as many whole rows as fit or is not 8,192 bytes with its trailer and alignment
+  (it holds 8,112 (Unicode) or 8,116 (ANSI) bytes or fewer), or a last block that
+  ends with part of a row (dead space at the end of a last data block, too few bytes
+  for another row in the block its trailer and 64-byte alignment make, is ignored,
+  as [MS-PST] 2.3.4.4 requires);
+- row-matrix data blocks that hold another number of bytes than an XBLOCK above
+  them (the root or one under an XXBLOCK) declares in its `lcbTotal`;
+- a row matrix with rows the row index does not name, that cannot be read even
+  though the row index is empty, or that is stored (a nonzero `hnidRows`) but holds
+  no rows.
+
+The recipient and attachment records still read the indexed rows of a table that
+only fails the layout, block or row-count checks, unless another column is stored over
+the row id and a block is too large, rows are larger than any block, or a block other
+than the last is not full: no row's `dwRowID` can then show where the rows belong, so
+the table is not read at all. A partial row at the end of the last block moves no row,
+so the rows before it are still read. A message with no table subnode
+has no row.
+
+A parsed table then has one `evidence_kind=table_cell` row per cell that the row's
+cell-existence bitmap marks as set, in row then column order. A cell that is not set
+has no row, so a missing value is never shown as zero or empty. The `source_ref` ends
+`:row_<index>:row_id_0x<id>:column_0x<tag>`, where `<index>` is the row's position in
+row-matrix (`dwRowIndex`) order. Cell rows carry the same identity, typed value and `named_property`
+fields as property rows. Fixed-width types are read from the row. Strings, binary,
+GUIDs and multi-valued types are 4-byte HNIDs resolved through the heap or the
+table's subnodes; a set cell whose HNID is 0 is an empty value. A `PtypObject` cell
+that is a heap ID resolves to its 8-byte object descriptor (an ID of 0 is
+unresolved, and an allocation of another size is a width mismatch); a subnode NID is kept as stored. Cells of unclassified types (`PtypUnspecified`, `PtypNull` or unknown codes)
+are kept as stored and never dereferenced. Their `status` is one of these:
+
+- `cell_present`;
+- `cell_reference_unresolved`, with `decode_status=hnid_unresolved` and the stored
+  4-byte reference as raw bytes, when the heap allocation or subnode cannot be found
+  or loaded within limits;
+- `cell_column_width_mismatch`, with `decode_status=malformed_length`.
+
 ### Attachments
 
 Attachment records should preserve known metadata even when payload bytes are unavailable, empty, unsupported, or deferred. Every attachment has a deterministic `attachment_key` and owning `message_key`. Raw extracted bytes remain files in TAR by default, or can be written beneath the extraction root with `--attachment-storage disk|both`. The root `attachments.jsonl` sidecar produced by disk mode links the ID to its materialized path; `pstd::output::attachment_store::retrieve_attachment_by_id` validates the ID, path, size, and SHA-256 before returning bytes. A method-`5` record may carry `embedded_message_key` to link a separately emitted child; that optional field does not imply that an EML payload exists at `archive_path`.
