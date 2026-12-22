@@ -14,6 +14,7 @@ records are unchanged, except that a table is no longer read when it repeats a c
 existence bitmap overlaps the row id, a row does not carry the row id its index entry
 gives, or another column is stored over the row id and a row-matrix block is not full or
 holds more than a block's bytes.
+
 ## Deleted Items from the store, and reconciled folder counts (#604)
 
 Deleted Items is now the folder the message store names as its wastebasket, checked

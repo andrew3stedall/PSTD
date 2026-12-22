@@ -295,11 +295,13 @@ partial set of cells. That includes:
 - a table whose columns are not laid out as [MS-PST] 2.3.4.1 and 2.3.4.4.1 require: the
   4-byte row id and row version columns at offsets 0 and 4 with existence bits 0
   and 1, no two columns sharing bytes, columns listed in ascending tag order, each
-  8- or 4-byte, 2-byte and 1-byte column within its TCINFO region, and a cell
+  8- or 4-byte, 2-byte and 1-byte column within its TCINFO region (no other widths)
+  and starting on a 4-byte (8- and 4-byte cells) or 2-byte boundary, and a cell
   existence bitmap of exactly one bit per column;
 - a row-matrix block holding more than 8,176 (Unicode) or 8,180 (ANSI) bytes, rows
   larger than such a block, or a block other than the last that does not hold as
-  many whole rows as fit or leaves 64 or more of its bytes unused;
+  many whole rows as fit or leaves 64 or more of its bytes unused, or a last block
+  that ends with part of a row;
 - a row matrix with rows the row index does not name, or that cannot be read even
   though the row index is empty.
 

@@ -281,7 +281,7 @@ fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> 
             "rows of {row_size} bytes fit in no {limit}-byte block"
         ));
     }
-    let (_, full) = matrix.split_last()?;
+    let (last, full) = matrix.split_last()?;
     // Inferred from the block size: the block, its trailer and its 64-byte
     // alignment fill 8,192 bytes, so a full block leaves fewer than 64 of its
     // bytes unused.
@@ -292,6 +292,16 @@ fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> 
                 "row matrix block {index} holds {} bytes, not a full block of {rows} rows",
                 matrix[index].len()
             )
+        })
+        // The last block holds whole rows only.
+        .or_else(|| {
+            let partial = last.len() % row_size;
+            (partial != 0).then(|| {
+                format!(
+                    "row matrix block {} ends with {partial} bytes of a partial row",
+                    full.len()
+                )
+            })
         })
 }
 
@@ -344,13 +354,8 @@ fn check_column_layout(columns: &[TcColumnDescriptor], boundaries: [u16; 4]) -> 
     }
     // 8- and 4-byte cells end by TCI_4b, 2-byte cells by TCI_2b and 1-byte
     // cells by TCI_1b, each region starting where the last ends ([MS-PST]
-    // 2.3.4.1).
+    // 2.3.4.1); [`TcInfo::parse`] already keeps the regions in order.
     let [four, two, one, _] = boundaries.map(usize::from);
-    if four > two || two > one {
-        return Err(format!(
-            "table regions end at {four}, {two} and {one}, not in order"
-        ));
-    }
     for column in columns {
         let start = usize::from(column.data_offset);
         let end = start + usize::from(column.data_size);
@@ -369,6 +374,16 @@ fn check_column_layout(columns: &[TcColumnDescriptor], boundaries: [u16; 4]) -> 
         if start < region.start || end > region.end {
             return Err(format!(
                 "table column 0x{:08x} of {} bytes lies outside its width's region",
+                column.property_tag, column.data_size
+            ));
+        }
+        // Cells are packed from the row's start in width order, so 8- and
+        // 4-byte cells start on a 4-byte boundary and 2-byte cells on a
+        // 2-byte one ([MS-PST] 2.3.4.4.1).
+        let alignment = usize::from(column.data_size.min(4));
+        if !start.is_multiple_of(alignment) {
+            return Err(format!(
+                "table column 0x{:08x} of {} bytes starts at {start}, not on a {alignment}-byte boundary",
                 column.property_tag, column.data_size
             ));
         }
@@ -1255,8 +1270,21 @@ mod tests {
         assert!(narrow(17, 16)
             .unwrap_err()
             .contains("outside its width's region"));
-        let error = check_column_layout(&good, [16, 15, 16, 17]).unwrap_err();
-        assert!(error.contains("not in order"), "{error}");
+        // In their regions and overlapping nothing, but not aligned.
+        let row = [
+            descriptor(PID_TAG_LTP_ROW_ID, 0, 4, 0),
+            descriptor(PID_TAG_LTP_ROW_VER, 4, 4, 1),
+        ];
+        for (bad, boundaries) in [
+            (descriptor(0x6802_0003, 9, 4, 2), [16, 16, 16, 17]),
+            (descriptor(0x6802_0014, 10, 8, 2), [24, 24, 24, 25]),
+            (descriptor(0x6800_0002, 9, 2, 2), [8, 12, 12, 13]),
+        ] {
+            let mut columns = row.to_vec();
+            columns.push(bad);
+            let error = check_column_layout(&columns, boundaries).unwrap_err();
+            assert!(error.contains("-byte boundary"), "{error}");
+        }
         for (index, moved) in [
             (2, descriptor(PID_TAG_LTP_ROW_ID, 16, 4, 0)),
             (2, descriptor(PID_TAG_LTP_ROW_ID, 0, 4, 1)),
@@ -1390,6 +1418,16 @@ mod tests {
             Some("row matrix block 0 holds 8160 bytes, not a full block of 481 rows")
         );
         assert_eq!(short_matrix_block(&[vec![0; 8180], short], row, 4), None);
+        // The last block holds whole rows only, a lone block or a row
+        // matrix of one stray byte included.
+        assert_eq!(
+            short_matrix_block(&[vec![0; 8176 / row * row], vec![0; 20]], row, 8).as_deref(),
+            Some("row matrix block 1 ends with 3 bytes of a partial row")
+        );
+        assert_eq!(
+            short_matrix_block(&[vec![0; 1]], row, 8).as_deref(),
+            Some("row matrix block 0 ends with 1 bytes of a partial row")
+        );
         // Whole rows that leave 64 or more bytes unused do not fill 8,192.
         assert!(short_matrix_block(&[vec![0; 63 * 128], vec![0; 128]], 128, 8).is_some());
         assert!(short_matrix_block(&[vec![0; 8112], vec![0; 128]], 128, 8).is_some());
