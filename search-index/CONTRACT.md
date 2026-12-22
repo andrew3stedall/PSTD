@@ -57,7 +57,7 @@ build.
 ## Commands
 
 ```text
-mail-index build   --input DIR --root DIR [--threads N] [--memory-mb N] [--part-text-mib N]
+mail-index build   --input DIR --root DIR [--threads N] [--memory-mb N] [--part-text-mib N] [--attachment-words N]
 mail-index pairs   --root DIR --manifest SHA [--threads N]
 mail-index compact --root DIR --manifest SHA --run ID [--small-docs N] [--threads N] [--memory-mb N]
 mail-index query   --root DIR --manifest SHA --queries FILE
@@ -73,7 +73,14 @@ default. `pairs` publishes a generation with pair packs, which let phrases of fr
 
 Peak resident memory stays under 1.25 x memory-mb + 64 MiB, for memory-mb from
 256 up, as long as one message's text is below an eighth of memory-mb. A larger message may fail with a clear
-error. It must not be truncated.
+error. It must not be truncated, except by `--attachment-words`.
+
+`--attachment-words N` indexes only the first N words of each attachment's text. There is no limit by
+default. Later words cannot be found, and `ordered` and phrases do not match across the cut. Subjects,
+bodies and attachment names are never cut. Words are counted in the text as exported, before
+normalisation. The text after the cut is still checked but takes no memory. A cut attachment stays
+INDEXED and hits do not mark it. The manifest records the limit, and a delta must be built with the same
+one as its parent. `compact` and `pairs` keep it. Another limit needs a new bootstrap.
 
 An exploratory synthetic 1M-message worker-scaling run is recorded in
 [the build performance note](../docs/operations/search-index-build-scaling.md).
@@ -82,7 +89,8 @@ not a production sizing guarantee.
 
 `build`, `compact` and `pairs` print one JSON line on success:
 `{"status":"built","manifest":"<sha256>"}` or
-`{"status":"no_changes","manifest":"<parent sha256>"}`.
+`{"status":"no_changes","manifest":"<parent sha256>"}`. With `--attachment-words`, `build` adds
+`"attachments_cut":N`, the attachments of applied messages that this run cut.
 
 Failure means a nonzero exit, a message on stderr and no new manifest. Messages on
 stderr never include mail content.
@@ -104,6 +112,7 @@ Manifest keys:
 
 * `version`, `run`, `parent`, `policy_epoch`, `source_watermark`
 * `analyzer`: `id`, `unicode`, `lemma_sha256` and anything else that changes results
+* `attachment_words`: the limit given to `build`, absent without one
 * `work_digest`: SHA-256 over `msg_key NUL rev NUL source_seq NUL op LF` for each
   head row, in msg_key byte order. `compact` keeps the parent's value.
 * `counts`: `live_messages`, `suppressed_messages`, `tombstones`, `segments`,

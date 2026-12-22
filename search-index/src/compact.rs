@@ -329,6 +329,7 @@ pub fn compact(opt: &Options, root: &Path, digest: &str, run: &str, small: u64) 
         return Ok(Outcome {
             built: false,
             manifest: digest.into(),
+            attachments_cut: None,
         });
     };
     let store = Store::open(root)?;
@@ -465,5 +466,6 @@ pub fn compact(opt: &Options, root: &Path, digest: &str, run: &str, small: u64) 
             &new_hashes,
             opt.threads,
         )?,
+        attachments_cut: None,
     })
 }

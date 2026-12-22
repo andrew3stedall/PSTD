@@ -1,7 +1,7 @@
 //! Builds a generation from an export.
 use crate::{
     flow::{lock, parallel, Fault, Flow, Memory, Reserved},
-    input::{is_upsert, read_shard, Export, FileSpec, ShardSpec, Sink, Table},
+    input::{is_upsert, read_shard, AttachmentLimit, Export, FileSpec, ShardSpec, Sink, Table},
     pack::Finished,
     part::*,
     read::{PageCache, Reads},
@@ -1041,6 +1041,9 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
         if export.watermark < p.source_watermark || export.policy_epoch < p.policy_epoch {
             return Err("the delta is older than its parent".into());
         }
+        if p.attachment_words != opt.attachment_words {
+            return Err("--attachment-words differs from the parent index".into());
+        }
     }
     let store = Store::open(root)?;
     let runs = Runs {
@@ -1055,6 +1058,10 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
     }
     let (applied, dead) = (&changes.applied, std::mem::take(&mut changes.dead));
 
+    let limit = AttachmentLimit {
+        words: opt.attachment_words,
+        ..Default::default()
+    };
     let fault = Fault::default();
     let timings = Timings::new();
     let groups = plan_groups(&export.shards, input, opt.part_text)?;
@@ -1139,7 +1146,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                             reserved: 0,
                             max_doc: opt.memory / 8,
                         };
-                        read_shard(spec, input, &mut sink, prefetch_threads)?;
+                        read_shard(spec, input, &mut sink, prefetch_threads, &limit)?;
                         if !sink.batch.docs.is_empty() {
                             sink.send();
                         }
@@ -1170,7 +1177,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
                                 text: 0,
                                 max_doc: opt.memory / 8,
                             };
-                            read_shard(spec, input, &mut sink, 0)?;
+                            read_shard(spec, input, &mut sink, 0, &limit)?;
                             if bootstrap {
                                 runs.add(sorted_rows(&sink.heads))?;
                             }
@@ -1254,6 +1261,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
         return Ok(Outcome {
             built: false,
             manifest: parent.clone(),
+            attachments_cut: limit.words.map(|_| limit.cut.into_inner()),
         });
     }
     parts.sort_unstable_by_key(|p| p.0);
@@ -1300,6 +1308,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
         policy_epoch: export.policy_epoch,
         source_watermark: export.watermark,
         analyzer: AnalyzerId::current(),
+        attachment_words: opt.attachment_words,
         work_digest: digest.into_inner().unwrap_or_else(PoisonError::into_inner),
         counts,
         packs,
@@ -1318,6 +1327,7 @@ pub fn build(opt: &Options, input: &Path, root: &Path) -> Res<Outcome> {
     Ok(Outcome {
         built: true,
         manifest,
+        attachments_cut: limit.words.map(|_| limit.cut.into_inner()),
     })
 }
 

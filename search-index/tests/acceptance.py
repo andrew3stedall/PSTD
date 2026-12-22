@@ -658,6 +658,57 @@ class Generations(Base):
         now = {p["path"] for p in self.manifest(packed)["packs"]}
         self.assertGreater(sum(old[p] for p in old if p in now), .3 * sum(old.values()))
 
+    def test_attachment_word_limit(self):
+        """Only attachment text is cut, at the same word however it is split in chunks."""
+        long = "one two, three-four five"
+        mail = [
+            message("body", 9, "s", [long]),
+            message("whole", 8, files=[attached("a", text=["one two, three-four ... "])]),
+            message("single", 7, files=[attached("a", text=[long]), attached("b", text=["tail five"])]),
+            message("split", 6, files=[attached("a", text=["one t", "wo, three-fo", "ur", " ", "fi", "ve six"]),
+                                       attached("b", "five six seven eight nine.txt", ["tail"])]),
+        ]
+        build = lambda spec, *args, **k: self.build(self.export(spec), "--attachment-words", *args, **k)
+        content = lambda c: {"attachment": {"content": c}}
+        sha = build(self.spec([mail]), 4)
+        for clause, want in (
+                ({"phrase": "one two, three-four"}, ["whole", "single", "split"]),
+                ({"all": ["five"]}, ["single"]), ({"all": ["six"]}, []), ({"all": ["fi"]}, []),
+                ({"all": ["tail"]}, ["single", "split"])):
+            self.assertEqual(self.keys(sha, content(clause)), want, clause)
+        self.assertEqual(self.query(sha, [content({"all": ["five"]})])[0]["hits"][0]["matched_attachments"], ["b"])
+        self.assertEqual(self.keys(sha, {"body": {"all": ["five"]}}), ["body"])
+        self.assertEqual(self.keys(sha, {"attachment": {"name": {"all": ["nine"]}}}), ["split"])
+        self.assertEqual(self.manifest(sha)["attachment_words"], 4)
+        out = json.loads(self.run_exe("build", "--input", self.export(self.spec([mail])),
+                                      "--root", self.root, "--attachment-words", 4))
+        self.assertEqual(out["attachments_cut"], 2)
+        # Many small shards are read as groups.
+        many = build(self.spec([[m] for m in mail] + [[message(f"x{i}")] for i in range(8)]), 4)
+        self.assertEqual(self.keys(many, content({"all": ["five"]})), ["single"])
+        # A delta keeps the limit of its parent.
+        delta = self.spec([[message("new", 5, files=[attached("a", text=[long])])]], sha, watermark=2)
+        self.build(self.export(delta), fails=True)
+        build(delta, 5, fails=True)
+        new = build(delta, 4)
+        self.assertEqual(self.keys(new, content({"all": ["five"]})), ["single"])
+        packed = self.compact(new)
+        self.assertEqual(self.manifest(packed)["attachment_words"], 4)
+        # A limit above every attachment changes no pack, and none is recorded by default.
+        plain, high = self.build(self.export(self.spec([mail]))), build(self.spec([mail]), 300_000)
+        self.assertEqual(self.manifest(plain)["packs"], self.manifest(high)["packs"])
+        self.assertNotIn("attachment_words", self.manifest(plain))
+        build(self.spec([mail]), 0, fails=True)
+
+    def test_attachment_limit_saves_memory(self):
+        """An attachment too large for the memory budget can be indexed when it is cut."""
+        text = ["word " * 200_000] * 40
+        spec = self.spec([[message("big", 1, files=[attached("a", text=text)])]])
+        export = self.export(spec)
+        self.build(export, "--memory-mb", 256, fails=True)
+        sha = self.build(export, "--memory-mb", 256, "--attachment-words", 300_000)
+        self.assertEqual(self.keys(sha, {"attachment": {"content": {"all": ["word"]}}}), ["big"])
+
     def test_manifest_fields(self):
         mail = [message("b", 1, seq=3), message("a", 2, seq=4), deleted("c", 9)]
         sha = self.build(self.export(self.spec([mail[:1], mail[1:]], run="first", watermark=7, epoch=3)))
