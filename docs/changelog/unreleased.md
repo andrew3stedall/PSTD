@@ -19,8 +19,10 @@ so one inside a daylight-saving gap matches the rule. A time zone that changes a
 23:59:59.999 gets no rule and says so. A series gets no rule when its period or
 `FirstDateTime` disagrees with [MS-OXOCAL], a deleted date is not one the rule
 generates, or a moved occurrence ends before it starts in UTC; one whose first
-occurrence was deleted is noted and written as no event. An event that ends when it
-starts has no `DTEND`, and one without a start has no reminder.
+occurrence was deleted is noted and written as no event. A series that ends before it
+starts in UTC gets no rule. An event has a `DTEND` only when it ends after its start,
+and one without a start has no reminder. `calendar-profile-status.json` now counts
+events and each recurrence status instead of a fixed recurrence status.
 
 ## Deleted Items from the store, and reconciled folder counts (#604)
 

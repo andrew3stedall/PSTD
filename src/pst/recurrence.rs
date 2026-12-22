@@ -696,7 +696,15 @@ pub fn rrule(
     if start_on_pattern(pattern) != Some(true) {
         return Err("start_date_off_pattern");
     }
-    if first_date_time(pattern) != Some(pattern.first_date_time) {
+    // [MS-OXOCAL] 2.2.1.44.1.1 computes FirstDateTime by frequency, so an
+    // every-weekday series (daily, with a week pattern of period 1) may
+    // carry the daily value, StartDate % 1; a one-week period makes the
+    // week's congruence hold either way.
+    let every_weekday = pattern.frequency == Frequency::Daily
+        && matches!(pattern.pattern, Pattern::Week { .. })
+        && pattern.period == 1
+        && pattern.first_date_time == 0;
+    if first_date_time(pattern) != Some(pattern.first_date_time) && !every_weekday {
         return Err("first_date_time");
     }
     match pattern.end {
@@ -774,61 +782,85 @@ fn first_date_time(pattern: &RecurrencePattern) -> Option<u32> {
     }
 }
 
+/// The whole periods (days in minutes, weeks or months) from the period
+/// holding `StartDate` to the one holding a later local midnight, and
+/// whether the midnight's period is a whole number of periods on.
+fn periods_from_start(pattern: &RecurrencePattern, minutes: u32) -> Option<(u32, bool)> {
+    let start = local_from_minutes(pattern.start_date)?.date();
+    let date = local_from_minutes(minutes)?.date();
+    let units = match pattern.pattern {
+        Pattern::Day => minutes.checked_sub(pattern.start_date)?,
+        Pattern::Week { .. } => {
+            let first_day = pattern.first_day_of_week;
+            u32::try_from((week_start(date, first_day) - week_start(start, first_day)).num_weeks())
+                .ok()?
+        }
+        Pattern::Month { .. } | Pattern::MonthEnd { .. } | Pattern::MonthNth { .. } => {
+            u32::try_from(months_since_1601(date) - months_since_1601(start)).ok()?
+        }
+        Pattern::Hijri { .. } => return None,
+    };
+    let period = pattern.period;
+    Some((units.checked_div(period)?, units.checked_rem(period)? == 0))
+}
+
 /// Whether a local midnight is one of the series' occurrence dates, its end
-/// aside: on or after `StartDate`, in a day, week or month congruent with
-/// `FirstDateTime` ([MS-OXOCAL] 2.2.1.44.1.2), and on the pattern's days.
+/// aside: on or after `StartDate`, a whole number of periods from it, and on
+/// the pattern's days. As `StartDate` is an occurrence and a derived rule's
+/// `FirstDateTime` agrees with it, that is congruence with `FirstDateTime`
+/// ([MS-OXOCAL] 2.2.1.44.1.2).
 fn on_pattern(pattern: &RecurrencePattern, minutes: u32) -> Option<bool> {
     if minutes < pattern.start_date {
         return Some(false);
     }
-    let date = local_from_minutes(minutes)?.date();
-    let first = pattern.first_date_time;
-    let congruent = match pattern.pattern {
-        Pattern::Day => minutes.checked_sub(first)?.is_multiple_of(pattern.period),
-        Pattern::Week { .. } => minutes_since_1601(week_start(date, pattern.first_day_of_week))?
-            .checked_sub(first)?
-            .is_multiple_of(pattern.period.checked_mul(10080)?),
-        Pattern::Month { .. } | Pattern::MonthEnd { .. } | Pattern::MonthNth { .. } => {
-            let first = local_from_minutes(first)?.date();
-            (months_since_1601(date) - months_since_1601(first))
-                .checked_rem(i64::from(pattern.period))?
-                == 0
+    let (_, whole) = periods_from_start(pattern, minutes)?;
+    Some(whole && days_match(pattern, local_from_minutes(minutes)?.date())?)
+}
+
+/// The 1-based number of an occurrence date in its series: one occurrence
+/// per active day or month, and one per pattern day in each active week.
+fn occurrence_number(pattern: &RecurrencePattern, minutes: u32) -> Option<u32> {
+    let (periods, _) = periods_from_start(pattern, minutes)?;
+    match pattern.pattern {
+        Pattern::Week { days } => {
+            // Pattern days earlier in the week than a date.
+            let first_day = pattern.first_day_of_week;
+            let place = |weekday: u32| (weekday + 7 - first_day) % 7;
+            let before = |minutes: u32| -> Option<u32> {
+                let weekday = local_from_minutes(minutes)?
+                    .date()
+                    .weekday()
+                    .num_days_from_sunday();
+                Some(
+                    (0..7)
+                        .filter(|day| days & (1 << day) != 0 && place(*day) < place(weekday))
+                        .count() as u32,
+                )
+            };
+            periods
+                .checked_mul(days.count_ones())?
+                .checked_add(before(minutes)?)?
+                .checked_sub(before(pattern.start_date)?)?
+                .checked_add(1)
         }
-        Pattern::Hijri { .. } => return None,
-    };
-    Some(congruent && days_match(pattern, date)?)
+        _ => periods.checked_add(1),
+    }
 }
 
 /// Whether every deleted date is an occurrence of the series, within its
 /// end date or count; a derived rule has checked its fields.
 pub fn deleted_dates_on_pattern(recurrence: &AppointmentRecurrence) -> bool {
     let pattern = &recurrence.pattern;
-    let mut wanted: std::collections::HashSet<u32> =
-        pattern.deleted_instance_dates.iter().copied().collect();
-    let Some(&last) = wanted.iter().max() else {
-        return true;
-    };
-    let (last, limit) = match pattern.end {
-        RecurrenceEnd::AfterDate => (last.min(pattern.end_date), u32::MAX),
-        RecurrenceEnd::AfterOccurrences(count) => (last, count),
-        RecurrenceEnd::Never => (last, u32::MAX),
-    };
-    let (mut day, mut count) = (pattern.start_date, 0u32);
-    while day <= last && count < limit && !wanted.is_empty() {
-        match on_pattern(pattern, day) {
-            Some(true) => {
-                count += 1;
-                wanted.remove(&day);
+    pattern.deleted_instance_dates.iter().all(|&date| {
+        on_pattern(pattern, date) == Some(true)
+            && match pattern.end {
+                RecurrenceEnd::Never => true,
+                RecurrenceEnd::AfterDate => date <= pattern.end_date,
+                RecurrenceEnd::AfterOccurrences(count) => {
+                    occurrence_number(pattern, date).is_some_and(|number| number <= count)
+                }
             }
-            Some(false) => {}
-            None => return false,
-        }
-        let Some(next) = day.checked_add(1440) else {
-            break;
-        };
-        day = next;
-    }
-    wanted.is_empty()
+    })
 }
 
 /// Whether a date falls on the pattern's days, its period aside.
@@ -1202,6 +1234,120 @@ pub(crate) mod tests {
             recurrence.pattern.first_date_time = first;
         }
         recurrence
+    }
+
+    #[test]
+    fn periods_and_first_date_time_follow_ms_oxocal() {
+        let zone = parse_time_zone_struct(&hex(FIXTURE_ZONE)).unwrap();
+        let rule = |r: &AppointmentRecurrence| rrule(r, Some(&zone));
+        let weekly = |days, period| {
+            series(
+                Frequency::Weekly,
+                Pattern::Week { days },
+                period,
+                RecurrenceEnd::Never,
+            )
+        };
+        // [MS-OXOCAL] 2.2.1.44.1.1's example: every 3 weeks from Thursday
+        // 8 February 1601, weeks starting on Sunday.
+        let mut example = weekly(0x10, 3).pattern;
+        example.start_date = 38 * 1440;
+        example.first_day_of_week = 0;
+        assert_eq!(first_date_time(&example), Some(18720));
+        // A FirstDateTime that disagrees gives no rule.
+        let mut wrong = weekly(0x04, 2);
+        wrong.pattern.first_date_time += 10080;
+        assert_eq!(rule(&wrong), Err("first_date_time"));
+        // An every-weekday series may carry the daily value, 0.
+        let mut weekdays = series(
+            Frequency::Daily,
+            Pattern::Week { days: 0x3e },
+            1,
+            RecurrenceEnd::Never,
+        );
+        weekdays.pattern.first_date_time = 0;
+        assert!(rule(&weekdays).is_ok());
+        weekdays.pattern.first_date_time = 1440;
+        assert_eq!(rule(&weekdays), Err("first_date_time"));
+        // Period bounds: 1 to 999 whole days, 1 to 99 weeks or months, 12
+        // months for a yearly series.
+        let daily = |period| {
+            rule(&series(
+                Frequency::Daily,
+                Pattern::Day,
+                period,
+                RecurrenceEnd::Never,
+            ))
+        };
+        assert!(daily(999 * 1440).is_ok());
+        for period in [0, 1440 + 60, 1000 * 1440] {
+            assert_eq!(daily(period), Err("daily_period"), "{period}");
+        }
+        assert!(rule(&weekly(0x04, 99)).is_ok());
+        assert_eq!(rule(&weekly(0x04, 100)), Err("week_period"));
+        let monthly = |frequency, period| {
+            rule(&series(
+                frequency,
+                Pattern::Month { day: 15 },
+                period,
+                RecurrenceEnd::Never,
+            ))
+        };
+        assert!(monthly(Frequency::Monthly, 99).is_ok());
+        assert_eq!(monthly(Frequency::Monthly, 100), Err("month_period"));
+        assert_eq!(monthly(Frequency::Yearly, 24), Err("month_period"));
+    }
+
+    #[test]
+    fn deleted_dates_must_be_occurrences_within_the_end() {
+        let day = 1440;
+        let deleted = |mut recurrence: AppointmentRecurrence, offsets: &[u32]| {
+            let start = recurrence.pattern.start_date;
+            recurrence.pattern.deleted_instance_dates =
+                offsets.iter().map(|days| start + days * day).collect();
+            deleted_dates_on_pattern(&recurrence)
+        };
+        // Every other Tuesday, three times: weeks 0, 2 and 4.
+        let fortnightly = series(
+            Frequency::Weekly,
+            Pattern::Week { days: 0x04 },
+            2,
+            RecurrenceEnd::AfterOccurrences(3),
+        );
+        assert!(deleted(fortnightly.clone(), &[14, 28]));
+        // An off week, a Wednesday, and a fourth occurrence are not.
+        for offsets in [[7], [15], [42]] {
+            assert!(!deleted(fortnightly.clone(), &offsets), "{offsets:?}");
+        }
+        // Monday, Wednesday and Friday four times, from Wednesday 3 August:
+        // the fourth is Wednesday 10 August, Friday 12 August the fifth.
+        let mwf = series(
+            Frequency::Weekly,
+            Pattern::Week { days: 0x2a },
+            1,
+            RecurrenceEnd::AfterOccurrences(4),
+        );
+        assert!(deleted(mwf.clone(), &[7]));
+        assert!(!deleted(mwf, &[9]));
+        // A date past the end date is not.
+        let mut until = series(
+            Frequency::Weekly,
+            Pattern::Week { days: 0x04 },
+            1,
+            RecurrenceEnd::AfterDate,
+        );
+        until.pattern.end_date = until.pattern.start_date + 7 * day;
+        assert!(deleted(until.clone(), &[7]));
+        assert!(!deleted(until, &[14]));
+        // Nor is a far date checked day by day: this returns at once.
+        let mut far = series(
+            Frequency::Daily,
+            Pattern::Day,
+            day,
+            RecurrenceEnd::AfterOccurrences(2),
+        );
+        far.pattern.deleted_instance_dates = vec![u32::MAX / day * day];
+        assert!(!deleted_dates_on_pattern(&far));
     }
 
     #[test]

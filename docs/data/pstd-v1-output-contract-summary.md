@@ -337,15 +337,19 @@ the same instance as another), an override flag [MS-OXOCAL] does not define, a
 sliding pattern, or a repeated deleted date. A series gets no rule when its
 `Period` is outside [MS-OXOCAL] 2.2.1.44.1 (1–999 whole days, 1–99 weeks or
 months, 12 months for yearly) or its `FirstDateTime` is not the value that section
-computes from the start date and period. A series whose exceptions cannot be placed
+computes from the start date and period (an every-weekday series, daily with a
+one-week pattern, may also carry the daily value 0), or when its end is not after
+its start in UTC though its local end is, as a daylight-saving gap can make it
+(`series_end_not_after_start`). A series whose exceptions cannot be placed
 gets no rule either (`exceptions_malformed`): a deleted or moved date the rule
 does not generate (`deleted_date_off_pattern`), including one after its last
-occurrence; a moved occurrence that ends before it starts once converted to UTC,
-as a daylight-saving gap can make it (`exception_end_before_start`); or an
-occurrence with an unknown busy status or reminder delta. A series without a rule
-whose first occurrence was deleted or moved has `; first_occurrence_deleted` in
-`recurrence_status`, and the iCalendar profile writes no `VEVENT` for it, since its
-start is no longer an occurrence.
+occurrence or end date; a moved occurrence that ends before it starts once
+converted to UTC, as a daylight-saving gap can make it
+(`exception_end_before_start`); or an occurrence with an unknown busy status or
+reminder delta. A series without a rule, for any of these reasons other than
+`series_start_mismatch`, whose first occurrence was deleted or moved has
+`; first_occurrence_deleted` in `recurrence_status`, and the iCalendar profile
+writes no `VEVENT` for it, since its start is no longer an occurrence.
 A time-zone struct needs UTC offsets under 24 hours, its repeated years to agree,
 and transitions at a whole minute. A transition at 23:59:59.999, which some Windows
 zones use, is valid but has no whole-minute rule, so its series gets no rule and
@@ -366,8 +370,11 @@ carry that `TZID` in local time; the series' `DTSTART` and `DTEND`, `EXDATE` and
 daylight-saving gap still matches the instance the rule generates. Each moved
 occurrence's `VEVENT` repeats its busy status, all-day flag and `VALARM`, since it
 replaces the instance, and its `X-PSTD-DERIVED` names `TRIGGER` when it has one.
-An event whose end equals its start has no `DTEND` (RFC 5545 3.6.1), and one
-without a start has no `VALARM`. Lines are folded at 75 octets. Meeting requests,
+An event has a `DTEND` only when it has a start and its end is after it (RFC 5545
+3.6.1), and one without a start has no `VALARM`. The profile's
+`calendar-profile-status.json` gives `record_count`, `event_count` (every
+`VEVENT` written) and `recurrence_status_counts`, the records by the leading part
+of their `recurrence_status`. Lines are folded at 75 octets. Meeting requests,
 responses and cancellations, attendees, and linking schedule messages to their
 series are not yet decoded, and all-day events are written as date-times, not
 `VALUE=DATE`.

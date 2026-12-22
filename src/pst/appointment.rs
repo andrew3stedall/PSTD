@@ -234,6 +234,19 @@ fn busy_status_name(value: i32) -> Option<&'static str> {
     })
 }
 
+/// Whether a series' UTC end follows its start as its local offsets do: a
+/// local end after the start can fall at or before it in UTC across a
+/// daylight-saving change, and a rule would give every occurrence that
+/// length.
+fn series_end_after_start(
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    start_offset: u32,
+    end_offset: u32,
+) -> bool {
+    end > start || (end == start && end_offset <= start_offset)
+}
+
 /// Read and derive an appointment's calendar fields. Nothing is guessed: a
 /// derived value needs every source it depends on.
 pub fn appointment_fields(
@@ -384,12 +397,40 @@ pub fn appointment_fields(
                         _ => Err("series_start_mismatch"),
                     }?;
                     // So must its end be the appointment's own end.
-                    match (end, series_time(recurrence.end_time_offset)) {
+                    let end = match (end, series_time(recurrence.end_time_offset)) {
                         (None, _) => Err("series_end_unavailable"),
-                        (Some(end), Some(series)) if end == series => Ok((rule, zone)),
+                        (Some(end), Some(series)) if end == series => Ok(end),
                         _ => Err("series_end_mismatch"),
+                    }?;
+                    // A local end after the start can fall at or before it in
+                    // UTC across a daylight-saving change, and the rule would
+                    // give every occurrence that length.
+                    let start = start.expect("matched above");
+                    if !series_end_after_start(
+                        start,
+                        end,
+                        recurrence.start_time_offset,
+                        recurrence.end_time_offset,
+                    ) {
+                        return Err("series_end_not_after_start");
                     }
+                    Ok((rule, zone))
                 });
+                // A series without a rule whose first occurrence is gone has
+                // no event at its start, unless that start is not the
+                // series' own.
+                let first_deleted = |reason: &str| {
+                    if reason != "series_start_mismatch"
+                        && recurrence
+                            .pattern
+                            .deleted_instance_dates
+                            .contains(&recurrence.pattern.start_date)
+                    {
+                        format!("; {FIRST_OCCURRENCE_DELETED}")
+                    } else {
+                        String::new()
+                    }
+                };
                 match derived {
                     Ok((rule, zone)) => {
                         let exception_status = instances(
@@ -402,7 +443,10 @@ pub fn appointment_fields(
                         // A series whose exceptions cannot be placed is not
                         // written at all, rather than without them.
                         if exception_status.starts_with("exceptions_malformed") {
-                            (RULE_EXCEPTIONS_MALFORMED.to_string(), exception_status)
+                            (
+                                format!("{RULE_EXCEPTIONS_MALFORMED}{}", first_deleted("")),
+                                exception_status,
+                            )
                         } else {
                             let local = |offset: u32| {
                                 recurrence
@@ -425,15 +469,7 @@ pub fn appointment_fields(
                     Err(reason) => (
                         format!(
                             "recurrence_rule_not_derived; reason={reason}{zone_note}{}",
-                            if recurrence
-                                .pattern
-                                .deleted_instance_dates
-                                .contains(&recurrence.pattern.start_date)
-                            {
-                                format!("; {FIRST_OCCURRENCE_DELETED}")
-                            } else {
-                                String::new()
-                            }
+                            first_deleted(reason)
                         ),
                         format!(
                             "{EXCEPTIONS_NOT_CONVERTED}; deleted={}; modified={}",
@@ -1067,6 +1103,34 @@ mod tests {
         // With the first occurrence kept, nothing is noted.
         let kept = series(hex(FIXTURE_RECUR), None);
         assert!(!kept.recurrence_status.contains(FIRST_OCCURRENCE_DELETED));
+        // Nor does a rule lost to malformed exceptions hide it: here the
+        // first occurrence is deleted and the series ends after two, before
+        // its moved occurrences.
+        let recur = FIXTURE_RECUR.replacen("805c070d", "2035070d", 1).replacen(
+            "232000000a000000",
+            "2220000002000000",
+            1,
+        );
+        let malformed = series(hex(&recur), Some(hex(FIXTURE_ZONE)));
+        assert_eq!(
+            malformed.recurrence_status,
+            format!("{RULE_EXCEPTIONS_MALFORMED}; {FIRST_OCCURRENCE_DELETED}")
+        );
+    }
+
+    #[test]
+    fn a_series_must_end_after_it_starts_in_utc() {
+        let at = |text: &str| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap();
+        let ordered = |start: &str, end: &str, offsets: (u32, u32)| {
+            series_end_after_start(at(start), at(end), offsets.0, offsets.1)
+        };
+        assert!(ordered("2017-03-12 10:00", "2017-03-12 10:30", (0, 30)));
+        // An instant event is fine.
+        assert!(ordered("2017-03-12 10:00", "2017-03-12 10:00", (60, 60)));
+        // 02:30 to 03:00 Pacific on the day clocks skip from 02:00 to 03:00
+        // is 10:30 to 10:00 UTC; 02:00 to 03:00 is no time at all.
+        assert!(!ordered("2017-03-12 10:30", "2017-03-12 10:00", (150, 180)));
+        assert!(!ordered("2017-03-12 10:00", "2017-03-12 10:00", (120, 180)));
     }
 
     #[test]

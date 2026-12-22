@@ -321,10 +321,11 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
             ));
         }
         // RFC 5545 3.6.1: DTEND is after DTSTART; an instant event has none.
+        // Both are UTC basic date-times, which order as strings.
         if let Some(end) = record
             .dtend
             .as_deref()
-            .filter(|end| Some(*end) != record.dtstart.as_deref())
+            .filter(|end| record.dtstart.as_deref().is_some_and(|start| *end > start))
         {
             output.push_str(&instance("DTEND", end, record.dtend_local.as_deref(), zone));
         }
@@ -386,7 +387,8 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
                 output.push_str(&format!("SUMMARY:{}\r\n", escape_ical(summary)));
             }
             output.push_str(&format!("DTSTART:{}\r\n", escape_ical(&occurrence.start)));
-            if occurrence.end != occurrence.start {
+            let has_end = occurrence.end > occurrence.start;
+            if has_end {
                 output.push_str(&format!("DTEND:{}\r\n", escape_ical(&occurrence.end)));
             }
             if let Some(location) = occurrence
@@ -406,7 +408,7 @@ pub fn serialize_icalendar(records: &[CalendarRecord]) -> String {
                 output.push_str(&format!("X-MICROSOFT-CDO-BUSYSTATUS:{busy}\r\n"));
             }
             let mut derived = vec!["RECURRENCE-ID", "DTSTART"];
-            if occurrence.end != occurrence.start {
+            if has_end {
                 derived.push("DTEND");
             }
             if occurrence.alarm_minutes_before.is_some() {
@@ -665,6 +667,24 @@ mod tests {
             &HashMap::from([("msg-appointment".to_string(), series)]),
         ));
         assert!(!ics.contains("DTEND"), "{ics}");
+
+        // Nor has an event whose end is before its start, or that has no
+        // start.
+        for (start, end) in [
+            (Some("20160706T003000Z"), "20160706T000000Z"),
+            (None, "20160706T010000Z"),
+        ] {
+            let mut series = evening_series();
+            series.recurrence_rule = None;
+            series.dtstart = start.map(str::to_string);
+            series.dtend = Some(end.to_string());
+            series.occurrences[0].end = "20161108T020000Z".to_string();
+            let ics = serialize_icalendar(&build_calendar_records(
+                &[appointment()],
+                &HashMap::from([("msg-appointment".to_string(), series)]),
+            ));
+            assert!(!ics.contains("DTEND"), "{ics}");
+        }
 
         let mut series = evening_series();
         series.dtstart = None;

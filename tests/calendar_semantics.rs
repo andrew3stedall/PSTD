@@ -113,4 +113,10 @@ fn icalendar_carries_the_rule_exceptions_and_alarm() {
     assert!(!ics
         .chars()
         .any(|c| c.is_control() && c != '\r' && c != '\n'));
+    // The profile status counts what the records say, not a fixed status.
+    let status: serde_json::Value =
+        serde_json::from_slice(&members["outputs/calendar-profile-status.json"]).unwrap();
+    assert_eq!(status["event_count"], 3);
+    assert_eq!(status["recurrence_status"], "recurrence_status_per_record");
+    assert_eq!(status["recurrence_status_counts"]["recurrence_decoded"], 1);
 }
