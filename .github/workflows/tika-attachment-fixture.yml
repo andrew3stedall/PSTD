@@ -987,8 +987,8 @@ jobs:
               'recipients_jsonl_bytes': 3130,
               'attachments_jsonl_bytes': 2073,
               'headers_jsonl_bytes': 148854,
-              'tar_bytes': 1604608,
-              'stable_archive_bytes': 1604608,
+              'tar_bytes': 1695232,
+              'stable_archive_bytes': 1695232,
           }
           stable_metrics = {
               key: value

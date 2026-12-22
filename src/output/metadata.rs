@@ -277,6 +277,41 @@ pub struct CalendarRecord {
     pub authoritative: bool,
     pub synthetic: bool,
     pub raw_evidence_refs: Vec<String>,
+    /// `PidLidBusyStatus`: free, tentative, busy, out_of_office or
+    /// working_elsewhere.
+    #[serde(default)]
+    pub busy_status: Option<String>,
+    /// `PidLidGlobalObjectId` as uppercase hex.
+    #[serde(default)]
+    pub global_object_id: Option<String>,
+    /// `PidLidCleanGlobalObjectId` as uppercase hex; the series identity, and
+    /// the UID when it is well formed and unique in the run.
+    #[serde(default)]
+    pub clean_global_object_id: Option<String>,
+    /// Cancelled occurrence starts, UTC (iCalendar EXDATE).
+    #[serde(default)]
+    pub exception_dates: Vec<String>,
+    /// `exception_dates` as the series' local wall times, which a time in a
+    /// daylight-saving gap cannot be recovered from in UTC.
+    #[serde(skip)]
+    pub exception_dates_local: Vec<String>,
+    /// A derived series' `dtstart` and `dtend` as its local wall times.
+    #[serde(skip)]
+    pub dtstart_local: Option<String>,
+    #[serde(skip)]
+    pub dtend_local: Option<String>,
+    /// Moved or changed occurrences, UTC.
+    #[serde(default)]
+    pub occurrences: Vec<crate::pst::appointment::CalendarOccurrence>,
+    /// `PidLidTimeZoneStruct`, present exactly when `recurrence_rule` is:
+    /// the rule is evaluated in this zone's local time from `dtstart`.
+    #[serde(default)]
+    pub recurrence_time_zone: Option<crate::pst::recurrence::TimeZoneRule>,
+    #[serde(default)]
+    pub alarm_minutes_before: Option<u32>,
+    /// Field name to `source:<property>` or `derived:<properties>`.
+    #[serde(default)]
+    pub field_sources: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

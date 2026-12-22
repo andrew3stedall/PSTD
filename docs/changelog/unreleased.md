@@ -21,6 +21,42 @@ When only an EntryID names an identity's native address, the record keeps it, un
 a stored address type contradicts it. MAPI's `Unknown` SMTP placeholder is not an
 address.
 
+## Appointments carry their times, recurrence and reminders (#605)
+
+`calendars.jsonl` now fills appointment start and end times (UTC), all-day,
+location, time zone, busy status, reminder minutes and GlobalObjectIds from each
+appointment's named properties. A recurring series gets an RRULE, cancelled
+occurrence dates and moved occurrences, converted to UTC with the appointment's
+time zone. `field_sources` says whether each field was read from a property or
+derived, and from which. The iCalendar profile writes them, with one `VEVENT` per
+moved occurrence and a `VALARM`; a moved occurrence keeps the series' busy status,
+all-day flag and reminder unless it overrides them. Outlook's "default" reminder
+delta is 15 minutes. A clean GlobalObjectId is the UID only when it is well formed. A
+malformed recurrence keeps its raw bytes and an explicit status. A series' start,
+end, cancelled dates and moved instances are written in its own local wall time,
+so one inside a daylight-saving gap matches the rule. A time zone that changes at
+23:59:59.999 gets no rule and says so. A series gets no rule when its period or
+`FirstDateTime` disagrees with [MS-OXOCAL], a deleted date is not one the rule
+generates, or a moved occurrence ends before it starts in UTC; one whose first
+occurrence was deleted is noted and written as no event. A series that ends before it
+starts in UTC gets no rule. An event has a `DTEND` only when it ends after its start,
+and one without a start has no reminder. `calendar-profile-status.json` now counts
+events and each recurrence status instead of a fixed recurrence status.
+
+## Every recipient and attachment table cell is kept (#603)
+
+`pstd extract` now records each top-level message's recipient and attachment tables in
+`data/evidence.jsonl`. A `table_context` row gives the table's row, column and cell
+counts, or says why the table could not be read. A `table_cell` row is written for
+every set cell, decoded by its column's type, including columns PSTD does not use for
+`recipients.jsonl` or `attachments.jsonl`. Cells the table marks as not set get no
+row, and cells whose reference cannot be resolved say so. Recipient and attachment
+records are unchanged, except that a table is no longer read when it repeats a column
+tag, its cell existence bitmap overlaps the row id, a row does not carry the row id its
+index entry gives, or another column is stored over the row id and a row-matrix block
+other than the last is not full, a block holds more than a block's bytes, or a row is
+larger than any block.
+
 ## Deleted Items from the store, and reconciled folder counts (#604)
 
 Deleted Items is now the folder the message store names as its wastebasket, checked
@@ -34,6 +70,13 @@ Folders now report `item_count_unread`, `item_count_associated`, `has_subfolders
 a decoded `child_folder_count`, and `item_routing_counts.jsonl` adds
 `associated_item_count`, `deleted_item_count` and a `count_status` that compares
 decoded items with each folder's own counts.
+
+## The cheapest Snowflake node is too small for 45M messages (#707)
+
+CPU_X64_XS (1 vCPU, 6 GiB), with the 45M-message index read from disk without a preload, had
+searches over one second even at 1/s, and could not keep up at 25/s. With a 30,000 IOPS volume it costs
+the same as HIGHMEM_X64_S with 10,000 IOPS, which kept every search within 0.51 s at 50/s. See
+[the cheapest node](../operations/search-index-45m-disk.md#the-cheapest-node-storage-only-707).
 
 ## The search gateway answers requests in parallel (#704)
 
