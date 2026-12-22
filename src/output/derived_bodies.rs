@@ -217,10 +217,13 @@ fn derive<'a>(
             if validation.decoded.is_none() {
                 return Err("rtf_invalid");
             }
-            let html = validation
-                .recovered_html
-                .as_deref()
-                .ok_or("rtf_not_html_encapsulated")?;
+            let html = validation.recovered_html.as_deref().ok_or_else(|| {
+                if validation.decoded.as_deref().is_some_and(declares_fromhtml) {
+                    "rtf_fromhtml_unrecovered"
+                } else {
+                    "rtf_not_html_encapsulated"
+                }
+            })?;
             // The payload is UTF-8 whatever charset the HTML declares; a byte
             // order mark says so ahead of any `<meta>` (HTML standard,
             // "determining the character encoding").
@@ -232,6 +235,20 @@ fn derive<'a>(
         }
         _ => Err("rtf_derivation_unsupported"),
     }
+}
+
+/// Whether RTF has a `\fromhtml` control word anywhere.
+fn declares_fromhtml(rtf: &[u8]) -> bool {
+    let mut index = 0;
+    while let Some(at) = rtf[index..].iter().position(|byte| *byte == b'\\') {
+        let start = index + at;
+        match rtf::read_control(rtf, start) {
+            Some((word, _, _)) if word == "fromhtml" => return true,
+            Some((_, _, next)) => index = next.max(start + 1),
+            None => index = start + 1,
+        }
+    }
+    false
 }
 
 /// Text from an RTF body: its encapsulated HTML's text, else its own.
@@ -471,20 +488,23 @@ fn decode_entities(text: &str) -> String {
     while let Some(start) = rest.find('&') {
         output.push_str(&rest[..start]);
         rest = &rest[start..];
-        let Some(end) = rest.bytes().take(12).position(|byte| byte == b';') else {
+        let Some(end) = rest.bytes().take(16).position(|byte| byte == b';') else {
             output.push('&');
             rest = &rest[1..];
             continue;
         };
         let entity = &rest[1..end];
         let decoded = match entity.strip_prefix('#') {
-            Some(number) => number
-                .strip_prefix(['x', 'X'])
-                .map_or_else(
-                    || number.parse().ok(),
-                    |hex| u32::from_str_radix(hex, 16).ok(),
-                )
-                .map(numeric_reference),
+            Some(number) => {
+                let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+                    Some(hex) => (hex, 16),
+                    None => (number, 10),
+                };
+                // A value too large for any character is U+FFFD too.
+                (!digits.is_empty() && digits.chars().all(|c| c.is_digit(radix))).then(|| {
+                    u32::from_str_radix(digits, radix).map_or('\u{fffd}', numeric_reference)
+                })
+            }
             None if entity == "apos" => Some('\''),
             None => ENTITIES
                 .binary_search_by(|(name, _)| (*name).cmp(entity))
@@ -794,7 +814,7 @@ fn normalize_lines(text: &str) -> String {
 }
 
 /// RTF destinations whose content is not body text.
-const SKIPPED_DESTINATIONS: [&str; 30] = [
+const SKIPPED_DESTINATIONS: [&str; 31] = [
     "colortbl",
     "stylesheet",
     "info",
@@ -825,6 +845,7 @@ const SKIPPED_DESTINATIONS: [&str; 30] = [
     "tc",
     "pn",
     "pntxtb",
+    "footnote",
 ];
 
 /// What a font's bytes are.
@@ -849,7 +870,10 @@ impl FontDefinition {
         // 0 is ANSI and 1 the default, neither a code page of its own.
         let charset = match self.charset {
             Some(2) => return FontCode::Symbol,
-            None | Some(0 | 1) => document,
+            // ANSI is Windows-1252, whatever the document's code page.
+            Some(0) if document == Some(encoding_rs::WINDOWS_1252) => document,
+            Some(0) => None,
+            None | Some(1) => document,
             Some(charset) => charset_page(charset).and_then(code_page),
         };
         match self.code_page.map(code_page) {
@@ -872,6 +896,14 @@ struct Group {
     /// Whether text uses the associated font: after `\dbch`, `\hich` or
     /// `\rtlch`, until `\loch`, `\ltrch` or `\plain`.
     associated: bool,
+    /// Whether a `\cchsN` gives text a character set outside its font.
+    cchs: bool,
+    /// Hidden (`\v`) or deleted (`\deleted`) text, which Outlook does not
+    /// show.
+    hidden: bool,
+    /// Whether nothing has been read in the group yet, where a destination
+    /// may start.
+    at_start: bool,
 }
 
 /// The text read so far, with the bytes and the UTF-16 unit still waiting for
@@ -975,6 +1007,9 @@ impl RtfFonts {
     /// settled, so only ASCII is certain.
     fn group_code(&self, group: &Group) -> FontCode {
         let font = self.code(group.font);
+        if group.cchs && font != FontCode::Symbol {
+            return FontCode::Page(None);
+        }
         let zero = self.defined.contains_key(&0).then_some(0);
         let associated = group
             .associated_font
@@ -1021,6 +1056,9 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
         font: None,
         associated_font: None,
         associated: false,
+        cchs: false,
+        hidden: false,
+        at_start: false,
     }];
     let mut to_skip = 0u32;
     let mut index = 0;
@@ -1044,7 +1082,10 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
                 to_skip = 0;
                 index += 1;
                 if byte == b'{' {
-                    let group = *group;
+                    let group = Group {
+                        at_start: true,
+                        ..*group
+                    };
                     stack.push(group);
                 } else {
                     stack.pop();
@@ -1056,6 +1097,16 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
             b'\\' => {
                 let (word, number, next) = rtf::read_control(input, index).ok_or("rtf_control")?;
                 index = next;
+                let at_start = std::mem::take(&mut group.at_start);
+                if word == "bin" {
+                    // Raw bytes that can hold anything, braces included.
+                    let length = usize::try_from(number.unwrap_or(0));
+                    index = length
+                        .ok()
+                        .and_then(|length| index.checked_add(length))
+                        .filter(|end| *end <= input.len())
+                        .ok_or("rtf_control")?;
+                }
                 // A `\uN` character's fallback: control words and symbols
                 // count as one character each.
                 if to_skip > 0 {
@@ -1063,7 +1114,7 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
                     continue;
                 }
                 if word == "'" {
-                    if !group.skip {
+                    if !group.skip && !group.hidden {
                         text.bytes.push(
                             u8::try_from(number.ok_or("rtf_control")?)
                                 .map_err(|_| "rtf_control")?,
@@ -1076,7 +1127,20 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
                     // The HTML an encapsulating document holds is not
                     // recovered, so its RTF text is not the body either.
                     "fromhtml" => return Err("rtf_fromhtml_unrecovered"),
-                    "*" => group.skip = true,
+                    // A destination starts its group: a reader may skip one
+                    // elsewhere or read what follows it.
+                    "*" if !at_start => return Err("rtf_destination"),
+                    "*" => {
+                        group.skip = true;
+                        group.at_start = true;
+                    }
+                    destination
+                        if !at_start
+                            && (destination == "fonttbl"
+                                || SKIPPED_DESTINATIONS.contains(&destination)) =>
+                    {
+                        return Err("rtf_destination")
+                    }
                     "ansicpg" if !group.skip => {
                         fonts.document = code_page(number.ok_or("rtf_control")?)
                     }
@@ -1110,21 +1174,19 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
                     "af" => group.associated_font = number,
                     "dbch" | "hich" | "rtlch" => group.associated = true,
                     "loch" | "ltrch" => group.associated = false,
+                    "cchs" => group.cchs = true,
+                    "v" | "deleted" => group.hidden = number != Some(0),
                     "plain" => {
                         group.font = None;
                         group.associated_font = None;
                         group.associated = false;
+                        group.cchs = false;
+                        group.hidden = false;
                     }
-                    // Raw bytes that can hold anything, braces included.
-                    "bin" => {
-                        let length = usize::try_from(number.unwrap_or(0));
-                        index = length
-                            .ok()
-                            .and_then(|length| index.checked_add(length))
-                            .filter(|end| *end <= input.len())
-                            .ok_or("rtf_control")?;
+                    "uc" => {
+                        group.unicode_skip =
+                            u32::try_from(number.unwrap_or(1)).map_err(|_| "rtf_control")?
                     }
-                    "uc" => group.unicode_skip = u32::try_from(number.unwrap_or(1)).unwrap_or(1),
                     "u" if !group.skip => {
                         let value = number.ok_or("rtf_control")?;
                         let unit = match value {
@@ -1132,25 +1194,31 @@ pub fn rtf_to_text(input: &[u8]) -> Result<String, &'static str> {
                             0..=65535 => value,
                             _ => return Err("rtf_control"),
                         };
-                        text.push_unit(u16::try_from(unit).map_err(|_| "rtf_control")?)?;
+                        if !group.hidden {
+                            text.push_unit(u16::try_from(unit).map_err(|_| "rtf_control")?)?;
+                        }
                         to_skip = group.unicode_skip;
                     }
                     word if !group.skip => {
-                        if let Some(character) = control_character(word) {
-                            text.push(character)?;
-                        } else if SKIPPED_DESTINATIONS.contains(&word) {
+                        if SKIPPED_DESTINATIONS.contains(&word) {
                             group.skip = true;
+                        } else if let Some(character) = control_character(word) {
+                            if !group.hidden {
+                                text.push(character)?;
+                            }
                         }
                     }
                     _ => {}
                 }
             }
-            b'\r' | b'\n' => index += 1,
+            // NUL is never RTF text.
+            b'\r' | b'\n' | 0 => index += 1,
             _ => {
                 index += 1;
+                group.at_start = false;
                 if to_skip > 0 {
                     to_skip -= 1;
-                } else if !group.skip {
+                } else if !group.skip && !group.hidden {
                     text.bytes.push(byte);
                 }
             }
@@ -1268,8 +1336,57 @@ mod tests {
     }
 
     #[test]
+    fn rtf_text_outlook_does_not_show_is_dropped_or_refused() {
+        let text = |value: &[u8]| rtf_to_text(value);
+        // Hidden and deleted text.
+        assert_eq!(
+            text(br"{\rtf1 visible{\v hidden}x\v y\v0 z}").as_deref(),
+            Ok("visiblexz")
+        );
+        assert_eq!(
+            text(br"{\rtf1 a{\deleted gone\u8364?}b\deleted c\plain d}").as_deref(),
+            Ok("abd")
+        );
+        // Footnotes, NULs, and a `\bin` that is a `\uN` fallback.
+        assert_eq!(text(b"{\\rtf1 a{\\footnote fn}b\0c}").as_deref(), Ok("abc"));
+        assert_eq!(
+            text(br"{\rtf1\uc1 \u8364\bin3 abc x}").as_deref(),
+            Ok("\u{20ac} x")
+        );
+        assert_eq!(text(br"{\rtf1\uc-1 a}"), Err("rtf_control"));
+        // A destination after the start of its group, as #708 refuses.
+        for value in [
+            &br"{\rtf1 a{\b x\info y}z}"[..],
+            br"{\rtf1 a{x\*\generator y}z}",
+            br"{\rtf1 a\info y}",
+        ] {
+            assert_eq!(
+                text(value),
+                Err("rtf_destination"),
+                "{}",
+                String::from_utf8_lossy(value)
+            );
+        }
+        // A character set outside the fonts leaves only ASCII certain.
+        assert_eq!(text(br"{\rtf1 a{\cchs1 x}z}").as_deref(), Ok("axz"));
+        assert_eq!(
+            text(br"{\rtf1 a{\cchs204 \'cf}z}"),
+            Err("rtf_code_page_unsupported")
+        );
+    }
+
+    #[test]
     fn rtf_fonts_name_their_code_pages() {
         let text = |value: &[u8]| rtf_to_text(value);
+        // `\fcharset0` is Windows-1252, not the document's code page.
+        assert_eq!(
+            text(br"{\rtf1\ansi\ansicpg1251{\fonttbl{\f0\fcharset0 Arial;}}\f0 \'cf}"),
+            Err("rtf_code_page_unsupported")
+        );
+        assert_eq!(
+            text(br"{\rtf1\ansi\ansicpg1251{\fonttbl{\f0 Arial;}}\f0 \'cf}").as_deref(),
+            Ok("\u{41f}")
+        );
         // `\cpg`, alone or agreeing with `\fcharset`; disagreeing, only ASCII.
         assert_eq!(
             text(br"{\rtf1\ansi{\fonttbl{\f0\cpg1251 A;}}\f0\'cf}").as_deref(),
@@ -1377,10 +1494,8 @@ mod tests {
     #[test]
     fn html_entities_and_raw_text() {
         assert_eq!(
-            html_to_text(
-                "Don&rsquo;t &copy; &mdash; &#150; &#0; &#x110000; &Eacute;&eacute; &bogus;"
-            ),
-            "Don\u{2019}t \u{a9} \u{2014} \u{2013} \u{fffd} \u{fffd} \u{c9}\u{e9} &bogus;"
+            html_to_text("Don&rsquo;t &copy; &mdash; &#150; &#0; &#x110000; &#99999999999; &Eacute;&eacute; &bogus; &#x;"),
+            "Don\u{2019}t \u{a9} \u{2014} \u{2013} \u{fffd} \u{fffd} \u{fffd} \u{c9}\u{e9} &bogus; &#x;"
         );
         // A comment marker in a script does not hide what follows it.
         assert_eq!(html_to_text("<script>var a='<!--';</script>After"), "After");
@@ -1430,6 +1545,27 @@ mod tests {
             "not_derived; reason=html_charset_unknown"
         );
         assert_eq!(text("invalid").status, "not_derived; reason=rtf_invalid");
+    }
+
+    #[test]
+    fn unrecovered_fromhtml_gives_neither_html_nor_rtf_text() {
+        let payloads = [body_payload(
+            "cyrillic",
+            "rtf",
+            br"{\rtf1\ansi\ansicpg1252\fromhtml1{\fonttbl{\f0\fcharset204 X;}}{\*\htmltag <b>}Hello\htmlrtf RTFONLY\htmlrtf0}".to_vec(),
+            None,
+        )];
+        let records = body_representations(["cyrillic"], &payloads, |_| {
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+        assert_eq!(
+            records[..2]
+                .iter()
+                .map(|record| record.status.as_str())
+                .collect::<Vec<_>>(),
+            ["not_derived; reason=rtf_fromhtml_unrecovered"; 2]
+        );
     }
 
     #[test]

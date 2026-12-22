@@ -159,9 +159,11 @@ may get a derived text row.
 HTML stored as a string property is already UTF-8; HTML stored as bytes is read by its
 byte order mark, else by the charset its first `<meta>` tag declares (in the first
 4 KiB, outside comments), else as UTF-8 when it is valid UTF-8. RTF text is read only
-from the document group, in each font's code page (`\cpg`, else `\fcharset`, else the
-document's `\ansicpg`); where text may be in a font PSTD cannot decode, only ASCII is
-read. The reasons in `not_derived; reason=…` are:
+from the document group, in each font's code page (`\cpg`, else `\fcharset`, where
+`\fcharset0` is Windows-1252, else the document's `\ansicpg`); where text may be in a
+font or character set (`\cchs`) PSTD cannot decode, only ASCII is read. Hidden
+(`\v`) and deleted (`\deleted`) text, footnotes, bookmarks, index and table-of-contents
+entries are dropped. The reasons in `not_derived; reason=…` are:
 
 | Reason | Meaning |
 |---|---|
@@ -174,6 +176,7 @@ read. The reasons in `not_derived; reason=…` are:
 | `rtf_not_html_encapsulated` | no HTML recovered from the RTF body, so no HTML is derived |
 | `rtf_fromhtml_unrecovered` | the RTF encapsulates HTML that was not recovered, so its RTF text is not the body either |
 | `rtf_groups`, `rtf_control` | malformed groups or control words, or content after the document group other than NULs and white space |
+| `rtf_destination` | a destination word or `\*` after the start of its group, which readers treat differently |
 | `rtf_font_table` | a font table a reader may skip or read (`{\*\fonttbl`, or one in another destination) |
 | `rtf_code_page_unsupported` | non-ASCII text in a code page PSTD cannot decode, or where a font's `\cpg` and `\fcharset`, or its associated font, disagree |
 | `rtf_symbol_font` | text in a Symbol font other than a list bullet or space |
