@@ -105,8 +105,31 @@ and a 5,000 MiB container limit, load generator included. HIGHMEM_X64_S ran the 
 | **Total** | **178** | **308** | **309** |
 
 The volume costs more than the node. XS with the faster volume costs the same as HIGHMEM_X64_S with
-the slower one, which is far quicker. This test changed CPU, memory and preload together, so it
-does not show how fast a storage-only index is on a node with more CPU.
+the slower one, which is far quicker.
+
+## Storage only with more CPU (#716)
+
+On 22 December 2026 the storage-only test ran on two CPU_X64_S nodes (3 vCPU, 13 GiB, 0.11 credits/h),
+one per volume, with no preload and an 8 GiB container limit, load generator included. Cells are as above.
+
+| Offered | 10,000 IOPS | 30,000 IOPS | Reads per search, 30,000 IOPS |
+|---|---:|---:|---:|
+| 1/s for 55 s | 31 / 5,488; 3 of 49 | 25 / 931; 0 of 49 | 2,193 |
+| 5/s for 120 s | 29 / 11,318; 51 of 541 | 18 / 723; 0 of 541 | 1,524 |
+| 10/s for 120 s | 871 / 85,655; 566 of 1,189 | 18 / 1,496; 8 of 1,189 | 1,352 |
+| 25/s for 60 s | 24,207 / 138,201; 1,364 of 1,501 | 169 / 11,218; 280 of 1,501 | 1,278 |
+| 50/s for 60 s | 106,233 / 287,815; 2,907 of 3,018 | 14,535 / 73,842; 2,462 of 3,018 | 1,160 |
+
+* **Storage only meets one second up to 5/s with 30,000 IOPS.** With 10,000 IOPS it fails at every rate.
+* **The volume is the limit, not the CPU.** At 25/s, 1,278 reads per search need 32,000 IOPS, which is all
+  the volume gives, while the service used 1.5 CPUs.
+* At 50/s the reads alone need about 58,000 IOPS. Fewer reads per search would help more than a faster
+  volume.
+* No answer was wrong. On 10,000 IOPS, 225 searches failed with an expired cursor or a timeout after long
+  waits; on 30,000 IOPS, one did.
+* The first copy took 9.3 minutes per volume.
+* In business hours a month, the node costs $66. With volume and stage that is $208 with 10,000 IOPS and
+  $338 with 30,000, against $309 for HIGHMEM_X64_S with 10,000 IOPS and the preload.
 
 ## What limited the first runs
 
