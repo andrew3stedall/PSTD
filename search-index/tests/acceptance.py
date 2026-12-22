@@ -1199,14 +1199,14 @@ class Safety(Base):
         subprocess.run([CORPUS, "bootstrap", export, "1", "50000"], check=True)
 
         def peak(*args):
-            p = subprocess.Popen([EXE, *map(str, args), "--memory-mb", "256"], stdout=subprocess.PIPE)
-            with p.stdout:
-                out = p.stdout.read()
-            _, status, usage = os.wait4(p.pid, 0)
-            p.returncode = status
-            self.assertEqual(status, 0)
-            self.assertLess(usage.ru_maxrss / 1024, 256 * 1.25 + 64)
-            return json.loads(out)["manifest"]
+            # A new process's peak starts at the memory of the process that started it, and this one
+            # holds hundreds of MB of test text. So a small process starts the build and reports.
+            starter = ("import resource, subprocess, sys; code = subprocess.run(sys.argv[1:]).returncode; "
+                       "print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss); sys.exit(code)")
+            out = subprocess.run([sys.executable, "-c", starter, EXE, *map(str, args), "--memory-mb", "256"],
+                                 stdout=subprocess.PIPE, check=True).stdout.splitlines()
+            self.assertLess(int(out[-1]) / 1024, 256 * 1.25 + 64)
+            return json.loads(out[0])["manifest"]
         crowd = self.path("crowd")
         subprocess.run([CORPUS, "crowd", crowd, "65536"], check=True)
         peak("build", "--input", crowd, "--root", self.root)
