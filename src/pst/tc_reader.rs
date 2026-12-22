@@ -204,15 +204,38 @@ pub fn read_table(
             "table rows cannot be placed without their row ids: {reason}"
         )));
     }
-    let structure_issue = layout_issue.or(unreadable).or(block_issue).or_else(|| {
-        (slots.len() != index.len()).then(|| {
+    // Bytes after the last whole row move no row, but are not a table's.
+    let tail_issue = matrix.last().and_then(|last| {
+        let partial = last.len() % row_size;
+        (partial != 0).then(|| {
             format!(
-                "row index names {} of the {} matrix rows",
-                index.len(),
-                slots.len()
+                "row matrix block {} ends with a partial row of length {partial}",
+                matrix.len() - 1
             )
         })
     });
+    let structure_issue = layout_issue
+        .or(unreadable)
+        .or(block_issue)
+        .or(tail_issue)
+        .or_else(|| {
+            (slots.len() != index.len()).then(|| {
+                format!(
+                    "row index names {} of the {} matrix rows",
+                    index.len(),
+                    slots.len()
+                )
+            })
+        })
+        .or_else(|| {
+            // hnidRows is zero when a table has no rows ([MS-PST] 2.3.4.1).
+            (slots.is_empty() && tcinfo.rows_hnid != 0).then(|| {
+                format!(
+                    "row matrix 0x{:x} is stored but holds no rows",
+                    tcinfo.rows_hnid
+                )
+            })
+        });
     let mut ordered = index;
     ordered.sort_by_key(|(_, row_index)| *row_index);
     let mut rows = Vec::with_capacity(ordered.len());
@@ -281,7 +304,7 @@ fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> 
             "rows of {row_size} bytes fit in no {limit}-byte block"
         ));
     }
-    let (last, full) = matrix.split_last()?;
+    let (_, full) = matrix.split_last()?;
     // Inferred from the block size: the block, its trailer and its 64-byte
     // alignment fill 8,192 bytes, so a full block leaves fewer than 64 of its
     // bytes unused.
@@ -292,16 +315,6 @@ fn short_matrix_block(matrix: &[Vec<u8>], row_size: usize, bid_width: usize) -> 
                 "row matrix block {index} holds {} bytes, not a full block of {rows} rows",
                 matrix[index].len()
             )
-        })
-        // The last block holds whole rows only.
-        .or_else(|| {
-            let partial = last.len() % row_size;
-            (partial != 0).then(|| {
-                format!(
-                    "row matrix block {} ends with {partial} bytes of a partial row",
-                    full.len()
-                )
-            })
         })
 }
 
@@ -356,6 +369,13 @@ fn check_column_layout(columns: &[TcColumnDescriptor], boundaries: [u16; 4]) -> 
     // cells by TCI_1b, each region starting where the last ends ([MS-PST]
     // 2.3.4.1); [`TcInfo::parse`] already keeps the regions in order.
     let [four, two, one, _] = boundaries.map(usize::from);
+    // So the 4-byte region ends on a 4-byte boundary and the 2-byte region
+    // holds whole 2-byte cells.
+    if !four.is_multiple_of(4) || !(two - four).is_multiple_of(2) {
+        return Err(format!(
+            "table regions end at {four} and {two}, not after whole 4- and 2-byte cells"
+        ));
+    }
     for column in columns {
         let start = usize::from(column.data_offset);
         let end = start + usize::from(column.data_size);
@@ -1142,10 +1162,41 @@ mod tests {
             .to_string()
             .contains("table rows cannot be placed without their row ids"));
         // So is a block larger than a data block.
-        let error = read(type_first, [vec![0; 8177], rows[1].clone()]).unwrap_err();
+        let error = read(type_first.clone(), [vec![0; 8177], rows[1].clone()]).unwrap_err();
         assert!(error.to_string().contains(
             "without their row ids: row matrix block 0 holds 8177 bytes, more than 8176"
         ));
+        // A partial row after the last whole one moves no row, so the rows
+        // are read, but not as evidence.
+        let mut heap_first = type_first;
+        heap_first[14..18].copy_from_slice(&0x80u32.to_le_bytes());
+        let fixture = Fixture::new(&[(
+            0x10,
+            one_block_table(heap_first, &[(1, 0)], [rows[0].clone(), vec![0]].concat()),
+        )]);
+        let table = read_table(fixture.source(), BlockId(0x10), None).unwrap();
+        assert_eq!(table.rows.len(), 1);
+        assert!(table.structure_issue.is_some());
+    }
+
+    #[test]
+    fn a_stored_row_matrix_holds_rows() {
+        let read = |rows_hnid: u32, rows: Vec<u8>| {
+            let fixture =
+                Fixture::new(&[(0x10, one_block_table(ltp_tcinfo(rows_hnid), &[], rows))]);
+            read_table(fixture.source(), BlockId(0x10), None)
+                .unwrap()
+                .structure_issue
+        };
+        assert_eq!(read(0, Vec::new()), None);
+        assert_eq!(
+            read(0x80, Vec::new()).as_deref(),
+            Some("row matrix 0x80 is stored but holds no rows")
+        );
+        assert_eq!(
+            read(0x80, vec![0]).as_deref(),
+            Some("row matrix block 0 ends with a partial row of length 1")
+        );
     }
 
     #[test]
@@ -1243,6 +1294,13 @@ mod tests {
             row_ver.clone(),
         ];
         assert!(check_column_layout(&good, [16, 16, 16, 17]).is_ok());
+        // The 4-byte region ends on a 4-byte boundary, the 2-byte one after
+        // whole cells.
+        for boundaries in [[17, 17, 17, 18], [16, 17, 17, 18]] {
+            assert!(check_column_layout(&good, boundaries)
+                .unwrap_err()
+                .contains("not after whole 4- and 2-byte cells"));
+        }
         for (bad, reason) in [
             (descriptor(TAG_TYPE, 10, 4, 4), "overlap"),
             (descriptor(TAG_TYPE, 0, 4, 4), "overlaps the row id"),
@@ -1418,15 +1476,10 @@ mod tests {
             Some("row matrix block 0 holds 8160 bytes, not a full block of 481 rows")
         );
         assert_eq!(short_matrix_block(&[vec![0; 8180], short], row, 4), None);
-        // The last block holds whole rows only, a lone block or a row
-        // matrix of one stray byte included.
+        // A partial row in the last block shifts no row.
         assert_eq!(
-            short_matrix_block(&[vec![0; 8176 / row * row], vec![0; 20]], row, 8).as_deref(),
-            Some("row matrix block 1 ends with 3 bytes of a partial row")
-        );
-        assert_eq!(
-            short_matrix_block(&[vec![0; 1]], row, 8).as_deref(),
-            Some("row matrix block 0 ends with 1 bytes of a partial row")
+            short_matrix_block(&[vec![0; 8176 / row * row], vec![0; 20]], row, 8),
+            None
         );
         // Whole rows that leave 64 or more bytes unused do not fill 8,192.
         assert!(short_matrix_block(&[vec![0; 63 * 128], vec![0; 128]], 128, 8).is_some());
