@@ -17,8 +17,12 @@ tokens of its header and no other `\fromhtml` or `\fromtext` is, and nothing fol
 `\binN` data is never read as markup, `\htmlrtf0` ends RTF-only content, and an
 `\htmltag` inside a font table or other non-HTML destination stays hidden. Escaped bytes
 are read as Windows-1252 only, so another document code page (`\ansicpg`, `\mac`, `\pc`
-or `\pca`) recovers nothing; a font's own `\fcharset` is not considered. A `\uN` Unicode
-character, which is not decoded yet, or an unknown control symbol also recovers nothing;
+or `\pca`) recovers nothing. Fonts are not tracked, so an escaped byte outside an HTML tag
+recovers nothing when the font table names a character set other than ANSI (0) or default
+(1), or a font code page (`\cpg`); inside a tag, escapes use the header's code page. A
+`\uN` or `\upr` Unicode character, which is not decoded yet, or an unknown control symbol
+also recovers nothing; inside a tag `\_` is a soft hyphen and `\htmlrtf` is ignored, as
+[MS-OXRTFEX] 2.1.3.1.4.2 and 2.2.3.2 say;
 special characters such as `\~`, `\emdash` and `\lquote` are decoded. A bare
 `\htmltag` outside a `{\*\htmltag` group, or a `\*` not at the start of a group, is
 malformed. A malformed control escape makes RTF invalid. Uncompressed RTF is accepted with either raw size and

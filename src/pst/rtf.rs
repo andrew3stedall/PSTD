@@ -175,6 +175,10 @@ struct HtmlState {
     ignorable: bool,
     /// Nothing but line breaks since the group's `{`.
     group_start: bool,
+    /// Inside a `{\*\htmltag` destination, whose escapes use the header's
+    /// code page and whose other control words are ignored
+    /// ([MS-OXRTFEX] 2.2.3.2).
+    htmltag: bool,
 }
 
 /// Destinations whose text is never HTML.
@@ -245,7 +249,13 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
         htmlrtf: false,
         ignorable: false,
         group_start: false,
+        htmltag: false,
     }];
+    // Outside an HTML tag, an escaped byte is in the current font's code
+    // page. Fonts are not tracked, so a font table naming any character set
+    // but ANSI (0) or default (1), or a code page, leaves those escapes
+    // unverified, and nothing is recovered when both occur.
+    let (mut font_escape, mut unverified_font) = (false, false);
     let mut index = 0usize;
     while index < input.len() {
         if index > 0 && stack.len() == 1 {
@@ -288,7 +298,10 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                     // RTF-only content, but not a destination that is never
                     // HTML; any other destination is skipped.
                     match word.as_str() {
-                        "htmltag" => state.htmlrtf = false,
+                        "htmltag" => {
+                            state.htmlrtf = false;
+                            state.htmltag = true;
+                        }
                         "bin" => return None,
                         destination
                             if destination.starts_with(|c: char| c.is_ascii_alphabetic()) =>
@@ -309,22 +322,32 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
                 }
                 let text = !state.skip && !state.htmlrtf;
                 match word.as_str() {
+                    "fcharset" if !matches!(number, Some(0 | 1)) => unverified_font = true,
+                    "cpg" => unverified_font = true,
                     // `\*` marks a destination only at the start of a group.
                     "*" if !group_start => return None,
                     "*" => state.ignorable = true,
                     // `\htmltag` outside `{\*\htmltag` is malformed.
                     "htmltag" => return None,
+                    // Ignored inside an HTML tag, like any other control word
+                    // it does not list.
+                    "htmlrtf" if state.htmltag => {}
                     "htmlrtf" => state.htmlrtf = number != Some(0),
                     "par" | "line" | "\r" | "\n" if text => output.push('\n'),
                     "tab" if text => output.push('\t'),
+                    // A soft hyphen in an HTML tag ([MS-OXRTFEX] 2.1.3.1.4.2).
+                    "_" if text && state.htmltag => output.push('\u{ad}'),
                     special if text && special_char(special).is_some() => {
                         output.push(special_char(special)?)
                     }
                     "'" if text && !cp1252 => return None,
-                    "'" if text => output.push(cp1252_char(number? as u8)?),
+                    "'" if text => {
+                        font_escape |= !state.htmltag;
+                        output.push(cp1252_char(number? as u8)?)
+                    }
                     // A Unicode character is not decoded, so recover nothing
                     // rather than its fallback text.
-                    "u" if text => return None,
+                    "u" | "upr" if text => return None,
                     "{" | "}" | "\\" if text => output.push_str(&word),
                     // Nor is another control symbol.
                     symbol if text && !symbol.starts_with(|c: char| c.is_ascii_alphabetic()) => {
@@ -353,7 +376,7 @@ fn recover_fromhtml(input: &[u8]) -> Option<String> {
             }
         }
     }
-    if stack.len() != 1 {
+    if stack.len() != 1 || (font_escape && unverified_font) {
         return None;
     }
     let html = output.trim().to_string();
@@ -842,6 +865,49 @@ mod tests {
             "rtf_valid_lzfu; html_recovered_fromhtml1"
         );
         assert_eq!(compressed.recovered_html.as_deref(), Some("<b>x"));
+    }
+
+    #[test]
+    fn escapes_outside_tags_need_a_known_font_code_page() {
+        // A Cyrillic (204) font makes `\'c0` outside a tag unverified.
+        let cyrillic = b"{\\rtf1\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset204 Arial;}}\\f0{\\*\\htmltag <b>}\\'c0}";
+        assert!(validate(cyrillic).recovered_html.is_none());
+        assert!(validate(cyrillic).decoded.is_some());
+        // So does a font code page, even after the escape.
+        let late = b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}\\'c0{\\fonttbl{\\f1\\cpg1251 X;}}}";
+        assert!(validate(late).recovered_html.is_none());
+        // ANSI and default fonts, and escapes inside a tag, which use the
+        // header's code page, are recovered.
+        for value in [
+            &b"{\\rtf1\\fromhtml1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset1 B;}}{\\*\\htmltag <b>}\\'c0}"[..],
+            b"{\\rtf1\\fromhtml1{\\fonttbl{\\f0\\fcharset204 A;}}{\\*\\htmltag <b \\'c0>}x}",
+        ] {
+            assert!(validate(value).recovered_html.unwrap().contains('\u{c0}'));
+        }
+    }
+
+    #[test]
+    fn html_tags_have_their_own_control_words() {
+        // `\_` is a soft hyphen in a tag, a non-breaking hyphen outside.
+        assert_eq!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b a\\_b>}c\\_d}")
+                .recovered_html
+                .as_deref(),
+            Some("<b a\u{ad}b>c\u{2011}d")
+        );
+        // `\htmlrtf` in a tag is ignored.
+        assert_eq!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b\\htmlrtf >}x}")
+                .recovered_html
+                .as_deref(),
+            Some("<b>x")
+        );
+        // `\upr` carries Unicode text, which is not decoded.
+        assert!(
+            validate(b"{\\rtf1\\fromhtml1{\\*\\htmltag <b>}{\\upr{x}{\\*\\ud{y}}}}")
+                .recovered_html
+                .is_none()
+        );
     }
 
     #[test]
