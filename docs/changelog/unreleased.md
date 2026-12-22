@@ -2,6 +2,48 @@
 
 _Last reviewed: 15 December 2026._
 
+## Compressed RTF bodies from Outlook decode (#607)
+
+PSTD checked a compressed RTF body with the wrong CRC variant, so every body Outlook
+compressed was reported as `rtf_invalid_header_crc_size_or_budget`. It now uses the
+[MS-OXRTFCP] checksum: `email_content.jsonl` has the decoded RTF, `special_items.jsonl`
+and `mime_parts.jsonl` mark the RTF part available, `pstd-rtf` writes the decoded RTF,
+and `pstd-eml` marks its RTF attachment available. The existing recovery of HTML from
+`\fromhtml1` RTF now also applies to compressed bodies, so a message with such a body and
+no HTML body gains a derived `text/html` part. A compressed body must end with its end
+marker at exactly its raw size, and may only copy from dictionary slots already
+written. HTML is recovered only when the RTF starts `{\rtf1`, `\fromhtml1` is one of the first ten
+tokens of its header and no other `\fromhtml` or `\fromtext` is, and nothing follows the document's group.
+`\binN` data is never read as markup, `\htmlrtf0` ends RTF-only content, and an
+`\htmltag` inside a font table or other non-HTML destination stays hidden. Escaped bytes
+are read as Windows-1252 only, so a document without an explicit `\ansicpg1252`, or with
+another code page (`\ansicpg`, `\mac`, `\pc` or `\pca`), recovers nothing. Outside an
+HTML tag, text is in the current font's code page, so only fonts that cannot show
+anything else are accepted. Every font defined directly in the document's font table
+(in an entry, not a group within one) must be
+ANSI (no `\fcharset` or `\fcharset0`, and no `\cpg` or `\cpg1252`, given once) or a
+Symbol font (`\fcharset2`). The current font (`\fN`, `\plain`) is tracked per group,
+and text shown in a Symbol or undefined font recovers nothing; whether formatting in
+`\htmlrtf` content applies is not settled, so text is checked in its font under
+both readings. Every other font that can apply to text (the default and associated
+default fonts, `\afN`, style and style-sheet default fonts) must be ANSI. Default fonts
+and code pages are read from the header only: a second `\fromhtml1`, a `\deff`,
+`\adeff`, `\ansi`, `\ansicpg`, `\mac`, `\pc` or `\pca` after it, or a
+`\defchp` or `\cchs`, recovers nothing, and so does a font table or style sheet
+written `{\*`, in a group, in a tag or inside another destination, or any destination
+word after the start of its group. An omitted default is font 0 if the
+table defines it; a table without the default fonts recovers nothing. Outlook's Symbol font, used only in `\htmlrtf` content, does not
+count. Inside a tag, escapes use the header's code page, `\_` is a soft hyphen, and
+control words other than those [MS-OXRTFEX] 2.1.3.1.4.2 lists (such as `\htmlrtf`,
+`\line` or `\cpg`) are ignored, though `\upr` and non-HTML destinations still hide their
+text. A `\uN` or `\upr` Unicode character, which is not decoded
+yet, or an unknown control symbol also recovers nothing; index and table-of-contents
+entries (`\xe`, `\tc`) are not text; special characters such as `\~`, `\emdash` and
+`\lquote` are decoded. A bare `\htmltag` outside a `{\*\htmltag` group, or a `\*` not at
+the start of a group, is malformed. A malformed control escape makes RTF invalid. Uncompressed RTF is accepted with either raw size and
+any CRC, as [MS-OXRTFCP] says readers ignore it. An escaped brace or `\binN` data in RTF
+no longer counts as a group. The stored body bytes in `bodies/` are unchanged.
+
 ## Addresses say how they were resolved (#606)
 
 `pstd extract` now resolves each recipient's and each message identity's SMTP
