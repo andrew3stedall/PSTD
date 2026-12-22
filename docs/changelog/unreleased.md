@@ -2,6 +2,28 @@
 
 _Last reviewed: 15 December 2026._
 
+## Appointments carry their times, recurrence and reminders (#605)
+
+`calendars.jsonl` now fills appointment start and end times (UTC), all-day,
+location, time zone, busy status, reminder minutes and GlobalObjectIds from each
+appointment's named properties. A recurring series gets an RRULE, cancelled
+occurrence dates and moved occurrences, converted to UTC with the appointment's
+time zone. `field_sources` says whether each field was read from a property or
+derived, and from which. The iCalendar profile writes them, with one `VEVENT` per
+moved occurrence and a `VALARM`; a moved occurrence keeps the series' busy status,
+all-day flag and reminder unless it overrides them. Outlook's "default" reminder
+delta is 15 minutes. A clean GlobalObjectId is the UID only when it is well formed. A
+malformed recurrence keeps its raw bytes and an explicit status. A series' start,
+end, cancelled dates and moved instances are written in its own local wall time,
+so one inside a daylight-saving gap matches the rule. A time zone that changes at
+23:59:59.999 gets no rule and says so. A series gets no rule when its period or
+`FirstDateTime` disagrees with [MS-OXOCAL], a deleted date is not one the rule
+generates, or a moved occurrence ends before it starts in UTC; one whose first
+occurrence was deleted is noted and written as no event. A series that ends before it
+starts in UTC gets no rule. An event has a `DTEND` only when it ends after its start,
+and one without a start has no reminder. `calendar-profile-status.json` now counts
+events and each recurrence status instead of a fixed recurrence status.
+
 ## Every recipient and attachment table cell is kept (#603)
 
 `pstd extract` now records each top-level message's recipient and attachment tables in

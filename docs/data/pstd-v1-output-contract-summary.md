@@ -279,6 +279,108 @@ cannot be read), or loaded, with entry and skip counts.
 | `opaque_type_raw_only` | ServerId, Restriction, RuleAction, Unspecified or Null |
 | `unsupported_type_raw_only` | not a MAPI datatype |
 
+### Calendar items
+
+`calendars.jsonl` has one record per `IPM.Appointment` message. On the canonical
+path its fields come from the appointment's named properties, read through the
+PST's own Name-to-ID map (#602); a PST whose map cannot be read gets no such
+fields. `field_sources` maps each field to `source:<property>`, a value read from
+one property, or `derived:<properties>`, a value computed from them:
+
+| Field | Origin |
+|---|---|
+| `dtstart`, `dtend` | `PidLidAppointmentStartWhole`, `PidLidAppointmentEndWhole`, UTC |
+| `all_day` | `PidLidAppointmentSubType` |
+| `location` | `PidLidLocation` |
+| `timezone` | `PidLidTimeZoneDescription` |
+| `busy_status` | `PidLidBusyStatus`: free, tentative, busy, out_of_office or working_elsewhere |
+| `alarm_minutes_before` | derived: `PidLidReminderDelta`, when `PidLidReminderSet` is true; its "default" value `0x5AE980E1` is 15 minutes (`+default_sentinel` in `field_sources`), and other values above `0x5AE980DF` are not a delta ([MS-OXORMDR] 2.2.1.3) |
+| `global_object_id`, `clean_global_object_id` | `PidLidGlobalObjectId`, `PidLidCleanGlobalObjectId`, uppercase hex |
+| `uid` | `PidLidCleanGlobalObjectId` when it is well formed (the [MS-OXOCAL] byte array id, no instance date, and a size field matching its data) and exactly one appointment in the run has it, else a stable PSTD ID |
+| `recurrence_raw` | `PidLidAppointmentRecur`, uppercase hex |
+| `recurrence_rule` | derived RFC 5545 RRULE from the recurrence blob, the time zone and the start |
+| `recurrence_time_zone` | `PidLidTimeZoneStruct` (biases in minutes, UTC = local + bias, and the yearly transition rules), present exactly when `recurrence_rule` is |
+| `exception_dates` | derived UTC starts of cancelled occurrences |
+| `occurrences` | derived UTC original start, start and end of moved or changed occurrences, with their subject, location, `busy_status`, `all_day` and `alarm_minutes_before`. `busy_status`, `all_day` and `alarm_minutes_before` are the series' own unless the occurrence overrides them, and an occurrence that turns its reminder off has no alarm; `summary` and `location` are null unless the occurrence overrides them (the iCalendar override `VEVENT` then repeats the series' own) |
+
+A recurrence pattern is in the appointment's local time, so `recurrence_rule` is
+evaluated in `recurrence_time_zone` from the pattern's own local start time, never
+in UTC; that is `dtstart` converted to the zone's local time, except for a start
+inside a daylight-saving gap, which only the iCalendar output shows as written. A rule is derived only with a readable `PidLidTimeZoneStruct`
+and only when the pattern's first occurrence is `dtstart` and ends at `dtend`, and
+the pattern's start date is itself an occurrence of the pattern; otherwise no rule,
+cancelled dates or occurrences are written, and the counts stay in
+`exception_status`. A monthly or yearly day 29, 30 or 31 falls on the last day of
+a shorter month, as in Outlook. Status fields say what was decoded:
+
+- `recurrence_status`: `not_recurring`, `recurrence_decoded`,
+  `recurrence_rule_not_derived; reason=…` (for example `rule_needs_time_zone`,
+  with `; time_zone=unavailable|malformed|end_of_day_transition`, `series_start_mismatch`,
+  `series_end_mismatch`, `start_date_off_pattern` or Hijri patterns), `recurrence_malformed; reason=…` or `recurrence_unavailable; reason=…`
+  (`name_to_id_map_unavailable` when the PST's map cannot be read, so no named
+  property is readable; `pattern_without_recurring_flag` when `PidLidRecurring` is
+  false but a pattern is stored, which is then kept raw only);
+- `exception_status`: `not_applicable`, `no_exceptions`,
+  `exceptions_decoded; cancelled=…; modified=…`,
+  `exceptions_not_converted; reason=recurrence_rule_not_derived; …`,
+  `exceptions_malformed; reason=…` or `exceptions_unavailable`;
+- `alarm_status`: `alarm_decoded` (`; delta=default` for the default value), `alarm_not_set`,
+  `alarm_set_delta_unavailable`, `alarm_set_delta_malformed` (a stored delta out of range)
+  or `alarm_unavailable` (with `; reason=name_to_id_map_unavailable` without the map).
+
+A pattern is rejected as malformed when a value is outside its [MS-OXOCAL] range:
+a zero occurrence count, a series or instance date that is not a midnight, an end
+date before the start date, a start offset past the day or an end before the start,
+an exception ending before it starts, a moved occurrence that does not name a
+deleted instance at the series' start time and start on a modified date (or names
+the same instance as another), an override flag [MS-OXOCAL] does not define, a
+sliding pattern, or a repeated deleted date. A series gets no rule when its
+`Period` is outside [MS-OXOCAL] 2.2.1.44.1 (1–999 whole days, 1–99 weeks or
+months, 12 months for yearly) or its `FirstDateTime` is not the value that section
+computes from the start date and period (an every-weekday series, daily with a
+one-week pattern, may also carry the daily value 0), or when its end is not after
+its start in UTC though its local end is, as a daylight-saving gap can make it
+(`series_end_not_after_start`). A series whose exceptions cannot be placed
+gets no rule either (`exceptions_malformed`): a deleted or moved date the rule
+does not generate (`deleted_date_off_pattern`), including one after its last
+occurrence or end date; a moved occurrence that ends before it starts once
+converted to UTC, as a daylight-saving gap can make it
+(`exception_end_before_start`); or an occurrence with an unknown busy status or
+reminder delta. A series without a rule, for any of these reasons other than
+`series_start_mismatch`, whose first occurrence was deleted or moved has
+`; first_occurrence_deleted` in `recurrence_status`, and the iCalendar profile
+writes no `VEVENT` for it, since its start is no longer an occurrence. When the
+pattern itself gives no rule, the appointment's start is taken to be the series'
+start, as Outlook writes it.
+A time-zone struct needs UTC offsets under 24 hours, its repeated years to agree,
+and transitions at a whole minute. A transition at 23:59:59.999, which some Windows
+zones use, is valid but has no whole-minute rule, so its series gets no rule and
+`; time_zone=end_of_day_transition`.
+A local time that a clock change skips keeps the offset from before the change, and
+a repeated one is its first occurrence, as in RFC 5545.
+An empty global object ID is absent.
+
+A malformed recurrence blob never drops the item: its times and raw bytes remain.
+The iCalendar profile writes these fields as `DTSTART`, `DTEND`, `LOCATION`,
+`RRULE`, `EXDATE`, `VALARM`, `X-MICROSOFT-CDO-BUSYSTATUS` (`FREE`, `TENTATIVE`,
+`BUSY`, `OOF` or `WORKINGELSEWHERE`) and `X-MICROSOFT-CDO-ALLDAYEVENT`, one
+`VEVENT` with `RECURRENCE-ID` per moved occurrence, and `X-PSTD-DERIVED` naming
+the derived properties. A recurring series has a `VTIMEZONE` built from its
+`PidLidTimeZoneStruct`, and its `DTSTART`, `DTEND`, `EXDATE` and `RECURRENCE-ID`
+carry that `TZID` in local time; the series' `DTSTART` and `DTEND`, `EXDATE` and
+`RECURRENCE-ID` use the pattern's own local wall time, so a time inside a
+daylight-saving gap still matches the instance the rule generates. Each moved
+occurrence's `VEVENT` repeats its busy status, all-day flag and `VALARM`, since it
+replaces the instance, and its `X-PSTD-DERIVED` names `TRIGGER` when it has one.
+An event has a `DTEND` only when it has a start and its end is after it (RFC 5545
+3.6.1), and one without a start has no `VALARM`. The profile's
+`calendar-profile-status.json` gives `record_count`, `event_count` (every
+`BEGIN:VEVENT` line written) and `recurrence_status_counts`, the records by the leading part
+of their `recurrence_status`. Lines are folded at 75 octets. Meeting requests,
+responses and cancellations, attendees, and linking schedule messages to their
+series are not yet decoded, and all-day events are written as date-times, not
+`VALUE=DATE`.
+
 ### Table evidence
 
 For each top-level message with a recipient table (subnode `0x692`) or attachment
