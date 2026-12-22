@@ -30,6 +30,13 @@ a decoded `child_folder_count`, and `item_routing_counts.jsonl` adds
 `associated_item_count`, `deleted_item_count` and a `count_status` that compares
 decoded items with each folder's own counts.
 
+## The cheapest Snowflake node is too small for 45M messages (#707)
+
+CPU_X64_XS (1 vCPU, 6 GiB), with the 45M-message index read from disk without a preload, had
+searches over one second even at 1/s, and could not keep up at 25/s. With a 30,000 IOPS volume it costs
+the same as HIGHMEM_X64_S with 10,000 IOPS, which kept every search within 0.51 s at 50/s. See
+[the cheapest node](../operations/search-index-45m-disk.md#the-cheapest-node-storage-only-707).
+
 ## The search gateway answers requests in parallel (#704)
 
 `search-index/api/server.py` answers up to 128 requests at once instead of one, so a slow search no

@@ -71,6 +71,43 @@ US dollars a month at $2.75 per credit, with the prices and the 217 business hou
 
 The test used about 1.6 credits ($4.40) for nodes and warehouse, plus a few hours of volume storage.
 
+## The cheapest node, storage only (#707)
+
+On 21 December 2026 the same index ran on CPU_X64_XS (1 vCPU, 6 GiB, 0.06 credits/h) with no preload
+and a 5,000 MiB container limit, load generator included. HIGHMEM_X64_S ran the same rates with its
+32,000 MiB preload, about 28 GB of page cache.
+
+**CPU_X64_XS does not meet the target.** Each cell gives p50 / slowest ms, then searches over 1 s.
+
+| Offered | XS, 10,000 IOPS | XS, 30,000 IOPS | HIGHMEM_X64_S, 10,000 IOPS | HIGHMEM_X64_S, 30,000 IOPS |
+|---|---:|---:|---:|---:|
+| 1/s for 55 s | 38 / 5,469; 3 of 49 | 32 / 1,285; 1 of 49 | not comparable | not comparable |
+| 5/s for 120 s | 73 / 15,024; 70 of 541 | 28 / 1,567; 7 of 541 | 15 / 460; 0 | 15 / 456; 0 |
+| 10/s for 120 s | 1,080 / 120,100; 609 of 1,189 | 84 / 6,854; 88 of 1,189 | 14 / 287; 0 | 14 / 276; 0 |
+| 25/s for 60 s | 25,308 / 185,993; 1,359 of 1,501 | 13,295 / 58,313; 1,371 of 1,501 | 15 / 280; 0 | 15 / 303; 0 |
+| 50/s for 60 s | not recorded | 67,049 / 161,738; 2,958 of 3,018 | 15 / 482; 0 | 16 / 509; 0 |
+
+* **Without the preload, a search makes about 1,700 reads from storage instead of 117 to 200.** So
+  10,000 IOPS allow about 6 searches/s, and 30,000 about 18.
+* **CPU is the second limit.** A search takes 59 to 79 ms of CPU on this node.
+* Searches without a usable phrase are the slow ones. At 1/s on 10,000 IOPS their median is 4.5 s,
+  against 0.5 s on 30,000.
+* No answer was wrong. On 10,000 IOPS, 51 searches at 10/s and 105 at 25/s failed with an expired
+  cursor or a timeout after long waits.
+* The 1/s run on HIGHMEM_X64_S lasted 120 s, so idle connections were closed after 60 s and 42 to 44
+  of 96 searches failed. None of the others took over 459 ms.
+* The first copy to both volumes took 87 minutes, against 19 on HIGHMEM_X64_S.
+
+| US dollars a month, business hours | XS, 10,000 IOPS | XS, 30,000 IOPS | HIGHMEM_X64_S, 10,000 IOPS |
+|---|---:|---:|---:|
+| Node | 36 | 36 | 167 |
+| Volume and stage | 142 | 272 | 142 |
+| **Total** | **178** | **308** | **309** |
+
+The volume costs more than the node. XS with the faster volume costs the same as HIGHMEM_X64_S with
+the slower one, which is far quicker. This test changed CPU, memory and preload together, so it
+does not show how fast a storage-only index is on a node with more CPU.
+
 ## What limited the first runs
 
 `fio` reached the full 30,000 IOPS and 1,270 to 1,330 MB/s on a 6 vCPU node, so the volume was the
@@ -91,7 +128,8 @@ so its CPU counts against the node and network time is not included.
 
 `serve` ran with `--read-budget-mib 1024` and the listed `--preload-mib`. A Snowflake task would have
 suspended the pools at a fixed time. It was tested first and not needed. Services, volumes, pools,
-the stage and the task were dropped afterwards.
+the stage and the task were dropped afterwards. For #707 the index was built again, with the same digests,
+and stays in stage `INDEX_LARGE`.
 
 ## Not covered
 
