@@ -33,7 +33,7 @@ would have 50. For today's index this gives 1,993 reads per search. The measured
 | Reads for a phrase without a match, 45M, estimated | 19,634 | 7,629 | 4,424 |
 | CPU-bound time per search, 1M, all in page cache | 2.45 ms | 1.81 ms | 1.56 ms |
 | Index size, 1M | 4.61 GB | 4.38 GB | 4.32 GB |
-| `PairRows` at 45M | 7.0 GB | 2.8 GB | 1.4 GB |
+| `PairRows` at 45M | 6.8 GiB | 2.8 GiB | 1.4 GiB |
 | Build of 1M on a laptop, peak memory | 47 s, 2.5 GB | 51 s, 3.5 GB | 97 s, 4.5 GB |
 
 ## Options
@@ -44,7 +44,7 @@ Estimated reads per search at 45M, and IOPS at 50 searches/s without help from t
 |---|---:|---:|---|
 | Today | 1,993 | 100,000 | |
 | A. 40,000 messages per part | 544 | 27,000 | no |
-| B. A, and `PairRows` held in memory (1.4 GB) | 358 | 18,000 | no |
+| B. A, and `PairRows` held in memory (1.4 GiB) | 358 | 18,000 | no |
 | C. A, and the pair index stored together for each 64 parts | about 200 | 10,000 | yes |
 
 In C, one read of up to about 170 KB gets a word's pair rows for 64 parts, instead of 64 reads. The value assumes
