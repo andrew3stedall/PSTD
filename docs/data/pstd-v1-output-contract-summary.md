@@ -306,6 +306,8 @@ partial set of cells. That includes:
   ends with part of a row (dead space at the end of a last data block, too few bytes
   for another row in the block its trailer and 64-byte alignment make, is ignored,
   as [MS-PST] 2.3.4.4 requires);
+- row-matrix data blocks that hold another number of bytes than their XBLOCK's
+  `lcbTotal` declares;
 - a row matrix with rows the row index does not name, that cannot be read even
   though the row index is empty, or that is stored (a nonzero `hnidRows`) but holds
   no rows.

@@ -103,7 +103,8 @@ pub struct TcTable {
     /// Why the table's cells cannot be kept as evidence, though its indexed
     /// rows can be read: its columns or cell existence bitmap are not laid out
     /// as [MS-PST] 2.3.4 requires, a row-matrix block is too large or not
-    /// full, the last block ends with a partial row, the row matrix cannot be
+    /// full, the blocks hold another total than their data tree declares,
+    /// the last block ends with a partial row, the row matrix cannot be
     /// read (with an empty row index) or is stored but holds no rows, or the
     /// row index does not account for the whole row matrix.
     /// `rows` holds only the indexed rows.
@@ -177,16 +178,18 @@ pub fn read_table(
         .any(|column| column.property_tag != PID_TAG_LTP_ROW_ID && column.data_offset < 4);
 
     let index = read_row_index(&heap, tcinfo.row_index_hid)?;
-    let (matrix, unreadable) = match load_row_matrix(source, &heap, subnode_root, tcinfo.rows_hnid)
-    {
-        Ok(matrix) => (matrix, None),
-        // With no indexed row there is no cell to lose, but the table is
-        // not known to be empty either.
-        Err(reason) if index.is_empty() => {
-            (Vec::new(), Some(format!("row matrix unreadable: {reason}")))
-        }
-        Err(reason) => return Err(reason),
-    };
+    let (matrix, total_issue, unreadable) =
+        match load_row_matrix(source, &heap, subnode_root, tcinfo.rows_hnid) {
+            Ok((matrix, total_issue)) => (matrix, total_issue, None),
+            // With no indexed row there is no cell to lose, but the table is
+            // not known to be empty either.
+            Err(reason) if index.is_empty() => (
+                Vec::new(),
+                None,
+                Some(format!("row matrix unreadable: {reason}")),
+            ),
+            Err(reason) => return Err(reason),
+        };
 
     // Rows never span blocks: each block contributes the whole rows it holds.
     let mut slots: Vec<&[u8]> = Vec::new();
@@ -210,6 +213,7 @@ pub fn read_table(
     let structure_issue = layout_issue
         .or(unreadable)
         .or(block_issue)
+        .or(total_issue)
         .or(padding_issue)
         .or_else(|| {
             (slots.len() != index.len()).then(|| {
@@ -812,25 +816,41 @@ fn append_row_index(
 }
 
 /// Load the row matrix as one buffer per block: a single heap allocation, or
-/// the data blocks of the subnode `hnidRows` names.
+/// the data blocks of the subnode `hnidRows` names. With them comes why the
+/// blocks disagree with the total their data tree declares (`lcbTotal`,
+/// [MS-PST] 2.2.2.8.3.2.1), which places no row but may mean a block is
+/// not the table's.
 fn load_row_matrix(
     source: TcSource<'_>,
     heap: &[Vec<u8>],
     subnode_root: Option<BlockId>,
     rows_hnid: u32,
-) -> PstdResult<Vec<Vec<u8>>> {
+) -> PstdResult<(Vec<Vec<u8>>, Option<String>)> {
     if rows_hnid == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     if rows_hnid & 0x1f == 0 {
-        return Ok(vec![heap_allocation(heap, rows_hnid)?.to_vec()]);
+        return Ok((vec![heap_allocation(heap, rows_hnid)?.to_vec()], None));
     }
     let (data_bid, _) = subnode_root
         .and_then(|root| {
             find_subnode_entry(root, rows_hnid, source.reader, source.bbt, source.limits)
         })
         .ok_or_else(|| parse_error(format!("table row subnode 0x{rows_hnid:x} not found")))?;
-    load_data_blocks(source, data_bid)
+    let blocks = load_data_blocks(source, data_bid)?;
+    let mut total_issue = None;
+    if data_bid.0 & BID_INTERNAL_MASK != 0 {
+        // Loading the blocks has already read and checked this XBLOCK.
+        let root = payload_for_read(source.reader, source.bbt, data_bid, source.limits)?;
+        let declared = u64::from(u32_at(&root.bytes, 4)?);
+        let held: u64 = blocks.iter().map(|block| block.len() as u64).sum();
+        if declared != held {
+            total_issue = Some(format!(
+                "row matrix data tree declares {declared} bytes but its blocks hold {held}"
+            ));
+        }
+    }
+    Ok((blocks, total_issue))
 }
 
 #[cfg(test)]
@@ -971,10 +991,11 @@ mod tests {
         bytes
     }
 
-    fn xblock(children: &[u64]) -> Vec<u8> {
+    /// An XBLOCK naming `children`, declaring `total` bytes beneath it.
+    fn xblock(children: &[u64], total: usize) -> Vec<u8> {
         let mut bytes = vec![XBLOCK_TYPE, 1];
         bytes.extend((children.len() as u16).to_le_bytes());
-        bytes.extend(0u32.to_le_bytes());
+        bytes.extend((total as u32).to_le_bytes());
         for child in children {
             bytes.extend(child.to_le_bytes());
         }
@@ -1129,13 +1150,14 @@ mod tests {
         let mut rows0 = [row(1, 1, 0, 0x80), row(2, 2, 0x41, 0xc0)].concat();
         rows0.push(0xff);
         let rows1 = row(3, 3, 0x0001_0060, 0xc0);
+        let (heap_total, rows_total) = (block0.len() + block1.len(), rows0.len() + rows1.len());
         let fixture = Fixture::new(&[
-            (0x12, xblock(&[0x10, 0x14])),
+            (0x12, xblock(&[0x10, 0x14], heap_total)),
             (0x10, block0),
             (0x14, block1),
             (0x22, sl_leaf(&[(0x41, 0x40), (0x7f, 0x32)])),
             (0x40, utf16("Cy")),
-            (0x32, xblock(&[0x30, 0x34])),
+            (0x32, xblock(&[0x30, 0x34], rows_total)),
             (0x30, rows0),
             (0x34, rows1),
         ]);
@@ -1167,7 +1189,7 @@ mod tests {
             let fixture = Fixture::new(&[
                 (0x10, one_block_table(tcinfo, &[(1, 0), (2, 1)], vec![0])),
                 (0x22, sl_leaf(&[(0x7f, 0x32)])),
-                (0x32, xblock(&[0x30, 0x34])),
+                (0x32, xblock(&[0x30, 0x34], first.len() + second.len())),
                 // The first block holds one row of the hundreds that fit.
                 (0x30, first),
                 (0x34, second),
@@ -1230,7 +1252,7 @@ mod tests {
         let fixture = Fixture::new(&[
             (0x10, one_block_table(tcinfo, &index, vec![0])),
             (0x22, sl_leaf(&[(0x7f, 0x32)])),
-            (0x32, xblock(&[0x30, 0x34])),
+            (0x32, xblock(&[0x30, 0x34], 64 * 128)),
             // 63 whole rows, all that fit, but 8,064 bytes.
             (0x30, (1..=63).flat_map(row).collect()),
             (0x34, row(64)),
@@ -1256,6 +1278,48 @@ mod tests {
         let table = read_table(fixture.source(), BlockId(0x10), Some(BlockId(0x22))).unwrap();
         assert_eq!(table.rows.len(), 480);
         assert_eq!(table.structure_issue, None);
+
+        // So may a last block of two 17-byte rows, whatever its dead bytes
+        // hold: with its trailer it is a 64-byte block with room for no
+        // third row.
+        let mut rows = [ltp_row(1, 1), ltp_row(2, 1)].concat();
+        rows.extend([0xaa; 3]);
+        let fixture = Fixture::new(&[
+            (
+                0x10,
+                one_block_table(ltp_tcinfo(0x7f), &[(1, 0), (2, 1)], vec![0]),
+            ),
+            (0x22, sl_leaf(&[(0x7f, 0x30)])),
+            (0x30, rows),
+        ]);
+        let table = read_table(fixture.source(), BlockId(0x10), Some(BlockId(0x22))).unwrap();
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.structure_issue, None);
+    }
+
+    #[test]
+    fn a_row_matrix_must_hold_the_bytes_its_data_tree_declares() {
+        let read = |total: usize| {
+            let rows: Vec<u8> = (0..480).flat_map(|row| ltp_row(row + 1, 1)).collect();
+            let index: Vec<(u32, u32)> = (0..481).map(|row| (row + 1, row)).collect();
+            let fixture = Fixture::new(&[
+                (0x10, one_block_table(ltp_tcinfo(0x7f), &index, vec![0])),
+                (0x22, sl_leaf(&[(0x7f, 0x32)])),
+                (0x32, xblock(&[0x30, 0x34], total)),
+                (0x30, rows),
+                (0x34, ltp_row(481, 1)),
+            ]);
+            let table = read_table(fixture.source(), BlockId(0x10), Some(BlockId(0x22))).unwrap();
+            (table.rows.len(), table.structure_issue)
+        };
+        assert_eq!(read(481 * 17), (481, None));
+        assert_eq!(
+            read(480 * 17),
+            (
+                481,
+                Some("row matrix data tree declares 8160 bytes but its blocks hold 8177".into())
+            )
+        );
     }
 
     #[test]
