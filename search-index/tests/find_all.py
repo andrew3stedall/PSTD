@@ -14,6 +14,7 @@ Times count from the planned start.
 Every line is JSON.
 """
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -57,6 +58,11 @@ class Wire:
         return answer["cards"], ms
 
 
+def digest(queries):
+    """Shows that a plan made again somewhere else has the same searches."""
+    return hashlib.sha256(json.dumps(queries).encode()).hexdigest()[:16]
+
+
 def stats(ms):
     ms = sorted(ms)
     return {"n": len(ms), "p50_ms": round(percentile(ms, 50), 1), "p95_ms": round(percentile(ms, 95), 1),
@@ -67,16 +73,21 @@ def reads(args):
     return int.from_bytes((args.work / "count").read_bytes(), "little")
 
 
+def in_turn(each):
+    """One of each kind in turn, so that no kind profits most from what the others cached."""
+    picked = advanced(1)
+    return [(name, picked[name][i]) for i in range(each) for name in picked]
+
+
 def kinds(args, sock):
-    wire, picked = Wire(sock), advanced(1)
-    # One of each kind in turn, so that no kind profits most from what the others cached.
-    order = [(name, picked[name][i]) for i in range(args.each) for name in picked]
+    wire, order, every = Wire(sock), in_turn(args.each), []
     rows, wrong = {}, 0
     for name, query in order:
         row = {"reads": reads(args)}
         answer, row["find_ms"] = wire.find(query, args.most)
         row["reads"] = reads(args) - row["reads"]
         rows.setdefault(name, []).append(row)
+        every.append([round(row["find_ms"], 1), answer.get("answer", {}).get("total")])
         if "error" in answer:
             row["error"] = answer["error"]["code"]
             log("find_all_error", kind=name, ms=round(row["find_ms"]), error=row["error"], query=query)
@@ -122,6 +133,7 @@ def kinds(args, sock):
             pages=[[r["pages_of"], round(r["pages_ms"])] for r in ok if "pages_of" in r],
             checked=middle("checked"), whole=sum(r["whole"] for r in ok))
     good = [r for group in rows.values() for r in group if "error" not in r]
+    log("each", part="kinds", plan=digest([q for _, q in order]), ms_total=every)
     log("find_all_sum", **stats([r["find_ms"] for r in good]), wrong=wrong,
         errors=sum(map(len, rows.values())) - len(good), checked=sum(r["checked"] for r in good),
         whole=sum(r["whole"] for r in good), page=stats([r["page_ms"] for r in good if "page_ms" in r]))
@@ -140,9 +152,10 @@ def plan(rate, seconds, seed):
     return list(zip(dues, mix))
 
 
-def offer(sock, jobs, workers, request, quick=None, broad=0, every=False):
+def offer(sock, jobs, workers, request, quick=None, broad=0, every=None):
     """Latencies from the planned start, and errors. With `quick`, requests that take more seconds move to
-    `broad` other workers."""
+    `broad` other workers. The list `every` gets the number of each request in `jobs`, the ms from its planned start
+    to its answer, the ms of its last try alone, its total and whether it moved."""
     todo, moved, done, late, errors = queue.Queue(), queue.Queue(), [], [], []
     start = time.monotonic() + .5
 
@@ -152,11 +165,14 @@ def offer(sock, jobs, workers, request, quick=None, broad=0, every=False):
             asked = request(job[1])
             if within:
                 asked["find_all"]["within_ms"] = int(1000 * within)
-            answer, _ = wire.ask(asked)
+            answer, ms = wire.ask(asked)
             if within and answer.get("error", {}).get("code") == "out_of_time":
                 moved.put(job)
                 continue
             done.append(1000 * (time.monotonic() - start - job[0]))
+            if every is not None:
+                every.append([job[2], round(done[-1], 1), round(ms, 1), answer.get("answer", {}).get("total"),
+                              int(jobs is moved)])
             if "error" in answer:
                 errors.append(answer["error"]["code"])
 
@@ -166,9 +182,9 @@ def offer(sock, jobs, workers, request, quick=None, broad=0, every=False):
         t.start()
     for t in pool:
         t.start()
-    for job in jobs:
+    for i, job in enumerate(jobs):
         time.sleep(max(0, start + job[0] - time.monotonic()))
-        todo.put(job)
+        todo.put((*job, i))
     for _ in pool:
         todo.put(None)
     for t in pool:
@@ -178,8 +194,6 @@ def offer(sock, jobs, workers, request, quick=None, broad=0, every=False):
     for t in others:
         t.join()
     split = {"quick": stats(done), "moved": stats(late)} if quick else {}
-    if every:
-        split.update(quick_ms=sorted(round(x, 1) for x in done), moved_ms=sorted(round(x, 1) for x in late))
     return {**stats(done + late), **split, "errors": len(errors), "error_codes": sorted(set(errors)),
             "took_s": round(time.monotonic() - start, 1)}
 
@@ -191,7 +205,7 @@ def main():
     parser.add_argument("work", type=Path, help="short path, for a Unix socket")
     parser.add_argument("--each", type=int, default=5)
     parser.add_argument("--most", type=int, default=100_000)
-    parser.add_argument("--rates", default="1,3")
+    parser.add_argument("--rates", default="1,3", help="lists a second; 0.4:900 goes on for 900 s")
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--finders", type=int, default=2)
     parser.add_argument("--beside", type=int, default=1, help="0 leaves that part out")
@@ -227,10 +241,18 @@ def main():
             service.stop()
 
     part("kinds", lambda sock: kinds(args, sock))
-    for rate in map(float, filter(None, args.rates.split(","))):
-        part(f"offered-{rate:g}", lambda sock: log(
-            "find_all_offered", rate=rate, finders=args.finders, broad=args.broad, quick_s=args.quick,
-            **offer(sock, plan(rate, args.seconds, 70), args.finders, find, args.quick, args.broad, True)))
+
+    def offered(sock, rate, seconds):
+        jobs, every = plan(rate, seconds, 70), []
+        result = offer(sock, jobs, args.finders, find, args.quick, args.broad, every)
+        log("each", part=f"offered-{rate:g}", rate=rate, seconds=seconds, plan=digest([q for _, q in jobs]),
+            n_ms_try_total_moved=sorted(every))
+        log("find_all_offered", rate=rate, seconds=seconds, finders=args.finders, broad=args.broad,
+            quick_s=args.quick, **result)
+
+    for item in filter(None, args.rates.split(",")):
+        rate, _, seconds = item.partition(":")
+        part(f"offered-{rate}", lambda sock: offered(sock, float(rate), float(seconds or args.seconds)))
 
     def beside(sock, busy):
         stop, made, moved, late = threading.Event(), [], queue.Queue(), []
