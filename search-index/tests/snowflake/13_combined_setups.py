@@ -42,7 +42,7 @@ for n in names:
 spec:
   containers:
   - name: bench
-    image: /mail_search/idx/bench_images/mail-index-bench:19
+    image: /mail_search/idx/bench_images/mail-index-bench:20
     command: ["python3", "-u", "/bench/tests/compare_index.py", "serve", "/stage", "/disk"]
     env:
       COPY_THREADS: "16"

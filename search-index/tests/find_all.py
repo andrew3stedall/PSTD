@@ -160,12 +160,14 @@ def offer(sock, jobs, workers, request, quick=None, broad=0, every=None):
     start = time.monotonic() + .5
 
     def work(jobs, done, within):
-        wire = Wire(sock)
         while (job := jobs.get()) is not None:
+            wire = Wire(sock)  # one for each request, as the service closes those that idle
             asked = request(job[1])
             if within:
                 asked["find_all"]["within_ms"] = int(1000 * within)
             answer, ms = wire.ask(asked)
+            wire.wire.close()
+            wire.conn.close()
             if within and answer.get("error", {}).get("code") == "out_of_time":
                 moved.put(job)
                 continue
@@ -193,6 +195,8 @@ def offer(sock, jobs, workers, request, quick=None, broad=0, every=None):
         moved.put(None)
     for t in others:
         t.join()
+    if len(done) + len(late) != len(jobs):
+        raise SystemExit("some requests got no answer")
     split = {"quick": stats(done), "moved": stats(late)} if quick else {}
     return {**stats(done + late), **split, "errors": len(errors), "error_codes": sorted(set(errors)),
             "took_s": round(time.monotonic() - start, 1)}
