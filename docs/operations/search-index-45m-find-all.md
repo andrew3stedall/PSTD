@@ -61,6 +61,8 @@ So broad lists no longer hold up the others, and wait a little longer themselves
 
 The slowest list took 134 s in the last test with one queue. With two, one moved list was finished, in 117 s.
 
+[Full searches on ten setups](search-index-45m-full-searches.md) has other nodes and the load of 50 people.
+
 ## Limits
 
 The mail is synthetic, and each part ran once. The test spoke to the index service, not through the gateway, whose

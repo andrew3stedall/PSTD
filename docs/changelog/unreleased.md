@@ -161,6 +161,10 @@ messages, lists for five combined filters took under 0.9 s, and a common word al
 A list that takes over 3 seconds moves to a queue of its own, so searches with millions of matches no longer hold up
 other lists. With a list asked for every 2 seconds on 45M messages, the median wait fell from 20.6 s to 1.3 s.
 
+On [ten Snowflake setups](../operations/search-index-45m-full-searches.md), lists for five combined filters took under
+0.9 s with 30,000 IOPS or more, one at a time. For 50 people who each make up to 30 lists an hour, HIGHMEM_X64_S
+with 30,000 IOPS had a median of 0.14 s.
+
 ## Nodes and volumes compared for combined searches of 45M messages
 
 Nine more setups ran the combined searches. HIGHMEM_X64_S with a 30,000 IOPS volume serves 10 searches/s for about

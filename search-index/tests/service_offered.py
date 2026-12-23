@@ -195,7 +195,8 @@ def main():
         "storage_reads_per_search": round(storage_reads / len(rows)),
         "cpu_ms_per_search": round(1000 * cpu / len(rows), 1), "cpus_busy": round(cpu / args.seconds, 2),
         "service_peak_rss_mib": int(status["VmHWM"]) // 1024, "loadavg": os.getloadavg(),
-        "by_class": {n: summary([r for r in rows if r[0] == n]) for n in sorted({r[0] for r in rows})}}
+        "by_class": {n: {**summary(of := [r for r in rows if r[0] == n]), "all_ms": sorted(round(r[1], 1) for r in of)}
+                     for n in sorted({r[0] for r in rows})}}
     shutil.rmtree(args.work / "state")
     print(json.dumps(result))
     if result["statuses"] != {"ok": len(plan)}:
