@@ -30,21 +30,36 @@ turn, starting from an empty page cache. Each counts every match and lists the n
 
 ## Several at the same time
 
-Two lists were made at a time, as the gateway does. One search in ten is a common word, and the others wait behind it.
+One search in ten is a common word. First two lists were made at a time and all others waited in one queue. Then,
+as the gateway does now, a list that takes over 3 s moves to a queue of its own, which makes one at a time, and
+starts again there. Both times lists were asked for over 60 s, from an empty page cache:
 
-| Lists asked for | Lists | Median s | Slowest s | Over 1 s |
-|---|---:|---:|---:|---:|
-| 0.5/s for 60 s | 29 | 20.6 | 32.1 | 20 |
-| 1/s for 60 s | 50 | 23.6 | 52.2 | 45 |
+| Lists asked for | Queues | Lists | Median s | Slowest s | Over 1 s |
+|---|---|---:|---:|---:|---:|
+| 0.5/s | One | 29 | 20.6 | 32.1 | 20 |
+| 0.5/s | Two | 29 | **1.3** | 41.0 | 16 |
+| 1/s | One | 50 | 23.6 | 52.2 | 45 |
+| 1/s | Two | 50 | **1.4** | 57.4 | 32 |
 
-Ordinary searches at 5/s for 60 s, from an empty page cache:
+With two queues, apart:
+
+| Lists asked for | Stayed | Median s | Slowest s | Moved | Median s | Slowest s |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.5/s | 21 | 0.7 | 2.7 | 8 | 33.2 | 41.0 |
+| 1/s | 39 | 1.2 | 6.4 | 11 | 45.8 | 57.4 |
+
+So broad lists no longer hold up the others, and wait a little longer themselves.
+
+**The second queue does not help ordinary searches.** At 5/s for 60 s, from an empty page cache:
 
 | Meanwhile | Searches | Median ms | p95 ms | Slowest ms | Over 1 s |
 |---|---:|---:|---:|---:|---:|
-| Nothing else | 298 | 65 | 803 | 2,320 | 6 |
-| Two lists always being made | 298 | 226 | 3,590 | 7,128 | 56 |
+| Nothing else, first run | 298 | 65 | 803 | 2,320 | 6 |
+| Nothing else, second run | 298 | 61 | 658 | 2,162 | 4 |
+| Lists always being made, one queue | 298 | 226 | 3,590 | 7,128 | 56 |
+| Lists always being made, two queues | 298 | 261 | 3,408 | 5,945 | 58 |
 
-The slowest list took 134 s in the last test.
+The slowest list took 134 s in the last test with one queue. With two, one moved list was finished, in 117 s.
 
 ## Limits
 

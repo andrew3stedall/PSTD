@@ -6,9 +6,11 @@
 every match and list the newest `--most`, the first page of the list, and all its pages up to 3,000
 matches, as an export reads them. The first page must equal that of `search`. A list of up to 1,000 matches must equal
 what `next` pages through, card by card.
-`offered`: from an evicted page cache, lists asked for at a fixed average rate, `--finders` at a time,
-as the gateway makes them. Times count from the planned start.
-`beside`: ordinary searches at `--search-rate`, alone and while `--finders` lists are always being made.
+`offered`: from an evicted page cache, lists asked for at a fixed average rate, `--finders` at a time. One
+that takes over `--quick` seconds starts again in a queue of its own, `--broad` at a time, as in the gateway.
+Times count from the planned start.
+`beside`: ordinary searches at `--search-rate`, alone and while `--finders` lists, and
+`--broad` of those that moved, are always being made.
 Every line is JSON.
 """
 import argparse
@@ -138,19 +140,30 @@ def plan(rate, seconds, seed):
     return list(zip(dues, mix))
 
 
-def offer(sock, jobs, workers, request):
-    """Latencies from the planned start, and errors."""
-    todo, done, errors, start = queue.Queue(), [], [], time.monotonic() + .5
+def offer(sock, jobs, workers, request, quick=None, broad=0):
+    """Latencies from the planned start, and errors. With `quick`, requests that take more seconds move to
+    `broad` other workers."""
+    todo, moved, done, late, errors = queue.Queue(), queue.Queue(), [], [], []
+    start = time.monotonic() + .5
 
-    def work():
+    def work(jobs, done, within):
         wire = Wire(sock)
-        while (job := todo.get()) is not None:
-            answer, _ = wire.ask(request(job[1]))
+        while (job := jobs.get()) is not None:
+            asked = request(job[1])
+            if within:
+                asked["find_all"]["within_ms"] = int(1000 * within)
+            answer, _ = wire.ask(asked)
+            if within and answer.get("error", {}).get("code") == "out_of_time":
+                moved.put(job)
+                continue
             done.append(1000 * (time.monotonic() - start - job[0]))
             if "error" in answer:
                 errors.append(answer["error"]["code"])
 
-    pool = [threading.Thread(target=work) for _ in range(workers)]
+    pool = [threading.Thread(target=work, args=(todo, done, quick)) for _ in range(workers)]
+    others = [threading.Thread(target=work, args=(moved, late, None)) for _ in range(broad)]
+    for t in others:
+        t.start()
     for t in pool:
         t.start()
     for job in jobs:
@@ -160,7 +173,12 @@ def offer(sock, jobs, workers, request):
         todo.put(None)
     for t in pool:
         t.join()
-    return {**stats(done), "errors": len(errors), "error_codes": sorted(set(errors)),
+    for _ in others:
+        moved.put(None)
+    for t in others:
+        t.join()
+    split = {"quick": stats(done), "moved": stats(late)} if quick else {}
+    return {**stats(done + late), **split, "errors": len(errors), "error_codes": sorted(set(errors)),
             "took_s": round(time.monotonic() - start, 1)}
 
 
@@ -174,6 +192,8 @@ def main():
     parser.add_argument("--rates", default="1,3")
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--finders", type=int, default=2)
+    parser.add_argument("--quick", type=float, default=3)
+    parser.add_argument("--broad", type=int, default=1)
     parser.add_argument("--search-rate", type=float, default=5)
     parser.add_argument("--serve", default="--read-budget-mib 1024")
     args = parser.parse_args()
@@ -204,26 +224,41 @@ def main():
     part("kinds", lambda sock: kinds(args, sock))
     for rate in map(float, filter(None, args.rates.split(","))):
         part(f"offered-{rate:g}", lambda sock: log(
-            "find_all_offered", rate=rate, finders=args.finders,
-            **offer(sock, plan(rate, args.seconds, 70), args.finders, find)))
+            "find_all_offered", rate=rate, finders=args.finders, broad=args.broad, quick_s=args.quick,
+            **offer(sock, plan(rate, args.seconds, 70), args.finders, find, args.quick, args.broad)))
 
     def beside(sock, busy):
-        stop, made = threading.Event(), []
+        stop, made, moved, late = threading.Event(), [], queue.Queue(), []
 
         def always(k):
             wire = Wire(sock)
             for _, query in plan(50, 600, 90 + k):
                 if stop.is_set():
                     return
-                made.append(wire.ask(find(query))[1])
+                asked = find(query)
+                asked["find_all"]["within_ms"] = int(1000 * args.quick)
+                answer, ms = wire.ask(asked)
+                if answer.get("error", {}).get("code") == "out_of_time":
+                    moved.put(query)
+                else:
+                    made.append(ms)
+
+        def always_broad():
+            wire = Wire(sock)
+            while not stop.is_set():
+                try:
+                    late.append(wire.ask(find(moved.get(timeout=.1)))[1])
+                except queue.Empty:
+                    pass
         pool = [threading.Thread(target=always, args=(k,)) for k in range(args.finders if busy else 0)]
+        pool += [threading.Thread(target=always_broad) for _ in range(args.broad if busy else 0)]
         for t in pool:
             t.start()
         out = offer(sock, plan(args.search_rate, args.seconds, 80), 64, search)
         stop.set()
         for t in pool:
             t.join()
-        log("beside", busy=busy, rate=args.search_rate, searches=out, lists=stats(made))
+        log("beside", busy=busy, rate=args.search_rate, searches=out, lists=stats(made), moved_lists=stats(late))
 
     for busy in (False, True):
         part(f"beside-{busy}", lambda sock: beside(sock, busy))

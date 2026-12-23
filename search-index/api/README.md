@@ -74,7 +74,9 @@ curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 * `total` is the exact number of matches. `saved` is how many are in the list, the newest first. A list holds
   up to 100,000 (`--list-matches`). `complete` is false when there were more.
 * A list that takes over 2 seconds returns HTTP 202 and state `running`. Ask `GET /v1/lists/{id}` until it is
-  `ready` or `failed`. The gateway makes two lists at a time, the others wait.
+  `ready` or `failed`. The gateway makes two lists at a time, the others wait. One that
+  takes over 3 seconds moves to a queue of its own, which makes one at a time, so a common word with millions
+  of matches holds up only others like it.
 * `GET /v1/lists/{id}/matches?offset=0&limit=50` returns a page. `next_offset` is null on the last one.
 * `GET /v1/lists/{id}/export` returns a CSV file with a row for every match in the list. Text that a
   spreadsheet could take for a formula starts with an apostrophe.

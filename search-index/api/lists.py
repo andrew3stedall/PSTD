@@ -24,6 +24,10 @@ PAGE = 50
 MAX_LISTS = 100
 # Requests that find every match at the same time. Others wait.
 FINDERS = 2
+# One that takes longer than these seconds gives its place up and starts again in a queue of its own, which
+# answers `BROAD_FINDERS` at a time. So a common word with millions of matches does not hold up the others.
+QUICK = 3
+BROAD_FINDERS = 1
 # Longest time to find every match of a query.
 FIND_TIMEOUT = 3600
 # A new list that is ready within this time is returned at once.
@@ -60,8 +64,9 @@ def cell(value):
 
 
 class Lists:
-    """`find(token, query, strict, most)` returns the index's answer, `cards(token, query, matches)` the
-    messages of matches, with None for those that are gone or not allowed. Both raise on failure."""
+    """`find(token, query, strict, most, seconds)` returns the index's answer, or raises `out_of_time`
+    after `seconds` unless that is None. `cards(token, query, matches)` returns the messages of matches, with
+    None for those that are gone or not allowed. Both raise on failure."""
 
     def __init__(self, directory, find, cards, days=30, most=100_000):
         self.dir = Path(directory)
@@ -73,6 +78,7 @@ class Lists:
         self.keep_s, self.most = days * 86400, most
         self.lock = threading.Lock()
         self.pool = concurrent.futures.ThreadPoolExecutor(FINDERS, thread_name_prefix="find-all")
+        self.broad = concurrent.futures.ThreadPoolExecutor(BROAD_FINDERS, thread_name_prefix="find-broad")
         self.lists = {}
         # Other files in the directory are left alone.
         ours = [(m, p) for p in self.dir.iterdir() if (m := FILE.fullmatch(p.name))]
@@ -135,7 +141,7 @@ class Lists:
                 raise ListError("too_many_lists")
             self.write(self.dir / f"{entry['id']}.json", [json.dumps(entry)])
             self.lists[entry["id"]] = entry
-        job = self.pool.submit(self.run, token, dict(entry), strict)
+        job = self.pool.submit(self.run, token, dict(entry), strict, QUICK)
         concurrent.futures.wait([job], WAIT)
         entry = self.get(token, entry["id"])
         if entry["state"] == "failed":
@@ -144,16 +150,22 @@ class Lists:
             raise ListError(entry["error"])
         return self.shown(entry)
 
-    def run(self, token, entry, strict):
+    def run(self, token, entry, strict, seconds=None):
+        with self.lock:
+            if entry["id"] not in self.lists:
+                return  # deleted while it waited
         path = self.dir / f"{entry['id']}.matches"
         try:
-            found = self.find(token, entry["query"], strict, self.most)
+            found = self.find(token, entry["query"], strict, self.most, seconds)
             matches = found["answer"]["matches"]
             self.write(path, map(json.dumps, matches))
             entry.update(state="ready", generation=found["generation"], total=found["answer"]["total"],
                          saved=len(matches), complete=found["answer"]["total"] == len(matches),
                          coverage_warnings=found["coverage_warnings"])
         except ListError as e:
+            if seconds is not None and str(e) == "out_of_time":
+                self.broad.submit(self.run, token, entry, strict)
+                return
             entry.update(state="failed", error=str(e))
         except Exception:
             entry.update(state="failed", error="unavailable")

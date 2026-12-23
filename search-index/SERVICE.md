@@ -51,6 +51,7 @@ Send one UTF-8 JSON value per line. Each request produces a JSON line.
   returns `total`, the exact number of matches, and `matches`, the newest `most` of them (up to
   1,000,000) as places in the index without subjects or names. `limit` is not allowed in the query.
   It has its own read budget, `--find-all-budget-mib`, 16384 by default.
+  With `"within_ms":3000` it gives up with `out_of_time` when it takes longer.
 - `{"cards":{"token":"…","matches":[…]}}` returns the hit of each of these matches from the current
   generation under the current policy, or null. This request may be up to 4 MiB.
 - `{"open":{"token":"…","scope":"mailbox-a","key":"message-9","rev":"r3"}}`
